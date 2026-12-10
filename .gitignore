@@ -12,3 +12,4 @@ backend/target/
 
 # local env / secrets
 dev/.env
+.pi/
