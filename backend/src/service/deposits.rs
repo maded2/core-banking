@@ -85,14 +85,31 @@ pub(crate) const MOVEMENT_COLS: &str = "id, account_id, currency, amount, direct
 pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     // FR-307: refusals carry a plain-language reason. A closed (or
     // non-open) account accepts nothing.
-    let status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
-        .bind(req.account_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
+    let row = sqlx::query(
+        "SELECT a.status, p.eligible_currencies \
+         FROM accounts a JOIN products p ON p.id = a.product_id \
+         WHERE a.id = $1",
+    )
+    .bind(req.account_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
+    let status: String = row.try_get("status")?;
+    let eligible: Vec<String> = row.try_get("eligible_currencies")?;
     if status != "open" {
         return Err(Error::refused(format!(
             "account is {status}; deposits are only accepted into open accounts"
+        )));
+    }
+
+    // FR-204 / FR-201a: the currency must be one the product offers. The
+    // currency comes from the message — never defaulted, never guessed
+    // into another balance (DR-03).
+    if !eligible.iter().any(|c| c == req.money.currency.code()) {
+        return Err(Error::refused(format!(
+            "{} is not offered by this account's product; accepted currencies: {}",
+            req.money.currency,
+            eligible.join(", ")
         )));
     }
 

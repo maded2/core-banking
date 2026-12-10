@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::model::{Account, AccountStatus, OwnerRole};
-use crate::money::Money;
+use crate::money::{Currency, Money};
 
 pub struct OpenAccountRequest {
     pub product_code: String,
@@ -27,6 +27,51 @@ pub struct OpenedAccount {
     pub identifier: String,
     #[allow(dead_code)]
     pub owners: Vec<(Uuid, OwnerRole)>,
+}
+
+/// FR-201b: receiving details state that inbound payments are credited in
+/// the currency of the payment, and which currencies are accepted.
+#[derive(Debug)]
+pub struct ReceivingDetails {
+    pub account_id: Uuid,
+    pub identifier: String,
+    pub accepted_currencies: Vec<Currency>,
+    pub statement: String,
+}
+
+pub async fn receiving_details(pool: &PgPool, account_id: Uuid) -> Result<ReceivingDetails> {
+    let row = sqlx::query(
+        "SELECT a.identifier, p.eligible_currencies \
+         FROM accounts a JOIN products p ON p.id = a.product_id \
+         WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("account {account_id}")))?;
+
+    let identifier: String = row.try_get("identifier")?;
+    let eligible: Vec<String> = row.try_get("eligible_currencies")?;
+    let currencies: Vec<Currency> = eligible
+        .iter()
+        .map(|c| Currency::parse(c))
+        .collect::<Result<_>>()?;
+
+    let list = currencies
+        .iter()
+        .map(|c| c.code())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Ok(ReceivingDetails {
+        account_id,
+        identifier: identifier.clone(),
+        accepted_currencies: currencies,
+        statement: format!(
+            "Inbound payments to {identifier} are credited in the currency of \
+             the payment. Accepted currencies: {list}."
+        ),
+    })
 }
 
 /// Issue a counterparty-usable identifier (FR-1003). Deterministic prefix +
