@@ -112,6 +112,24 @@ CREATE TABLE IF NOT EXISTS operations (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- ---------------------------------------------------------------------------
+-- Suspense (FR-306, FR-312, FR-207b): unidentified or unroutable inbound
+-- value waits here with a reason and a defined resolution path — it is
+-- never silently converted or defaulted into another balance.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS suspense (
+    id          UUID PRIMARY KEY,
+    account_id  UUID NOT NULL REFERENCES accounts(id),
+    currency    TEXT NOT NULL,
+    amount      NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    value_date  DATE NOT NULL,
+    reason      TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'held'
+                CHECK (status IN ('held', 'resolved', 'returned')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE INDEX IF NOT EXISTS movements_account_currency_idx
     ON movements (account_id, currency, value_date);
 
