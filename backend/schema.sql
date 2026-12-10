@@ -124,10 +124,39 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 -- ---------------------------------------------------------------------------
 -- Append-only enforcement (TR-13: "enforceable, not merely conventional").
+-- Money-bearing fields are frozen at insertion. Lifecycle status (received
+-- → cleared → held, FR-302) and the reason are the only mutable columns —
+-- a status transition is a lifecycle event, not a correction (FR-902).
 -- ---------------------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION reject_mutation() RETURNS trigger AS $$
 BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION '% is append-only: % not permitted', TG_TABLE_NAME, TG_OP;
+    END IF;
+    -- movements: UPDATE allowed only for status/reason transitions.
+    IF TG_TABLE_NAME = 'movements'
+        AND (NEW.id IS DISTINCT FROM OLD.id
+          OR NEW.account_id IS DISTINCT FROM OLD.account_id
+          OR NEW.currency IS DISTINCT FROM OLD.currency
+          OR NEW.amount IS DISTINCT FROM OLD.amount
+          OR NEW.direction IS DISTINCT FROM OLD.direction
+          OR NEW.value_date IS DISTINCT FROM OLD.value_date
+          OR NEW.booking_date IS DISTINCT FROM OLD.booking_date
+          OR NEW.channel IS DISTINCT FROM OLD.channel
+          OR NEW.counterparty IS DISTINCT FROM OLD.counterparty
+          OR NEW.counterpart_movement_id IS DISTINCT FROM OLD.counterpart_movement_id
+          OR NEW.reference IS DISTINCT FROM OLD.reference
+          OR NEW.source_of_funds IS DISTINCT FROM OLD.source_of_funds
+          OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at)
+    THEN
+        RAISE EXCEPTION '% is append-only: only status and reason may change',
+            TG_TABLE_NAME;
+    END IF;
+    IF TG_TABLE_NAME = 'movements' THEN
+        -- status/reason-only transition: permitted lifecycle event.
+        RETURN NEW;
+    END IF;
     RAISE EXCEPTION '% is append-only: % not permitted', TG_TABLE_NAME, TG_OP;
 END;
 $$ LANGUAGE plpgsql;

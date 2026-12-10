@@ -1,0 +1,331 @@
+//! Deposits — money in (US-002, Epic 0).
+//!
+//! Realises: FR-301 (channel/counterparty/value date), FR-302 (received /
+//! cleared / available / held), FR-303 + FR-211 (reversal beyond available
+//! balance disclosed as debt), FR-304 (holds with reason), FR-307 (refusal
+//! with reason), FR-308 (source of funds), FR-901 (audit), BR-02
+//! (movements reconcile to booked).
+//!
+//! Append-only (TR-13, FR-902): a reversal is a *new* linked debit
+//! movement; the original is never edited. Status transitions
+//! (received → cleared → held) are lifecycle events the database permits;
+//! money-bearing fields are frozen.
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+use crate::model::{Direction, Movement, MovementStatus};
+use crate::money::{Currency, Money};
+
+pub struct DepositRequest {
+    pub account_id: Uuid,
+    pub money: Money,
+    pub channel: String,
+    pub counterparty: Option<String>,
+    pub value_date: NaiveDate,
+    pub booking_date: NaiveDate,
+    pub source_of_funds: Option<String>,
+    pub actor: String,
+}
+
+pub struct ReverseRequest {
+    pub movement_id: Uuid,
+    /// Amount to reverse — may differ from the original (FR-303: the
+    /// reversal can exceed what is available).
+    pub amount: Money,
+    pub reason: String,
+    pub value_date: NaiveDate,
+    pub actor: String,
+}
+
+/// What the customer can distinguish (FR-302): booked includes everything
+/// that counts; available is spendable now; held and pending are excluded.
+#[derive(Debug)]
+pub struct BalanceView {
+    pub currency: Currency,
+    pub booked: Decimal,
+    pub available: Decimal,
+    pub held: Decimal,
+    pub pending: Decimal,
+    /// FR-211 / FR-303: a transient negative balance is disclosed as a debt.
+    pub negative_debt: Option<String>,
+}
+
+fn fetch_movement(row: &sqlx::postgres::PgRow) -> Result<Movement> {
+    Ok(Movement {
+        id: row.try_get("id")?,
+        account_id: row.try_get("account_id")?,
+        currency: Currency::parse(&row.try_get::<String, _>("currency")?)?,
+        amount: row.try_get("amount")?,
+        direction: Direction::parse(&row.try_get::<String, _>("direction")?)
+            .ok_or_else(|| Error::validation("unknown movement direction"))?,
+        value_date: row.try_get("value_date")?,
+        booking_date: row.try_get("booking_date")?,
+        channel: row.try_get("channel")?,
+        counterparty: row.try_get("counterparty")?,
+        status: MovementStatus::parse(&row.try_get::<String, _>("status")?)
+            .ok_or_else(|| Error::validation("unknown movement status"))?,
+        reason: row.try_get("reason")?,
+        counterpart_movement_id: row.try_get("counterpart_movement_id")?,
+        reference: row.try_get("reference")?,
+        source_of_funds: row.try_get("source_of_funds")?,
+        recorded_at: row.try_get("recorded_at")?,
+    })
+}
+
+const MOVEMENT_COLS: &str = "id, account_id, currency, amount, direction, value_date, \
+    booking_date, channel, counterparty, status, reason, counterpart_movement_id, \
+    reference, source_of_funds, recorded_at";
+
+/// Record a deposit. A fresh deposit is `received`: it counts toward the
+/// booked balance but is not available until cleared (FR-302).
+pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
+    // FR-307: refusals carry a plain-language reason. A closed (or
+    // non-open) account accepts nothing.
+    let status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(req.account_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
+    if status != "open" {
+        return Err(Error::refused(format!(
+            "account is {status}; deposits are only accepted into open accounts"
+        )));
+    }
+
+    let movement_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, channel, counterparty, status, \
+         source_of_funds) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $6, $7, $8, 'received', $9)",
+    )
+    .bind(movement_id)
+    .bind(req.account_id)
+    .bind(req.money.currency.code())
+    .bind(req.money.amount)
+    .bind(req.value_date)
+    .bind(req.booking_date)
+    .bind(&req.channel)
+    .bind(&req.counterparty)
+    .bind(&req.source_of_funds)
+    .execute(&mut *tx)
+    .await?;
+
+    // FR-901: who put money in, and when.
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
+         VALUES ($1, 'deposit_recorded', 'movement', $2, $3, NULL)",
+    )
+    .bind(&req.actor)
+    .bind(movement_id.to_string())
+    .bind(serde_json::json!({
+        "account_id": req.account_id.to_string(),
+        "currency": req.money.currency.code(),
+        "amount": req.money.amount.to_string(),
+        "channel": req.channel,
+        "value_date": req.value_date.to_string(),
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let row = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
+        .bind(movement_id)
+        .fetch_one(pool)
+        .await?;
+    fetch_movement(&row)
+}
+
+/// received → cleared: the money becomes usable (FR-302).
+pub async fn clear_deposit(pool: &PgPool, movement_id: Uuid, actor: &str) -> Result<()> {
+    transition(pool, movement_id, &["received"], "cleared", None, actor, "deposit_cleared").await
+}
+
+/// cleared/received → held: excluded from availability with a reason
+/// (FR-304, FR-704).
+pub async fn hold_deposit(pool: &PgPool, movement_id: Uuid, reason: &str, actor: &str) -> Result<()> {
+    transition(
+        pool,
+        movement_id,
+        &["received", "cleared"],
+        "held",
+        Some(reason),
+        actor,
+        "deposit_held",
+    )
+    .await
+}
+
+/// held → cleared: availability restored.
+pub async fn release_hold(pool: &PgPool, movement_id: Uuid, actor: &str) -> Result<()> {
+    transition(pool, movement_id, &["held"], "cleared", None, actor, "hold_released").await
+}
+
+/// Shared status-transition path with audit and guard rails.
+async fn transition(
+    pool: &PgPool,
+    movement_id: Uuid,
+    from: &[&str],
+    to: &'static str,
+    reason: Option<&str>,
+    actor: &str,
+    action: &'static str,
+) -> Result<()> {
+    let current: Option<(String,)> = sqlx::query_as("SELECT status FROM movements WHERE id = $1")
+        .bind(movement_id)
+        .fetch_optional(pool)
+        .await?;
+    let (current_status,) = current.ok_or_else(|| Error::NotFound(format!("movement {movement_id}")))?;
+    if !from.contains(&current_status.as_str()) {
+        return Err(Error::refused(format!(
+            "cannot move a {} movement to {to}",
+            current_status
+        )));
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE movements SET status = $2, reason = coalesce($3, reason) WHERE id = $1",
+    )
+    .bind(movement_id)
+    .bind(to)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, 'movement', $3, $4)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(movement_id.to_string())
+    .bind(serde_json::json!({ "from": current_status, "to": to, "reason": reason }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// FR-303 / FR-402a / FR-902: a reversal is a **new** debit movement
+/// linked to the original. The original is never edited. A reversal may
+/// exceed the original amount; the resulting negative balance is disclosed
+/// as a debt (FR-211).
+pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movement> {
+    let original = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
+        .bind(req.movement_id)
+        .fetch_optional(pool)
+        .await?
+        .map(|r| fetch_movement(&r))
+        .transpose()?
+        .ok_or_else(|| Error::NotFound(format!("movement {}", req.movement_id)))?;
+
+    if original.direction != Direction::Credit {
+        return Err(Error::refused(format!(
+            "only credits can be reversed; movement {} is a {}",
+            original.id, original.direction.as_str()
+        )));
+    }
+    if original.status == MovementStatus::Reversed {
+        return Err(Error::refused("this movement has already been reversed"));
+    }
+    if req.amount.currency != original.currency {
+        return Err(Error::refused(format!(
+            "reversal currency {} does not match the original {}",
+            req.amount.currency, original.currency
+        )));
+    }
+
+    let reversal_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, reason, counterpart_movement_id) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7)",
+    )
+    .bind(reversal_id)
+    .bind(original.account_id)
+    .bind(original.currency.code())
+    .bind(req.amount.amount)
+    .bind(req.value_date)
+    .bind(&req.reason)
+    .bind(original.id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
+         VALUES ($1, 'deposit_reversed', 'movement', $2, $3, $4)",
+    )
+    .bind(&req.actor)
+    .bind(reversal_id.to_string())
+    .bind(serde_json::json!({
+        "original_movement": original.id.to_string(),
+        "amount": req.amount.amount.to_string(),
+    }))
+    .bind(&req.reason)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let row = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
+        .bind(reversal_id)
+        .fetch_one(pool)
+        .await?;
+    fetch_movement(&row)
+}
+
+/// FR-302 / FR-701: what the customer can distinguish — booked, available,
+/// held, pending — plus the FR-211 debt disclosure when booked goes negative.
+pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -> Result<BalanceView> {
+    let row = sqlx::query(
+        "SELECT \
+           coalesce(sum(CASE WHEN direction = 'credit' \
+                             AND status NOT IN ('failed','cancelled') \
+                             THEN amount ELSE 0 END), 0) AS booked_credit, \
+           coalesce(sum(CASE WHEN direction = 'debit' \
+                             AND status NOT IN ('failed','cancelled') \
+                             THEN amount ELSE 0 END), 0) AS booked_debit, \
+           coalesce(sum(CASE WHEN status = 'held' THEN amount ELSE 0 END), 0) AS held, \
+           coalesce(sum(CASE WHEN status = 'received' THEN amount ELSE 0 END), 0) AS pending \
+         FROM movements WHERE account_id = $1 AND currency = $2",
+    )
+    .bind(account_id)
+    .bind(currency.code())
+    .fetch_one(pool)
+    .await?;
+
+    let credit: Decimal = row.try_get("booked_credit")?;
+    let debit: Decimal = row.try_get("booked_debit")?;
+    let held: Decimal = row.try_get("held")?;
+    let pending: Decimal = row.try_get("pending")?;
+
+    let booked = credit - debit;
+    // Available: cleared money, minus what is held, minus what is still
+    // pending. Held/received amounts are already inside booked.
+    let available = booked - held - pending;
+
+    let negative_debt = (booked < Decimal::ZERO).then(|| {
+        format!(
+            "your {currency} balance is negative ({booked} {currency}): \
+             this is a debt you owe the bank, disclosed as a transient negative balance"
+        )
+    });
+
+    Ok(BalanceView {
+        currency,
+        booked,
+        available,
+        held,
+        pending,
+        negative_debt,
+    })
+}
