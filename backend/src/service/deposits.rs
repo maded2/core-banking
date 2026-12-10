@@ -41,8 +41,9 @@ pub struct ReverseRequest {
     pub actor: String,
 }
 
-/// What the customer can distinguish (FR-302): booked includes everything
-/// that counts; available is spendable now; held and pending are excluded.
+/// What the customer can distinguish (FR-302, FR-701): booked includes everything
+/// that counts; available is spendable now; held, pending credits and pending
+/// debits are excluded. (Accrued-not-posted arrives with interest, Epic 4.)
 #[derive(Debug)]
 pub struct BalanceView {
     pub currency: Currency,
@@ -50,6 +51,8 @@ pub struct BalanceView {
     pub available: Decimal,
     pub held: Decimal,
     pub pending: Decimal,
+    /// FR-701: pending debits — money committed out but not yet final.
+    pub pending_debits: Decimal,
     /// FR-211 / FR-303: a transient negative balance is disclosed as a debt.
     pub negative_debt: Option<String>,
 }
@@ -312,7 +315,10 @@ pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -
                              AND status NOT IN ('failed','cancelled') \
                              THEN amount ELSE 0 END), 0) AS booked_debit, \
            coalesce(sum(CASE WHEN status = 'held' THEN amount ELSE 0 END), 0) AS held, \
-           coalesce(sum(CASE WHEN status = 'received' THEN amount ELSE 0 END), 0) AS pending \
+           coalesce(sum(CASE WHEN status = 'received' AND direction = 'credit' \
+                             THEN amount ELSE 0 END), 0) AS pending, \
+           coalesce(sum(CASE WHEN status = 'received' AND direction = 'debit' \
+                             THEN amount ELSE 0 END), 0) AS pending_debits \
          FROM movements WHERE account_id = $1 AND currency = $2",
     )
     .bind(account_id)
@@ -324,6 +330,7 @@ pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -
     let debit: Decimal = row.try_get("booked_debit")?;
     let held: Decimal = row.try_get("held")?;
     let pending: Decimal = row.try_get("pending")?;
+    let pending_debits: Decimal = row.try_get("pending_debits")?;
 
     let booked = (credit - debit).normalize();
     // Available: cleared money, minus what is held, minus what is still
@@ -331,7 +338,7 @@ pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -
     // Display values are normalised to the value's natural scale
     // (FR-206: computed unrounded, rounded for display) — whole yen for
     // JPY, for example.
-    let available = (booked - held - pending).normalize();
+    let available = (booked - held - pending - pending_debits).normalize();
 
     let negative_debt = (booked < Decimal::ZERO).then(|| {
         format!(
@@ -346,6 +353,7 @@ pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -
         available,
         held,
         pending,
+        pending_debits,
         negative_debt,
     })
 }
