@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS balances (
     origin          TEXT NOT NULL DEFAULT 'opened'
                     CHECK (origin IN ('opened', 'auto_created')),
     created_on      DATE NOT NULL,
+    -- FR-214 / DR-11: internal market marker. The CNY balance is offshore
+    -- renminbi (CNH); every customer-facing surface still displays CNY.
+    -- NULL for all other currencies.
+    market_marker   TEXT CHECK (market_marker IS NULL OR market_marker = 'CNH'),
     PRIMARY KEY (account_id, currency)
 );
 

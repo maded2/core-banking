@@ -112,13 +112,16 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
 
     let balance_created = existing.is_none();
     if balance_created {
+        // FR-214 / DR-11: an auto-created CNY balance carries the CNH
+        // market marker internally; display remains CNY.
         sqlx::query(
-            "INSERT INTO balances (account_id, currency, origin, created_on) \
-             VALUES ($1, $2, 'auto_created', $3)",
+            "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+             VALUES ($1, $2, 'auto_created', $3, $4)",
         )
         .bind(req.account_id)
         .bind(req.money.currency.code())
         .bind(req.value_date)
+        .bind(crate::service::accounts::market_marker(req.money.currency))
         .execute(pool)
         .await?;
 

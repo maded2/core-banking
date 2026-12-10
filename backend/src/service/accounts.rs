@@ -74,6 +74,16 @@ pub async fn receiving_details(pool: &PgPool, account_id: Uuid) -> Result<Receiv
     })
 }
 
+/// FR-214 / DR-11: the internal market marker for a currency — CNY is
+/// offshore renminbi (CNH); everything else carries no marker. Never
+/// customer-facing.
+pub(crate) fn market_marker(currency: Currency) -> Option<&'static str> {
+    match currency {
+        Currency::Cny => Some("CNH"),
+        _ => None,
+    }
+}
+
 /// Issue a counterparty-usable identifier (FR-1003). Deterministic prefix +
 /// random suffix; uniqueness enforced by the database.
 fn issue_identifier() -> String {
@@ -170,13 +180,15 @@ pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<Open
 
     // 6. A zero balance in each eligible currency (FR-201, DR-01).
     for code in &eligible {
+        let currency = Currency::parse(code)?;
         sqlx::query(
-            "INSERT INTO balances (account_id, currency, origin, created_on) \
-             VALUES ($1, $2, 'opened', $3)",
+            "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+             VALUES ($1, $2, 'opened', $3, $4)",
         )
         .bind(account_id)
         .bind(code)
         .bind(req.opened_on)
+        .bind(market_marker(currency))
         .execute(&mut *tx)
         .await?;
     }
