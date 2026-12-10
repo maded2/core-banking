@@ -130,6 +130,7 @@ async fn submit(db: &TestDb, account: Uuid, beneficiary: Uuid) -> Uuid {
             amount: d("100.00"),
             reference: None,
             instant_requested: false,
+            accept_post_funding: false,
             actor: "customer-app".into(),
         },
     )

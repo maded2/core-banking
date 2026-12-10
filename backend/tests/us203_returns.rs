@@ -132,6 +132,7 @@ async fn submitted_and_completed(db: &TestDb, account: Uuid, beneficiary: Uuid, 
             amount: d("100.00"),
             reference: Some(reference.into()),
             instant_requested: false,
+            accept_post_funding: false,
             actor: "customer-app".into(),
         },
     )
@@ -274,6 +275,7 @@ async fn return_refunds_the_full_cost_and_balances_reconcile() {
                 amount: d("100.00"),
                 reference: None,
                 instant_requested: false,
+                accept_post_funding: false,
                 actor: "customer-app".into(),
             },
         )
@@ -402,6 +404,7 @@ async fn return_of_a_pending_payment_is_refused() {
             amount: d("50.00"),
             reference: None,
             instant_requested: false,
+            accept_post_funding: false,
             actor: "customer-app".into(),
         },
     )

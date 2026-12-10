@@ -395,6 +395,7 @@ async fn aged_pending_payments_are_visible_and_completed_ones_are_not() {
             amount: d("100.00"),
             reference: None,
             instant_requested: false,
+            accept_post_funding: false,
             actor: "customer-app".into(),
         },
     )

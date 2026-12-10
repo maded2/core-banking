@@ -268,6 +268,7 @@ async fn screening_refusals_distinguish_their_origins() {
                 amount: d("100.00"),
                 reference: None,
                 instant_requested: false,
+                accept_post_funding: false,
                 actor: "customer-app".into(),
             },
         )
@@ -353,6 +354,7 @@ async fn submission_reserves_capacity_and_returns_a_pending_handle() {
             amount: d("100.00"),
             reference: Some("INV-77".into()),
             instant_requested: false,
+            accept_post_funding: false,
             actor: "customer-app".into(),
         },
     )
@@ -412,6 +414,7 @@ async fn submission_beyond_available_balance_is_refused_and_reserves_nothing() {
             amount: d("995.00"), // 995 + 10 fee > 1000 available
             reference: None,
             instant_requested: false,
+            accept_post_funding: false,
             actor: "customer-app".into(),
         },
     )
@@ -452,6 +455,7 @@ async fn submission_is_audited() {
             amount: d("50.00"),
             reference: None,
             instant_requested: false,
+            accept_post_funding: false,
             actor: "customer-app-3".into(),
         },
     )

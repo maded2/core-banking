@@ -227,6 +227,7 @@ pub async fn submit_batch(pool: &PgPool, req: SubmitBatchRequest) -> Result<Batc
                 amount: item.amount,
                 reference: item.reference.clone(),
                 instant_requested: false,
+                accept_post_funding: false,
                 actor: req.actor.clone(),
             },
         )

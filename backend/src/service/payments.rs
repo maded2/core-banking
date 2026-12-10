@@ -258,6 +258,10 @@ pub struct SubmitPaymentRequest {
     pub amount: Decimal,
     pub reference: Option<String>,
     pub instant_requested: bool,
+    /// FR-422: submit despite a confirmed funding shortfall — the explicit
+    /// acceptance that turns refusal-before-submission into a
+    /// post-funding payment that can still fail after submission.
+    pub accept_post_funding: bool,
     pub actor: String,
 }
 
@@ -400,6 +404,46 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     let fees = fee_total(&cfg);
     let total_cost = req.amount + fees;
 
+    // FR-422 / DR-18: the funding gate. A payment is not submitted when
+    // funding cannot be confirmed, unless post-funding is explicitly
+    // accepted. A currency with no funding record is ungated at runtime —
+    // deliverability is Treasury's A-17 decision at tenant level, not a
+    // silent platform default.
+    let funding_row = sqlx::query(
+        "SELECT route_confirmed, available FROM funding_positions WHERE currency = $1",
+    )
+    .bind(&req.currency)
+    .fetch_optional(pool)
+    .await?;
+    let funding: Option<(bool, Decimal)> = match funding_row {
+        Some(row) => Some((row.try_get("route_confirmed")?, row.try_get("available")?)),
+        None => None,
+    };
+
+    let mut post_funding_accepted = false;
+    if let Some((route_confirmed, funded)) = funding {
+        let shortfall = !route_confirmed || funded < total_cost;
+        if shortfall && !req.accept_post_funding {
+            let reason = if route_confirmed {
+                format!(
+                    "funding for {} is short: confirmed position {}, required {} \
+                     — the payment was not submitted; accept post-funding \
+                     explicitly to submit anyway",
+                    req.currency, funded, total_cost
+                )
+            } else {
+                format!(
+                    "funding for {} cannot be confirmed: no confirmed funding \
+                     route — the payment was not submitted; accept post-funding \
+                     explicitly to submit anyway",
+                    req.currency
+                )
+            };
+            return Err(Error::refused(reason));
+        }
+        post_funding_accepted = shortfall && req.accept_post_funding;
+    }
+
     // Refused before commitment when funds cannot cover amount + fee.
     let view = deposits::balance_view(pool, req.account_id, Currency::parse(&req.currency)?).await?;
     if total_cost > view.available {
@@ -421,11 +465,12 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
 
     // TR-19: the row is created as pending — a handle, not a settlement.
     // FR-402b: Pending carries an expected-by (the effective cut-off).
+    // FR-422: post_funding_accepted records the explicit acceptance.
     sqlx::query(
         "INSERT INTO payments (id, account_id, beneficiary_id, currency, amount, \
          fee_total, status, expected_by, expected_value_date, effective_cut_off, instant, \
-         reference, reservation_movement_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $7, $9, $10, $11)",
+         post_funding_accepted, reference, reservation_movement_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $7, $9, $10, $11, $12)",
     )
     .bind(payment_id)
     .bind(req.account_id)
@@ -436,6 +481,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .bind(cut_off)
     .bind(expected_value_date)
     .bind(instant)
+    .bind(post_funding_accepted)
     .bind(&req.reference)
     .bind(reservation_id)
     .execute(&mut *tx)
@@ -830,6 +876,87 @@ pub struct RecallRequest {
     pub actor: String,
 }
 
+/// FR-422: funding could not be confirmed *after* submission — the
+/// payment fails with a readable reason and its reservation is released.
+/// Distinct from refusal-before-submission: the payment existed.
+pub async fn fail_payment_for_funding(
+    pool: &PgPool,
+    payment_id: Uuid,
+    reason: &str,
+    actor: &str,
+) -> Result<()> {
+    if reason.trim().is_empty() {
+        return Err(Error::validation(
+            "a funding failure must carry a readable reason",
+        ));
+    }
+
+    let row = sqlx::query("SELECT status, reservation_movement_id FROM payments WHERE id = $1")
+        .bind(payment_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("payment {payment_id}")))?;
+    let status: String = row.try_get("status")?;
+    if status != "pending" {
+        // FR-402b: finality is the scheme's — a completed (or failed)
+        // payment cannot be failed by funding.
+        return Err(Error::refused(format!(
+            "payment is {status} and final; funding can only fail a pending payment"
+        )));
+    }
+    let reservation_id: Option<Uuid> = row.try_get("reservation_movement_id")?;
+
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "UPDATE payments SET status = 'failed', failed_at = now(), failure_reason = $2 \
+         WHERE id = $1",
+    )
+    .bind(payment_id)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+
+    // The reservation is released — the money is back.
+    if let Some(reservation_id) = reservation_id {
+        sqlx::query(
+            "UPDATE movements \
+             SET status = 'cancelled', \
+                 reason = 'payment failed on funding; capacity reservation released' \
+             WHERE id = $1 AND status = 'held'",
+        )
+        .bind(reservation_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // FR-402: the failure is an event attached to the payment.
+    sqlx::query(
+        "INSERT INTO payment_events (id, payment_id, event_type, occurred_at, detail) \
+         VALUES ($1, $2, 'funding_failure', now(), $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(payment_id)
+    .bind(serde_json::json!({ "reason": reason, "actor": actor }))
+    .execute(&mut *tx)
+    .await?;
+
+    // FR-901: who failed it on funding, and why.
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
+         VALUES ($1, 'payment_failed_funding', 'payment', $2, $3, $4)",
+    )
+    .bind(actor)
+    .bind(payment_id.to_string())
+    .bind(serde_json::json!({}))
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
 /// FR-415: a recall request is recorded as an event attached to the
 /// payment — it never changes the payment's status (finality is the
 /// scheme's, FR-402b).
@@ -1075,6 +1202,7 @@ pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<Schedu
                 amount: row.try_get("amount")?,
                 reference: row.try_get("reference")?,
                 instant_requested: false,
+                accept_post_funding: false,
                 actor: "schedule-engine".into(),
             },
         )

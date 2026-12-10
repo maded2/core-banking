@@ -218,6 +218,10 @@ CREATE TABLE IF NOT EXISTS payments (
     expected_value_date    DATE,
     effective_cut_off      TIMESTAMPTZ,
     instant                BOOLEAN NOT NULL DEFAULT FALSE,
+    -- FR-422: post-funding explicitly accepted at submission — the
+    -- distinction between refusal-before-submission and failure-after is
+    -- visible on the payment itself.
+    post_funding_accepted  BOOLEAN NOT NULL DEFAULT FALSE,
     reference              TEXT,
     -- TR-22: submission reserves capacity at acceptance (a held debit
     -- movement), not only at processing.
@@ -316,6 +320,21 @@ CREATE TABLE IF NOT EXISTS payment_batch_items (
 );
 
 CREATE INDEX IF NOT EXISTS payments_account_idx ON payments (account_id, submitted_at);
+
+-- FR-422 / DR-18 / A-17: funding per currency. A payment is not submitted
+-- when funding cannot be confirmed, unless post-funding is explicitly
+-- accepted. `route_confirmed` is the A-17 verification outcome; a currency
+-- with no row here is ungated at runtime (deliverability is decided at
+-- tenant level by Treasury, not silently by the platform).
+CREATE TABLE IF NOT EXISTS funding_positions (
+    currency        TEXT PRIMARY KEY,
+    route_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+    partner         TEXT,
+    -- Confirmed funding available for today, per currency.
+    available       NUMERIC(20,6) NOT NULL DEFAULT 0,
+    fallback_currency TEXT,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 -- FR-418: screening is the institution's obligation with exactly one
 -- decision-maker; the three refusal origins are distinguished by reason
