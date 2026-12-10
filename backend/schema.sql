@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS products (
     pays_interest   BOOLEAN NOT NULL DEFAULT FALSE,
     -- Currencies this product may hold. Closed by default (FR-204):
     -- an empty list means nothing is eligible.
-    eligible_currencies TEXT NOT NULL DEFAULT '{}',
+    eligible_currencies TEXT[] NOT NULL DEFAULT '{}',
     -- Fee schedule and minimum-balance conditions, disclosed before
     -- commitment (FR-1003, J-1). JSON for now; structured later.
     fee_schedule    JSONB NOT NULL DEFAULT '{}',

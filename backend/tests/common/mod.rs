@@ -70,7 +70,7 @@ impl Drop for TestDb {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            let _ = rt.block_on(async {
+            rt.block_on(async {
                 if let Ok(mut conn) = PgConnection::connect(&url).await {
                     let _ = conn
                         .execute(format!("DROP SCHEMA IF EXISTS {schema} CASCADE").as_str())

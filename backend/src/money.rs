@@ -104,7 +104,7 @@ impl Money {
     /// capitalisation (DR-16) — this is the display-side rounding used
     /// nowhere else until then.
     pub fn rounded_for_display(self) -> Decimal {
-        self.amount.round_dp(self.currency.exponent() as u32)
+        self.amount.round_dp(self.currency.exponent())
     }
 }
 

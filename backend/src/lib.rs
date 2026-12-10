@@ -10,3 +10,4 @@ pub mod db;
 pub mod error;
 pub mod money;
 pub mod model;
+pub mod service;

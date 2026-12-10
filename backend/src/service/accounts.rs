@@ -1,0 +1,215 @@
+//! Account opening (US-001, Epic 0).
+//!
+//! Realises: FR-102 (one type), FR-103 (ownership), FR-109 (terms snapshot),
+//! FR-204 (eligibility closed by default), FR-901 (opening is audited),
+//! FR-1003 (identifier issuance, initial funding or zero-balance opening).
+
+use chrono::NaiveDate;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+use crate::model::{Account, AccountStatus, OwnerRole};
+use crate::money::Money;
+
+pub struct OpenAccountRequest {
+    pub product_code: String,
+    pub legal_owner: Uuid,
+    pub beneficial_owners: Vec<Uuid>,
+    pub initial_funding: Option<Money>,
+    pub opened_on: NaiveDate,
+    pub actor: String,
+}
+
+#[derive(Debug)]
+pub struct OpenedAccount {
+    pub account: Account,
+    pub identifier: String,
+    #[allow(dead_code)]
+    pub owners: Vec<(Uuid, OwnerRole)>,
+}
+
+/// Issue a counterparty-usable identifier (FR-1003). Deterministic prefix +
+/// random suffix; uniqueness enforced by the database.
+fn issue_identifier() -> String {
+    format!("CB-{}", Uuid::now_v7().simple().to_string()[..12].to_uppercase())
+}
+
+pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<OpenedAccount> {
+    // 1. Resolve the product. Unknown product code is a refusal with a reason.
+    let product = sqlx::query(
+        "SELECT id, code, name, pays_interest, eligible_currencies, \
+         fee_schedule, min_balance \
+         FROM products WHERE code = $1",
+    )
+    .bind(&req.product_code)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::refused(format!("no product '{}' is offered", req.product_code)))?;
+
+    let product_id: Uuid = product.try_get("id").unwrap();
+    let pays_interest: bool = product.try_get("pays_interest").unwrap();
+    let eligible: Vec<String> = product.try_get("eligible_currencies").unwrap();
+    let fee_schedule: serde_json::Value = product.try_get("fee_schedule").unwrap();
+    let min_balance: serde_json::Value = product.try_get("min_balance").unwrap();
+
+    // 2. Eligibility is closed by default (FR-204): no currencies, no opening.
+    if eligible.is_empty() {
+        return Err(Error::refused(format!(
+            "product '{}' offers no eligible currencies",
+            req.product_code
+        )));
+    }
+
+    // 3. Initial funding, if any, must be in an eligible currency.
+    if let Some(funding) = req.initial_funding
+        && !eligible.contains(&funding.currency.code().to_string())
+    {
+        return Err(Error::refused(format!(
+            "{} is not eligible for product '{}'; eligible currencies: {}",
+            funding.currency,
+            req.product_code,
+            eligible.join(", ")
+        )));
+    }
+
+    // 4. Terms snapshot in force at opening (FR-109): what the customer saw
+    //    before committing (J-1) is reproducible later.
+    let terms_snapshot = serde_json::json!({
+        "product_code": req.product_code,
+        "pays_interest": pays_interest,
+        "eligible_currencies": eligible,
+        "fee_schedule": fee_schedule,
+        "min_balance": min_balance,
+        "opened_on": req.opened_on.to_string(),
+    });
+
+    let account_id = Uuid::now_v7();
+    let identifier = issue_identifier();
+
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO accounts (id, identifier, product_id, status, opened_on, \
+         terms_snapshot) \
+         VALUES ($1, $2, $3, 'open', $4, $5)",
+    )
+    .bind(account_id)
+    .bind(&identifier)
+    .bind(product_id)
+    .bind(req.opened_on)
+    .bind(&terms_snapshot)
+    .execute(&mut *tx)
+    .await?;
+
+    // 5. Ownership (FR-103): legal owner and beneficial owners recorded
+    //    separately.
+    sqlx::query(
+        "INSERT INTO account_owners (account_id, party_id, role) \
+         VALUES ($1, $2, 'legal_owner')",
+    )
+    .bind(account_id)
+    .bind(req.legal_owner)
+    .execute(&mut *tx)
+    .await?;
+    for beneficiary in &req.beneficial_owners {
+        sqlx::query(
+            "INSERT INTO account_owners (account_id, party_id, role) \
+             VALUES ($1, $2, 'beneficial_owner')",
+        )
+        .bind(account_id)
+        .bind(beneficiary)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 6. A zero balance in each eligible currency (FR-201, DR-01).
+    for code in &eligible {
+        sqlx::query(
+            "INSERT INTO balances (account_id, currency, origin, created_on) \
+             VALUES ($1, $2, 'opened', $3)",
+        )
+        .bind(account_id)
+        .bind(code)
+        .bind(req.opened_on)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 7. Initial funding, if any, is a recorded opening credit.
+    if let Some(funding) = req.initial_funding {
+        record_movement(
+            &mut tx,
+            account_id,
+            funding,
+            req.opened_on,
+            Some("opening"),
+            None,
+        )
+        .await?;
+    }
+
+    // 8. Opening is a state change affecting entitlement: permanently
+    //    recorded with who/what/when (FR-901).
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'account_opened', 'account', $2, $3)",
+    )
+    .bind(&req.actor)
+    .bind(account_id.to_string())
+    .bind(&terms_snapshot)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let account = Account {
+        id: account_id,
+        identifier: identifier.clone(),
+        product_id,
+        status: AccountStatus::Open,
+        opened_on: req.opened_on,
+        terms_snapshot,
+    };
+
+    let mut owners = vec![(req.legal_owner, OwnerRole::LegalOwner)];
+    owners.extend(
+        req.beneficial_owners
+            .iter()
+            .map(|p| (*p, OwnerRole::BeneficialOwner)),
+    );
+
+    Ok(OpenedAccount {
+        account,
+        identifier,
+        owners,
+    })
+}
+
+/// Record one movement leg inside an open transaction (shared with later
+/// stories — deposits, transfers).
+pub(crate) async fn record_movement(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: Uuid,
+    money: Money,
+    value_date: NaiveDate,
+    channel: Option<&str>,
+    source_of_funds: Option<&str>,
+) -> Result<Uuid> {
+    let movement_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, source_of_funds) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7)",
+    )
+    .bind(movement_id)
+    .bind(account_id)
+    .bind(money.currency.code())
+    .bind(money.amount)
+    .bind(value_date)
+    .bind(channel)
+    .bind(source_of_funds)
+    .execute(&mut **tx)
+    .await?;
+    Ok(movement_id)
+}
