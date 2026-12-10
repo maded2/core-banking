@@ -237,18 +237,52 @@ CREATE TABLE IF NOT EXISTS scheme_status_mappings (
 );
 
 -- FR-402: returns, recalls and scheme rejections are **events attached to
--- a payment**, never statuses.
+-- a payment**, never statuses. Schedule-level events (skipped runs) attach
+-- to a schedule instead — at least one of the two must be present.
 CREATE TABLE IF NOT EXISTS payment_events (
     id          UUID PRIMARY KEY,
-    payment_id  UUID NOT NULL REFERENCES payments(id),
+    payment_id  UUID REFERENCES payments(id),
+    schedule_id UUID,
     event_type  TEXT NOT NULL,
     scheme      TEXT,
     scheme_code TEXT,
     occurred_at TIMESTAMPTZ NOT NULL,
-    detail      JSONB NOT NULL DEFAULT '{}'
+    detail      JSONB NOT NULL DEFAULT '{}',
+    CHECK (payment_id IS NOT NULL OR schedule_id IS NOT NULL)
 );
 
 CREATE INDEX IF NOT EXISTS payment_events_payment_idx ON payment_events (payment_id, occurred_at);
+
+-- FR-408: scheduled and recurring instructions with skip/amend/cancel.
+CREATE TABLE IF NOT EXISTS payment_schedules (
+    id             UUID PRIMARY KEY,
+    account_id     UUID NOT NULL REFERENCES accounts(id),
+    beneficiary_id UUID NOT NULL REFERENCES beneficiaries(id),
+    currency       TEXT NOT NULL,
+    amount         NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    -- 'daily' | 'weekly' | 'monthly'
+    frequency      TEXT NOT NULL CHECK (frequency IN ('daily', 'weekly', 'monthly')),
+    reference      TEXT,
+    next_run_date  DATE NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'active'
+                   CHECK (status IN ('active', 'paused', 'cancelled')),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by     TEXT NOT NULL
+);
+
+-- FR-411: the run log is the schedule's idempotency rail — one run per
+-- (schedule, date), enforced by the primary key. A retry or a second
+-- pass on the same day can never duplicate a payment.
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    schedule_id UUID NOT NULL REFERENCES payment_schedules(id),
+    run_date    DATE NOT NULL,
+    outcome     TEXT NOT NULL CHECK (outcome IN ('submitted',
+                                                 'skipped_insufficient_funds',
+                                                 'skipped_by_customer')),
+    payment_id  UUID REFERENCES payments(id),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (schedule_id, run_date)
+);
 
 CREATE INDEX IF NOT EXISTS payments_account_idx ON payments (account_id, submitted_at);
 
