@@ -284,6 +284,37 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
     PRIMARY KEY (schedule_id, run_date)
 );
 
+-- FR-409: bulk/batch submission with per-item results and a reconcilable
+-- batch total. FR-411: the batch idempotency rail (operations) plus
+-- per-item outcomes recorded as they happen make a restart unable to
+-- duplicate submitted items.
+CREATE TABLE IF NOT EXISTS payment_batches (
+    id           UUID PRIMARY KEY,
+    account_id   UUID NOT NULL REFERENCES accounts(id),
+    currency     TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'open'
+                 CHECK (status IN ('open', 'closed')),
+    total_amount NUMERIC(20,6) NOT NULL DEFAULT 0,
+    total_fee    NUMERIC(20,6) NOT NULL DEFAULT 0,
+    item_count   INT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS payment_batch_items (
+    id               UUID PRIMARY KEY,
+    batch_id         UUID NOT NULL REFERENCES payment_batches(id),
+    seq              INT NOT NULL,
+    beneficiary_id   UUID NOT NULL REFERENCES beneficiaries(id),
+    amount           NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    reference        TEXT,
+    outcome          TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (outcome IN ('pending', 'submitted', 'rejected')),
+    rejection_reason TEXT,
+    payment_id       UUID REFERENCES payments(id),
+    UNIQUE (batch_id, seq)
+);
+
 CREATE INDEX IF NOT EXISTS payments_account_idx ON payments (account_id, submitted_at);
 
 -- FR-418: screening is the institution's obligation with exactly one

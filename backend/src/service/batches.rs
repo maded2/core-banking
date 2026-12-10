@@ -1,0 +1,346 @@
+//! Bulk payments (US-205, Epic 2).
+//!
+//! Realises: FR-409 (bulk submission with per-item results and a
+//! reconcilable batch total), FR-411 (a restarted batch with the same key
+//! replays the original outcome and moves nothing twice), FR-806 (every
+//! rejected item carries a plain-language reason), FR-901 (the batch is
+//! audited).
+//!
+//! Scope: batches are single-currency. Cross-currency payment disclosure
+//! (FR-413) rides on the conversion service (US-103) and is tracked as a
+//! follow-up within Epic 2 — not silently skipped.
+//!
+//! Idempotency rail (FR-411): the batch claims its key in `operations`
+//! before any item is processed, and stores the final per-item outcome
+//! under the same key. A replay therefore returns exactly what went out —
+//! including items that were rejected — and can never process twice. A
+//! crash between claim and completion leaves the key 'in_progress'; a
+//! later resubmission is told so rather than risking a double run.
+
+use rust_decimal::Decimal;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+use crate::money::Currency;
+use crate::service::deposits;
+use crate::service::payments::{self, SubmitPaymentRequest};
+
+pub struct BatchItemRequest {
+    pub beneficiary_id: Uuid,
+    pub amount: Decimal,
+    pub reference: Option<String>,
+}
+
+pub struct SubmitBatchRequest {
+    pub account_id: Uuid,
+    pub currency: String,
+    /// FR-411: a restarted batch with the same key never duplicates the
+    /// items that already went out.
+    pub idempotency_key: String,
+    pub items: Vec<BatchItemRequest>,
+    pub actor: String,
+}
+
+/// Per-item result (FR-409): every item's fate is reported, with a plain
+/// reason where it was not submitted (FR-806).
+#[derive(Debug)]
+pub struct BatchItemOutcome {
+    pub seq: usize,
+    pub submitted: bool,
+    pub payment_id: Option<Uuid>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct BatchResult {
+    pub batch_id: Uuid,
+    /// True when this call replayed a batch already submitted under the
+    /// same idempotency key.
+    pub duplicated: bool,
+    pub item_count: usize,
+    pub submitted_count: usize,
+    pub rejected_count: usize,
+    /// Reconcilable totals (FR-409): amounts and fees of the items that
+    /// actually went out.
+    pub total_amount: Decimal,
+    pub total_fees: Decimal,
+    pub total_cost: Decimal,
+    pub items: Vec<BatchItemOutcome>,
+}
+
+/// FR-411: read back a completed batch stored under an idempotency key.
+async fn fetch_stored(pool: &PgPool, key: &str) -> Result<Option<BatchResult>> {
+    let row = sqlx::query(
+        "SELECT result FROM operations WHERE idempotency_key = $1 AND kind = 'payment_batch'",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let v: serde_json::Value = row.try_get("result")?;
+    if v["status"].as_str() != Some("complete") {
+        return Ok(None);
+    }
+
+    let malformed = || Error::validation("stored batch result is malformed");
+    let batch_id = Uuid::parse_str(
+        v["batch_id"].as_str().ok_or_else(malformed)?,
+    )
+    .map_err(|_| malformed())?;
+
+    let mut items = Vec::new();
+    if let Some(arr) = v["items"].as_array() {
+        for i in arr {
+            items.push(BatchItemOutcome {
+                seq: i["seq"].as_u64().unwrap_or(0) as usize,
+                submitted: i["submitted"].as_bool().unwrap_or(false),
+                payment_id: i["payment_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()),
+                reason: i["reason"].as_str().map(|s| s.to_string()),
+            });
+        }
+    }
+
+    let dec = |field: &str| -> Result<Decimal> {
+        v[field]
+            .as_str()
+            .ok_or_else(malformed)?
+            .parse::<Decimal>()
+            .map_err(|_| malformed())
+    };
+
+    Ok(Some(BatchResult {
+        batch_id,
+        duplicated: true,
+        item_count: v["item_count"].as_u64().unwrap_or(0) as usize,
+        submitted_count: v["submitted_count"].as_u64().unwrap_or(0) as usize,
+        rejected_count: v["rejected_count"].as_u64().unwrap_or(0) as usize,
+        total_amount: dec("total_amount")?,
+        total_fees: dec("total_fees")?,
+        total_cost: dec("total_cost")?,
+        items,
+    }))
+}
+
+pub async fn submit_batch(pool: &PgPool, req: SubmitBatchRequest) -> Result<BatchResult> {
+    if req.items.is_empty() {
+        return Err(Error::validation("a batch must contain at least one item"));
+    }
+    for item in &req.items {
+        if item.amount <= Decimal::ZERO {
+            return Err(Error::validation("batch item amounts must be positive"));
+        }
+    }
+
+    // FR-411: a completed batch under this key replays its stored outcome.
+    if let Some(stored) = fetch_stored(pool, &req.idempotency_key).await? {
+        return Ok(stored);
+    }
+
+    payments::require_account_open(pool, req.account_id).await?;
+    let cfg = payments::load_config(pool, &req.currency).await?;
+    let fee = payments::fee_total(&cfg);
+    let currency = Currency::parse(&req.currency)?;
+
+    // The whole-batch funds check happens before commitment: a batch that
+    // cannot be covered is refused as a whole and reserves nothing.
+    let mut gross = Decimal::ZERO;
+    for item in &req.items {
+        gross += item.amount;
+    }
+    let mut required = gross;
+    for _ in 0..req.items.len() {
+        required += fee;
+    }
+    let view = deposits::balance_view(pool, req.account_id, currency).await?;
+    if required > view.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, required {} \
+             for the whole batch ({} items plus {} fee each)",
+            req.currency, view.available, required, req.items.len(), fee
+        )));
+    }
+
+    // FR-411: claim the idempotency key before anything moves.
+    let claimed = sqlx::query(
+        "INSERT INTO operations (idempotency_key, kind, result) \
+         VALUES ($1, 'payment_batch', $2) \
+         ON CONFLICT (idempotency_key) DO NOTHING",
+    )
+    .bind(&req.idempotency_key)
+    .bind(serde_json::json!({ "status": "in_progress" }))
+    .execute(pool)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Err(Error::refused(format!(
+            "a batch with key '{}' is already in progress; it will not be run twice",
+            req.idempotency_key
+        )));
+    }
+
+    let batch_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_batches (id, account_id, currency, status, item_count, created_by) \
+         VALUES ($1, $2, $3, 'open', $4, $5)",
+    )
+    .bind(batch_id)
+    .bind(req.account_id)
+    .bind(&req.currency)
+    .bind(req.items.len() as i32)
+    .bind(&req.actor)
+    .execute(pool)
+    .await?;
+
+    for (seq, item) in req.items.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO payment_batch_items (id, batch_id, seq, beneficiary_id, amount, reference) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(batch_id)
+        .bind(seq as i32)
+        .bind(item.beneficiary_id)
+        .bind(item.amount)
+        .bind(&item.reference)
+        .execute(pool)
+        .await?;
+    }
+
+    // Process each item: one commercial intent per item, each reserving
+    // its own capacity at acceptance (TR-22 via submit_payment). A
+    // rejected item never hides the others (FR-409).
+    let mut outcomes = Vec::with_capacity(req.items.len());
+    let mut submitted_count = 0usize;
+    let mut rejected_count = 0usize;
+    let mut total_amount = Decimal::ZERO;
+    let mut total_fees = Decimal::ZERO;
+
+    for (seq, item) in req.items.iter().enumerate() {
+        let attempt = payments::submit_payment(
+            pool,
+            SubmitPaymentRequest {
+                account_id: req.account_id,
+                beneficiary_id: item.beneficiary_id,
+                currency: req.currency.clone(),
+                amount: item.amount,
+                reference: item.reference.clone(),
+                instant_requested: false,
+                actor: req.actor.clone(),
+            },
+        )
+        .await;
+
+        match attempt {
+            Ok(sub) => {
+                sqlx::query(
+                    "UPDATE payment_batch_items SET outcome = 'submitted', payment_id = $2 \
+                     WHERE batch_id = $1 AND seq = $3",
+                )
+                .bind(batch_id)
+                .bind(sub.payment_id)
+                .bind(seq as i32)
+                .execute(pool)
+                .await?;
+                submitted_count += 1;
+                total_amount += item.amount;
+                total_fees += fee;
+                outcomes.push(BatchItemOutcome {
+                    seq,
+                    submitted: true,
+                    payment_id: Some(sub.payment_id),
+                    reason: None,
+                });
+            }
+            Err(e) => {
+                // FR-806: the per-item reason is plain language.
+                let reason = e.to_string();
+                sqlx::query(
+                    "UPDATE payment_batch_items SET outcome = 'rejected', rejection_reason = $2 \
+                     WHERE batch_id = $1 AND seq = $3",
+                )
+                .bind(batch_id)
+                .bind(&reason)
+                .bind(seq as i32)
+                .execute(pool)
+                .await?;
+                rejected_count += 1;
+                outcomes.push(BatchItemOutcome {
+                    seq,
+                    submitted: false,
+                    payment_id: None,
+                    reason: Some(reason),
+                });
+            }
+        }
+    }
+
+    let total_cost = total_amount + total_fees;
+
+    // Close the batch, store the outcome under the claimed key, and audit
+    // (FR-901) — together, so the rail and the record agree.
+    let result_json = serde_json::json!({
+        "status": "complete",
+        "batch_id": batch_id.to_string(),
+        "item_count": req.items.len(),
+        "submitted_count": submitted_count,
+        "rejected_count": rejected_count,
+        "total_amount": total_amount.to_string(),
+        "total_fees": total_fees.to_string(),
+        "total_cost": total_cost.to_string(),
+        "items": outcomes.iter().map(|o| serde_json::json!({
+            "seq": o.seq,
+            "submitted": o.submitted,
+            "payment_id": o.payment_id.map(|p| p.to_string()),
+            "reason": o.reason,
+        })).collect::<Vec<_>>(),
+    });
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE payment_batches SET status = 'closed', total_amount = $2, total_fee = $3 WHERE id = $1",
+    )
+    .bind(batch_id)
+    .bind(total_amount)
+    .bind(total_fees)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE operations SET result = $2 WHERE idempotency_key = $1 AND kind = 'payment_batch'",
+    )
+    .bind(&req.idempotency_key)
+    .bind(result_json)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'payment_batch_submitted', 'payment_batch', $2, $3)",
+    )
+    .bind(&req.actor)
+    .bind(batch_id.to_string())
+    .bind(serde_json::json!({
+        "currency": req.currency,
+        "item_count": req.items.len(),
+        "submitted_count": submitted_count,
+        "rejected_count": rejected_count,
+        "total_amount": total_amount.to_string(),
+        "total_fees": total_fees.to_string(),
+        "total_cost": total_cost.to_string(),
+    }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(BatchResult {
+        batch_id,
+        duplicated: false,
+        item_count: req.items.len(),
+        submitted_count,
+        rejected_count,
+        total_amount,
+        total_fees,
+        total_cost,
+        items: outcomes,
+    })
+}

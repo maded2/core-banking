@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod audit;
+pub mod batches;
 pub mod conversion;
 pub mod credits;
 pub mod deposits;

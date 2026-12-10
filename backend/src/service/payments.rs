@@ -112,7 +112,7 @@ pub async fn list_beneficiaries(pool: &PgPool, account_id: Uuid) -> Result<Vec<B
 // Payment configuration and disclosure
 // ---------------------------------------------------------------------------
 
-struct PaymentConfig {
+pub(crate) struct PaymentConfig {
     vendor_cut_off: NaiveTime,
     scheme_cut_off: NaiveTime,
     funding_cut_off: NaiveTime,
@@ -123,7 +123,7 @@ struct PaymentConfig {
     fee_scheme: Decimal,
 }
 
-async fn load_config(pool: &PgPool, currency: &str) -> Result<PaymentConfig> {
+pub(crate) async fn load_config(pool: &PgPool, currency: &str) -> Result<PaymentConfig> {
     let row = sqlx::query(
         "SELECT vendor_cut_off, scheme_cut_off, funding_cut_off, instant_available, \
          value_date_lag_days, fee_vendor, fee_correspondent, fee_scheme \
@@ -152,7 +152,7 @@ async fn load_config(pool: &PgPool, currency: &str) -> Result<PaymentConfig> {
 
 /// FR-419 / DR-17: the three layers collapse into one customer-visible
 /// price. The breakdown is disclosed alongside it.
-fn fee_total(cfg: &PaymentConfig) -> Decimal {
+pub(crate) fn fee_total(cfg: &PaymentConfig) -> Decimal {
     cfg.fee_vendor + cfg.fee_correspondent + cfg.fee_scheme
 }
 
@@ -276,7 +276,7 @@ pub struct PaymentSubmission {
     pub reservation_movement_id: Uuid,
 }
 
-async fn require_account_open(pool: &PgPool, account_id: Uuid) -> Result<()> {
+pub(crate) async fn require_account_open(pool: &PgPool, account_id: Uuid) -> Result<()> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
         .bind(account_id)
         .fetch_optional(pool)
@@ -324,14 +324,23 @@ async fn check_screening(
     beneficiary_id: Uuid,
     currency: &str,
 ) -> Result<()> {
+    // Scope semantics: a decision with a beneficiary_id is
+    // beneficiary-scoped (account_id is optional context); a decision
+    // with no beneficiary_id is account-scoped and blocks everything on
+    // the account. A beneficiary-scoped decision never blocks its
+    // neighbours.
+    const SCOPE: &str = "(
+            (beneficiary_id = $2 AND (account_id IS NULL OR account_id = $1))
+         OR (beneficiary_id IS NULL AND account_id = $1)
+        )";
+
     // Hard stop first: the funding partner's block wins over everything.
-    let fp_block: Option<(String, Option<String>)> = sqlx::query_as(
+    let fp_block: Option<(String, Option<String>)> = sqlx::query_as(&format!(
         "SELECT reason_code, reason FROM screening_decisions \
-         WHERE decision = 'block' AND origin = 'funding_partner' \
-           AND (account_id = $1 OR beneficiary_id = $2) \
+         WHERE decision = 'block' AND origin = 'funding_partner' AND {SCOPE} \
            AND (currency IS NULL OR currency = $3) \
          ORDER BY created_at LIMIT 1",
-    )
+    ))
     .bind(account_id)
     .bind(beneficiary_id)
     .bind(currency)
@@ -347,17 +356,16 @@ async fn check_screening(
 
     // Then our own screening, then the scheme's — each attributable.
     for origin in ["ours", "scheme"] {
-        let block: Option<(String, Option<String>)> = sqlx::query_as(
+        let block: Option<(String, Option<String>)> = sqlx::query_as(&format!(
             "SELECT reason_code, reason FROM screening_decisions \
-             WHERE decision = 'block' AND origin = $1 \
-               AND (account_id = $2 OR beneficiary_id = $3) \
-               AND (currency IS NULL OR currency = $4) \
+             WHERE decision = 'block' AND origin = $4 AND {SCOPE} \
+               AND (currency IS NULL OR currency = $3) \
              ORDER BY created_at LIMIT 1",
-        )
-        .bind(origin)
+        ))
         .bind(account_id)
         .bind(beneficiary_id)
         .bind(currency)
+        .bind(origin)
         .fetch_optional(pool)
         .await?;
         if let Some((code, reason)) = block {
