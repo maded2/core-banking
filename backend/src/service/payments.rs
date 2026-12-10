@@ -322,10 +322,10 @@ async fn require_beneficiary(
 /// decision-maker. The three refusal origins are distinguished by reason
 /// code — and the funding partner's block is a hard stop that cannot be
 /// overridden by anyone, including an allowance from another origin.
-async fn check_screening(
+pub(crate) async fn check_screening(
     pool: &PgPool,
     account_id: Uuid,
-    beneficiary_id: Uuid,
+    beneficiary_id: Option<Uuid>,
     currency: &str,
 ) -> Result<()> {
     // Scope semantics: a decision with a beneficiary_id is
@@ -395,7 +395,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
 
     // FR-418: screening before release — the single decision-maker is the
     // institution; origins are distinguished in the refusal.
-    check_screening(pool, req.account_id, req.beneficiary_id, &req.currency).await?;
+    check_screening(pool, req.account_id, Some(req.beneficiary_id), &req.currency).await?;
 
     if req.amount <= Decimal::ZERO {
         return Err(Error::validation("payment amount must be positive"));

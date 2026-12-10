@@ -397,7 +397,10 @@ async fn every_refusal_carries_an_actionable_reason() {
     assert!(msg.len() > 10, "refusal must be a real sentence, got: {msg}");
     assert!(msg.to_lowercase().contains("closed"), "names the problem: {msg}");
 
-    // Refusal 2: transfer without shared ownership evidence.
+    // Refusal 2: transfer beyond the available balance — the account is
+    // empty, so the refusal names the funds problem (FR-806). Note: US-301
+    // superseded the old ownership-evidence refusal — missing evidence now
+    // fails closed to third-party *treatment*, not to refusal.
     sqlx::query("UPDATE accounts SET status = 'open' WHERE id = $1")
         .bind(account)
         .execute(&db.pool)
@@ -418,5 +421,8 @@ async fn every_refusal_carries_an_actionable_reason() {
     .await
     .unwrap_err();
     let msg = format!("{err}").to_lowercase();
-    assert!(msg.contains("owner"), "names the problem: {msg}");
+    assert!(
+        msg.contains("insufficient") || msg.contains("available") || msg.contains("balance"),
+        "names the problem: {msg}"
+    );
 }

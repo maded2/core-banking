@@ -42,6 +42,25 @@ CREATE TABLE IF NOT EXISTS accounts (
     terms_snapshot  JSONB NOT NULL DEFAULT '{}'
 );
 
+-- FR-502 / DR-02: an ownership relationship is an evidence standard, not a
+-- data field — corroborated by registry verification, timestamped and
+-- versioned. FR-514: evidence expires on a defined cadence; a stale graph
+-- degrades to third-party rather than persisting a stale exemption.
+CREATE TABLE IF NOT EXISTS ownership_relationships (
+    id              UUID PRIMARY KEY,
+    from_account    UUID NOT NULL REFERENCES accounts(id),
+    to_account      UUID NOT NULL REFERENCES accounts(id),
+    relationship    TEXT NOT NULL CHECK (relationship = 'related_party'),
+    evidence_source TEXT NOT NULL,
+    verified_at     TIMESTAMPTZ NOT NULL,
+    valid_until     TIMESTAMPTZ,
+    version         INT NOT NULL DEFAULT 1,
+    CHECK (from_account <> to_account)
+);
+
+CREATE INDEX IF NOT EXISTS ownership_relationships_pair_idx
+    ON ownership_relationships (from_account, to_account);
+
 CREATE TABLE IF NOT EXISTS account_owners (
     account_id      UUID NOT NULL REFERENCES accounts(id),
     -- Legal owner and beneficial owner are recorded separately (FR-103).
@@ -104,6 +123,11 @@ CREATE TABLE IF NOT EXISTS movements (
     reference               TEXT,
     -- Source of funds where required (FR-308).
     source_of_funds         TEXT,
+    -- FR-502 / DR-02: ownership classification for transfer movements
+    -- (same_owner | related_party | third_party); NULL elsewhere.
+    ownership_class         TEXT
+                            CHECK (ownership_class IS NULL OR ownership_class IN
+                                   ('same_owner', 'related_party', 'third_party')),
     recorded_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -396,6 +420,7 @@ BEGIN
           OR NEW.counterpart_movement_id IS DISTINCT FROM OLD.counterpart_movement_id
           OR NEW.reference IS DISTINCT FROM OLD.reference
           OR NEW.source_of_funds IS DISTINCT FROM OLD.source_of_funds
+          OR NEW.ownership_class IS DISTINCT FROM OLD.ownership_class
           OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at)
     THEN
         RAISE EXCEPTION '% is append-only: only status and reason may change',

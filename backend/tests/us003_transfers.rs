@@ -298,29 +298,35 @@ async fn resubmission_with_same_key_moves_no_money_twice() {
 }
 
 // ---------------------------------------------------------------------------
-// FR-502 / DR-02: ownership is evidence, not assumption. A transfer between
-// accounts with no shared, evidenced owner fails closed — it is not treated
-// as an own-account transfer by default.
+// FR-501 / FR-502 / DR-02: US-301 supersedes US-003's refusal — transfers
+// work between any two accounts held; where a shared owner is not
+// evidenced the transfer fails closed to third-party *treatment*: it
+// proceeds, and the classification is recorded on the movements.
 // ---------------------------------------------------------------------------
 #[tokio::test]
-async fn transfer_without_evidenced_shared_owner_fails_closed() {
+async fn transfer_without_evidenced_shared_owner_fails_closed_to_third_party() {
     let db = TestDb::new().await;
     let alice = open_account_owned_by(&db, Uuid::now_v7()).await;
     let bob = open_account_owned_by(&db, Uuid::now_v7()).await;
     fund(&db, alice, "100.00").await;
 
-    let err = transfers::transfer(&db.pool, transfer_req(alice, bob, "10.00", "k-5"))
+    let result = transfers::transfer(&db.pool, transfer_req(alice, bob, "10.00", "k-5"))
         .await
-        .unwrap_err();
-    let msg = format!("{err}").to_lowercase();
-    assert!(
-        msg.contains("owner") || msg.contains("ownership") || msg.contains("third"),
-        "refusal should explain the ownership problem: {msg}"
-    );
+        .unwrap();
 
-    // Nothing moved.
-    assert_eq!(booked(&db, alice, Currency::Gbp).await, d("100.00"));
-    assert_eq!(booked(&db, bob, Currency::Gbp).await, d("0.00"));
+    // Both legs carry the third-party classification.
+    let classes: Vec<String> = sqlx::query_scalar(
+        "SELECT ownership_class FROM movements WHERE id = ANY($1)",
+    )
+    .bind([result.debit_movement_id, result.credit_movement_id])
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(classes, vec!["third_party".to_string(), "third_party".to_string()]);
+
+    // The money moved exactly once.
+    assert_eq!(booked(&db, alice, Currency::Gbp).await, d("90.00"));
+    assert_eq!(booked(&db, bob, Currency::Gbp).await, d("10.00"));
 }
 
 // ---------------------------------------------------------------------------

@@ -1,18 +1,25 @@
-//! Internal transfers (US-003, Epic 0).
+//! Internal transfers (US-003, US-301, Epic 0/3).
 //!
 //! Realises: FR-505 (atomic debit+credit, one transaction), FR-503
 //! (internal finality immediate — both legs cleared at submission, no
 //! scheme involved), FR-510 (reference on both sides), FR-411 (idempotency
 //! key: a resubmission returns the original outcome, moves no money twice),
-//! FR-502/DR-02 (ownership is evidence — no shared evidenced owner fails
-//! closed), FR-107 (closed accounts refuse operations), FR-901 (audit).
+//! FR-501/FR-502/DR-02 (ownership classification: same_owner / related_party
+//! / third_party — missing evidence fails closed to third-party
+//! *treatment*, never to refusal), FR-506 (third-party transfers carry the
+//! fraud expectations of external payments: screening applies), FR-513
+//! (refusals explain without disclosing counterparty data), FR-514 (stale
+//! evidence degrades to third-party), FR-107 (closed accounts refuse
+//! operations), FR-901 (audit).
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Money;
 use crate::service::deposits;
+use crate::service::payments;
 
 #[derive(Debug)]
 pub struct TransferRequest {
@@ -76,11 +83,38 @@ async fn require_open(pool: &PgPool, account: Uuid, label: &str) -> Result<()> {
     }
 }
 
-/// FR-502 / DR-02: ownership is an evidence standard, not a data field.
-/// An own-account transfer requires at least one party evidenced as owner
-/// of *both* accounts. Where that is not evidenced the transfer fails
-/// closed — it is never treated as own-account by default.
-async fn require_shared_owner(pool: &PgPool, from: Uuid, to: Uuid) -> Result<()> {
+/// FR-502 / DR-02: the ownership classification of a transfer between two
+/// accounts. It is an evidence standard, not a data field: same-owner needs
+/// a shared evidenced owner; related-party needs registry-corroborated,
+/// timestamped, versioned evidence that is still current; everything else
+/// fails closed to third-party (FR-502). FR-514: stale evidence degrades to
+/// third-party rather than persisting a stale exemption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnershipClass {
+    SameOwner,
+    RelatedParty,
+    ThirdParty,
+}
+
+impl OwnershipClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OwnershipClass::SameOwner => "same_owner",
+            OwnershipClass::RelatedParty => "related_party",
+            OwnershipClass::ThirdParty => "third_party",
+        }
+    }
+}
+
+/// Classify the ownership relationship between two accounts, FR-502/DR-02
+/// and FR-514.
+async fn classify_ownership(
+    pool: &PgPool,
+    from: Uuid,
+    to: Uuid,
+    now: DateTime<Utc>,
+) -> Result<OwnershipClass> {
+    // 1. A shared, evidenced owner on either account → same-owner.
     let shared: i64 = sqlx::query_scalar(
         "SELECT count(DISTINCT a.party_id)::bigint \
          FROM account_owners a JOIN account_owners b \
@@ -91,14 +125,33 @@ async fn require_shared_owner(pool: &PgPool, from: Uuid, to: Uuid) -> Result<()>
     .bind(to)
     .fetch_one(pool)
     .await?;
-    if shared == 0 {
-        return Err(Error::refused(
-            "no shared, evidenced owner between the two accounts; \
-             the transfer fails closed and would be treated as a third-party \
-             transfer, which this operation does not support",
-        ));
+    if shared > 0 {
+        return Ok(OwnershipClass::SameOwner);
     }
-    Ok(())
+
+    // 2. Registry-corroborated evidence, in either direction. FR-502:
+    //    timestamped and versioned — the *latest* version decides, so a
+    //    superseded-but-valid older row cannot rescue expired newer
+    //    evidence (FR-514).
+    let row = sqlx::query(
+        "SELECT valid_until FROM ownership_relationships \
+         WHERE (from_account = $1 AND to_account = $2) \
+            OR (from_account = $2 AND to_account = $1) \
+         ORDER BY version DESC LIMIT 1",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(row) = row {
+        let valid_until: Option<DateTime<Utc>> = row.try_get("valid_until")?;
+        if valid_until.is_none_or(|until| until > now) {
+            return Ok(OwnershipClass::RelatedParty);
+        }
+    }
+
+    // 3. Fail closed: no evidence → third-party treatment, not refusal.
+    Ok(OwnershipClass::ThirdParty)
 }
 
 pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferResult> {
@@ -109,7 +162,18 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
 
     require_open(pool, req.from_account, "source").await?;
     require_open(pool, req.to_account, "destination").await?;
-    require_shared_owner(pool, req.from_account, req.to_account).await?;
+
+    // FR-501 / FR-502 / DR-02 / FR-514: classify; missing or stale evidence
+    // fails closed to third-party treatment.
+    let ownership = classify_ownership(pool, req.from_account, req.to_account, Utc::now()).await?;
+
+    // FR-506: third-party internal transfers carry the fraud expectations
+    // of external payments (adjusted for reduced settlement risk) — the
+    // destination account is screened before release. FR-513: the refusal
+    // is attributable but never discloses counterparty data.
+    if ownership == OwnershipClass::ThirdParty {
+        payments::check_screening(pool, req.to_account, None, req.money.currency.code()).await?;
+    }
 
     // FR-505 / availability: the debit is checked against *available*
     // balance (held and pending money is not spendable) and refused before
@@ -132,8 +196,9 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
     // both legs are cleared at submission, no scheme in the path.
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, reference, counterpart_movement_id) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7)",
+         value_date, booking_date, status, reference, counterpart_movement_id, \
+         ownership_class) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7, $8)",
     )
     .bind(debit_id)
     .bind(req.from_account)
@@ -142,13 +207,15 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
     .bind(req.value_date)
     .bind(&req.reference)
     .bind(credit_id)
+    .bind(ownership.as_str())
     .execute(&mut *tx)
     .await?;
 
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, reference, counterpart_movement_id) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7)",
+         value_date, booking_date, status, reference, counterpart_movement_id, \
+         ownership_class) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8)",
     )
     .bind(credit_id)
     .bind(req.to_account)
@@ -157,6 +224,7 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
     .bind(req.value_date)
     .bind(&req.reference)
     .bind(debit_id)
+    .bind(ownership.as_str())
     .execute(&mut *tx)
     .await?;
 
@@ -188,6 +256,7 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
         "amount": req.money.amount.to_string(),
         "reference": req.reference,
         "value_date": req.value_date.to_string(),
+        "ownership_class": ownership.as_str(),
     }))
     .execute(&mut *tx)
     .await?;
