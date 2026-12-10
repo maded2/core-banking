@@ -130,6 +130,36 @@ CREATE TABLE IF NOT EXISTS suspense (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- ---------------------------------------------------------------------------
+-- FX rates and conversion quotes (US-103, FR-205/FR-207).
+-- The rate *policy* is Q-09 (negotiable); the quote record carries every
+-- disclosure component so execution can be checked against what the
+-- customer saw before committing.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    from_ccy  TEXT NOT NULL,
+    to_ccy    TEXT NOT NULL,
+    rate      NUMERIC(20,10) NOT NULL CHECK (rate > 0),
+    PRIMARY KEY (from_ccy, to_ccy)
+);
+
+CREATE TABLE IF NOT EXISTS fx_quotes (
+    id           UUID PRIMARY KEY,
+    account_id   UUID NOT NULL REFERENCES accounts(id),
+    from_ccy     TEXT NOT NULL,
+    to_ccy       TEXT NOT NULL,
+    amount_from  NUMERIC(20,6) NOT NULL CHECK (amount_from > 0),
+    rate         NUMERIC(20,10) NOT NULL,
+    spread       NUMERIC(10,6) NOT NULL,
+    amount_to    NUMERIC(20,6) NOT NULL,
+    quoted_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at   TIMESTAMPTZ NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'open'
+                 CHECK (status IN ('open', 'executed', 'expired')),
+    actor        TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS movements_account_currency_idx
     ON movements (account_id, currency, value_date);
 

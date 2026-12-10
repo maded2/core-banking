@@ -325,10 +325,13 @@ pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -
     let held: Decimal = row.try_get("held")?;
     let pending: Decimal = row.try_get("pending")?;
 
-    let booked = credit - debit;
+    let booked = (credit - debit).normalize();
     // Available: cleared money, minus what is held, minus what is still
     // pending. Held/received amounts are already inside booked.
-    let available = booked - held - pending;
+    // Display values are normalised to the value's natural scale
+    // (FR-206: computed unrounded, rounded for display) — whole yen for
+    // JPY, for example.
+    let available = (booked - held - pending).normalize();
 
     let negative_debt = (booked < Decimal::ZERO).then(|| {
         format!(

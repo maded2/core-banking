@@ -1,0 +1,258 @@
+//! Balance conversion (US-103, Epic 1).
+//!
+//! Realises: FR-205 (rate, timestamp, spread, rounding and both resulting
+//! amounts disclosed *before* commitment), FR-207 (expired quotes refused
+//! at execution with a defined, disclosed behaviour), FR-206/DR-16
+//! (rounding to the currency minor unit, including zero-decimal JPY),
+//! FR-217 (refusals distinguish "not convertible" from "insufficient
+//! funds"), FR-901 (conversion audited).
+//!
+//! The rate *policy* (where the rate comes from, how spread is set) is
+//! Q-09 — negotiable. What is not negotiable at this layer: every
+//! disclosure component is recorded with the quote, execution moves
+//! exactly what was disclosed, and an expired quote never executes.
+
+use chrono::{DateTime, Duration, Utc};
+use rust_decimal::Decimal;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+use crate::money::Currency;
+use crate::service::deposits;
+
+pub struct QuoteRequest {
+    pub account_id: Uuid,
+    pub from_currency: Currency,
+    pub to_currency: Currency,
+    pub amount_from: Decimal,
+    /// Quote validity window in seconds (FR-207).
+    pub ttl_seconds: i64,
+    /// Spread disclosure component (FR-205).
+    pub spread: Decimal,
+    pub actor: String,
+}
+
+/// A conversion quote: everything the customer must see *before* committing
+/// (FR-205).
+#[derive(Debug)]
+pub struct Quote {
+    pub id: Uuid,
+    pub from_currency: Currency,
+    pub to_currency: Currency,
+    pub amount_from: Decimal,
+    pub rate: Decimal,
+    pub spread: Decimal,
+    pub amount_to: Decimal,
+    pub quoted_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub struct ExecuteRequest {
+    pub quote_id: Uuid,
+    pub actor: String,
+}
+
+#[derive(Debug)]
+pub struct ConversionResult {
+    pub debit_movement_id: Uuid,
+    pub credit_movement_id: Uuid,
+    pub amount_from: Decimal,
+    pub amount_to: Decimal,
+}
+
+/// Quote a conversion: disclose everything (FR-205), commit nothing.
+/// Refusals distinguish "not convertible" from "insufficient funds"
+/// (FR-217) — different reasons, never one generic error.
+pub async fn quote_conversion(pool: &PgPool, req: QuoteRequest) -> Result<Quote> {
+    // FR-217: "not convertible" — no rate exists for this pair.
+    let rate = sqlx::query_scalar::<_, Decimal>(
+        "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+    )
+    .bind(req.from_currency.code())
+    .bind(req.to_currency.code())
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        Error::refused(format!(
+            "{} is not convertible to {}: no conversion rate is available for this pair",
+            req.from_currency, req.to_currency
+        ))
+    })?;
+
+    // FR-217: "insufficient funds" — distinct reason, distinct message.
+    let view = deposits::balance_view(pool, req.account_id, req.from_currency).await?;
+    if req.amount_from > view.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, requested {}",
+            req.from_currency, view.available, req.amount_from
+        )));
+    }
+
+    let effective = rate - req.spread;
+    if effective <= Decimal::ZERO {
+        return Err(Error::refused(format!(
+            "conversion is not available: rate {rate} minus spread {} leaves no positive value",
+            req.spread
+        )));
+    }
+
+    // FR-206 / DR-16: rounding to the target currency's minor unit —
+    // zero-decimal JPY included.
+    let amount_to = (req.amount_from * effective).round_dp(req.to_currency.exponent());
+
+    let id = Uuid::now_v7();
+    let quoted_at = Utc::now();
+    let expires_at = quoted_at + Duration::seconds(req.ttl_seconds);
+
+    // Persist the quote so execution can be checked against exactly what
+    // the customer saw (FR-205, FR-207).
+    sqlx::query(
+        "INSERT INTO fx_quotes (id, account_id, from_ccy, to_ccy, amount_from, \
+         rate, spread, amount_to, quoted_at, expires_at, status, actor) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'open', $11)",
+    )
+    .bind(id)
+    .bind(req.account_id)
+    .bind(req.from_currency.code())
+    .bind(req.to_currency.code())
+    .bind(req.amount_from)
+    .bind(rate)
+    .bind(req.spread)
+    .bind(amount_to)
+    .bind(quoted_at)
+    .bind(expires_at)
+    .bind(&req.actor)
+    .execute(pool)
+    .await?;
+
+    Ok(Quote {
+        id,
+        from_currency: req.from_currency,
+        to_currency: req.to_currency,
+        amount_from: req.amount_from,
+        rate,
+        spread: req.spread,
+        amount_to,
+        quoted_at,
+        expires_at,
+    })
+}
+
+/// Execute a quote. FR-207: an expired quote is refused with a disclosed
+/// reason and moves nothing. FR-205: the money moves exactly as disclosed.
+pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<ConversionResult> {
+    let row = sqlx::query(
+        "SELECT account_id, from_ccy, to_ccy, amount_from, rate, spread, amount_to, \
+         expires_at, status FROM fx_quotes WHERE id = $1",
+    )
+    .bind(req.quote_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("quote {}", req.quote_id)))?;
+
+    let account_id: Uuid = row.try_get("account_id")?;
+    let from_currency = Currency::parse(&row.try_get::<String, _>("from_ccy")?)?;
+    let to_currency = Currency::parse(&row.try_get::<String, _>("to_ccy")?)?;
+    let amount_from: Decimal = row.try_get("amount_from")?;
+    let amount_to: Decimal = row.try_get("amount_to")?;
+    let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+    let status: String = row.try_get("status")?;
+
+    if status != "open" {
+        return Err(Error::refused(format!(
+            "quote {} is {status}; it can no longer be executed",
+            req.quote_id
+        )));
+    }
+
+    // FR-207: the quote is no longer valid at execution — defined and
+    // disclosed behaviour: refuse, mark expired, move nothing.
+    if Utc::now() > expires_at {
+        sqlx::query("UPDATE fx_quotes SET status = 'expired' WHERE id = $1")
+            .bind(req.quote_id)
+            .execute(pool)
+            .await?;
+        return Err(Error::refused(format!(
+            "the conversion quote expired at {expires_at} and is no longer valid; \
+             request a new quote to convert at the current rate"
+        )));
+    }
+
+    // Re-check funds at execution — the balance may have moved since the
+    // quote was issued.
+    let view = deposits::balance_view(pool, account_id, from_currency).await?;
+    if amount_from > view.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, requested {}",
+            from_currency, view.available, amount_from
+        )));
+    }
+
+    let debit_id = Uuid::now_v7();
+    let credit_id = Uuid::now_v7();
+    let today = Utc::now().date_naive();
+
+    let mut tx = pool.begin().await?;
+
+    // One atomic conversion: debit and credit move together, exactly the
+    // amounts disclosed in the quote (FR-205).
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'conversion', $6, $7)",
+    )
+    .bind(debit_id)
+    .bind(account_id)
+    .bind(from_currency.code())
+    .bind(amount_from)
+    .bind(today)
+    .bind(credit_id)
+    .bind(req.quote_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'conversion', $6, $7)",
+    )
+    .bind(credit_id)
+    .bind(account_id)
+    .bind(to_currency.code())
+    .bind(amount_to)
+    .bind(today)
+    .bind(debit_id)
+    .bind(req.quote_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1")
+        .bind(req.quote_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // FR-901: who converted, what, when.
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'conversion_executed', 'movement', $2, $3)",
+    )
+    .bind(&req.actor)
+    .bind(debit_id.to_string())
+    .bind(serde_json::json!({
+        "quote_id": req.quote_id.to_string(),
+        "from": {"currency": from_currency.code(), "amount": amount_from.to_string()},
+        "to": {"currency": to_currency.code(), "amount": amount_to.to_string()},
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(ConversionResult {
+        debit_movement_id: debit_id,
+        credit_movement_id: credit_id,
+        amount_from,
+        amount_to,
+    })
+}
