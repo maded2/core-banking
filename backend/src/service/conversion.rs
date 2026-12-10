@@ -256,3 +256,234 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
         amount_to,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Cross-currency own-account transfers (US-302, FR-504 → FR-205/206/207)
+// ---------------------------------------------------------------------------
+
+pub struct CrossCurrencyTransferRequest {
+    pub from_account: Uuid,
+    pub to_account: Uuid,
+    pub from_currency: Currency,
+    pub to_currency: Currency,
+    pub amount_from: Decimal,
+    pub ttl_seconds: i64,
+    pub spread: Decimal,
+    pub actor: String,
+}
+
+#[derive(Debug)]
+pub struct CrossCurrencyQuote {
+    pub quote_id: Uuid,
+    pub rate: Decimal,
+    pub spread: Decimal,
+    pub amount_from: Decimal,
+    pub amount_to: Decimal,
+    pub quoted_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub struct CrossCurrencyTransferResult {
+    pub debit_movement_id: Uuid,
+    pub credit_movement_id: Uuid,
+    pub amount_from: Decimal,
+    pub amount_to: Decimal,
+}
+
+pub async fn quote_cross_currency_transfer(
+    pool: &PgPool,
+    req: CrossCurrencyTransferRequest,
+) -> Result<CrossCurrencyQuote> {
+    // FR-217 style: "not convertible" — no rate exists for this pair.
+    let rate = sqlx::query_scalar::<_, Decimal>(
+        "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+    )
+    .bind(req.from_currency.code())
+    .bind(req.to_currency.code())
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        Error::refused(format!(
+            "{} is not convertible to {}: no conversion rate is available for this pair",
+            req.from_currency, req.to_currency
+        ))
+    })?;
+
+    // "Insufficient funds" — a distinct reason (FR-217).
+    let view = deposits::balance_view(pool, req.from_account, req.from_currency).await?;
+    if req.amount_from > view.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, requested {}",
+            req.from_currency, view.available, req.amount_from
+        )));
+    }
+
+    let effective = rate - req.spread;
+    if effective <= Decimal::ZERO {
+        return Err(Error::refused(format!(
+            "conversion is not available: rate {rate} minus spread {} leaves no positive value",
+            req.spread
+        )));
+    }
+
+    // FR-206 / DR-16: rounding to the target currency's minor unit.
+    let amount_to = (req.amount_from * effective).round_dp(req.to_currency.exponent());
+
+    let quote_id = Uuid::now_v7();
+    let quoted_at = Utc::now();
+    let expires_at = quoted_at + Duration::seconds(req.ttl_seconds);
+
+    sqlx::query(
+        "INSERT INTO fx_quotes (id, account_id, credit_account, from_ccy, to_ccy, \
+         amount_from, rate, spread, amount_to, quoted_at, expires_at, status, actor) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'open', $12)",
+    )
+    .bind(quote_id)
+    .bind(req.from_account)
+    .bind(req.to_account)
+    .bind(req.from_currency.code())
+    .bind(req.to_currency.code())
+    .bind(req.amount_from)
+    .bind(rate)
+    .bind(req.spread)
+    .bind(amount_to)
+    .bind(quoted_at)
+    .bind(expires_at)
+    .bind(&req.actor)
+    .execute(pool)
+    .await?;
+
+    Ok(CrossCurrencyQuote {
+        quote_id,
+        rate,
+        spread: req.spread,
+        amount_from: req.amount_from,
+        amount_to,
+        quoted_at,
+        expires_at,
+    })
+}
+
+pub async fn execute_cross_currency_transfer(
+    pool: &PgPool,
+    quote_id: Uuid,
+    actor: &str,
+) -> Result<CrossCurrencyTransferResult> {
+    let row = sqlx::query(
+        "SELECT account_id, credit_account, from_ccy, to_ccy, amount_from, amount_to, \
+         expires_at, status FROM fx_quotes WHERE id = $1",
+    )
+    .bind(quote_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("quote {quote_id}")))?;
+
+    let from_account: Uuid = row.try_get("account_id")?;
+    let to_account: Uuid = row
+        .try_get::<Option<Uuid>, _>("credit_account")?
+        .ok_or_else(|| Error::validation("quote has no destination account"))?;
+    let from_currency = Currency::parse(&row.try_get::<String, _>("from_ccy")?)?;
+    let to_currency = Currency::parse(&row.try_get::<String, _>("to_ccy")?)?;
+    let amount_from: Decimal = row.try_get("amount_from")?;
+    let amount_to: Decimal = row.try_get("amount_to")?;
+    let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+    let status: String = row.try_get("status")?;
+
+    if status != "open" {
+        return Err(Error::refused(format!(
+            "quote {quote_id} is {status}; it can no longer be executed"
+        )));
+    }
+
+    // FR-207: an expired quote is refused, marked, and moves nothing.
+    if Utc::now() > expires_at {
+        sqlx::query("UPDATE fx_quotes SET status = 'expired' WHERE id = $1")
+            .bind(quote_id)
+            .execute(pool)
+            .await?;
+        return Err(Error::refused(format!(
+            "the conversion quote expired at {expires_at} and is no longer valid; \
+             request a new quote to transfer at the current rate"
+        )));
+    }
+
+    // Re-check funds at execution — the balance may have moved since the
+    // quote was issued.
+    let view = deposits::balance_view(pool, from_account, from_currency).await?;
+    if amount_from > view.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, requested {}",
+            from_currency, view.available, amount_from
+        )));
+    }
+
+    let debit_id = Uuid::now_v7();
+    let credit_id = Uuid::now_v7();
+    let today = Utc::now().date_naive();
+
+    let mut tx = pool.begin().await?;
+
+    // FR-504 / FR-505: one atomic movement pair across the two accounts,
+    // exactly the amounts disclosed in the quote (FR-205).
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7)",
+    )
+    .bind(debit_id)
+    .bind(from_account)
+    .bind(from_currency.code())
+    .bind(amount_from)
+    .bind(today)
+    .bind(credit_id)
+    .bind(quote_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7)",
+    )
+    .bind(credit_id)
+    .bind(to_account)
+    .bind(to_currency.code())
+    .bind(amount_to)
+    .bind(today)
+    .bind(debit_id)
+    .bind(quote_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1")
+        .bind(quote_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // FR-901: who transferred, what, when.
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'cross_currency_transfer_executed', 'movement', $2, $3)",
+    )
+    .bind(actor)
+    .bind(debit_id.to_string())
+    .bind(serde_json::json!({
+        "quote_id": quote_id.to_string(),
+        "from_account": from_account.to_string(),
+        "to_account": to_account.to_string(),
+        "from": {"currency": from_currency.code(), "amount": amount_from.to_string()},
+        "to": {"currency": to_currency.code(), "amount": amount_to.to_string()},
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(CrossCurrencyTransferResult {
+        debit_movement_id: debit_id,
+        credit_movement_id: credit_id,
+        amount_from,
+        amount_to,
+    })
+}

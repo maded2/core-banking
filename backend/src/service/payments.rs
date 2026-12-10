@@ -19,8 +19,9 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::money::Currency;
+use crate::money::{Currency, Money};
 use crate::service::deposits;
+use crate::service::transfers;
 
 // ---------------------------------------------------------------------------
 // Beneficiaries (FR-404)
@@ -1018,7 +1019,11 @@ pub struct CreateScheduleRequest {
 pub struct ScheduleView {
     pub id: Uuid,
     pub account_id: Uuid,
-    pub beneficiary_id: Uuid,
+    /// FR-508: 'payment' (beneficiary-targeted) or 'transfer'
+    /// (own-account, to_account-targeted).
+    pub kind: String,
+    pub beneficiary_id: Option<Uuid>,
+    pub to_account: Option<Uuid>,
     pub currency: String,
     pub amount: Decimal,
     pub frequency: String,
@@ -1087,8 +1092,8 @@ fn advance_run_date(from: NaiveDate, frequency: &str) -> NaiveDate {
 
 async fn schedule_view(pool: &PgPool, schedule_id: Uuid) -> Result<ScheduleView> {
     let row = sqlx::query(
-        "SELECT account_id, beneficiary_id, currency, amount, frequency, reference, \
-         next_run_date, status FROM payment_schedules WHERE id = $1",
+        "SELECT account_id, kind, beneficiary_id, to_account, currency, amount, frequency, \
+         reference, next_run_date, status FROM payment_schedules WHERE id = $1",
     )
     .bind(schedule_id)
     .fetch_optional(pool)
@@ -1098,7 +1103,9 @@ async fn schedule_view(pool: &PgPool, schedule_id: Uuid) -> Result<ScheduleView>
     Ok(ScheduleView {
         id: schedule_id,
         account_id: row.try_get("account_id")?,
+        kind: row.try_get("kind")?,
         beneficiary_id: row.try_get("beneficiary_id")?,
+        to_account: row.try_get("to_account")?,
         currency: row.try_get("currency")?,
         amount: row.try_get("amount")?,
         frequency: row.try_get("frequency")?,
@@ -1162,8 +1169,8 @@ pub async fn create_schedule(pool: &PgPool, req: CreateScheduleRequest) -> Resul
 
 pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<ScheduleRunReport> {
     let rows = sqlx::query(
-        "SELECT id, account_id, beneficiary_id, currency, amount, frequency, reference, \
-         next_run_date FROM payment_schedules \
+        "SELECT id, account_id, kind, beneficiary_id, to_account, currency, amount, \
+         frequency, reference, next_run_date FROM payment_schedules \
          WHERE status = 'active' AND next_run_date <= $1 \
          ORDER BY next_run_date, id",
     )
@@ -1193,30 +1200,58 @@ pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<Schedu
             continue;
         }
 
-        let attempt = submit_payment(
-            pool,
-            SubmitPaymentRequest {
-                account_id: row.try_get("account_id")?,
-                beneficiary_id: row.try_get("beneficiary_id")?,
-                currency: row.try_get("currency")?,
-                amount: row.try_get("amount")?,
-                reference: row.try_get("reference")?,
-                instant_requested: false,
-                accept_post_funding: false,
-                actor: "schedule-engine".into(),
-            },
-        )
-        .await;
+        // FR-508: transfer schedules run through the transfer path — the
+        // same engine, the same rails, the same disclosed behaviour.
+        let kind: String = row.try_get("kind")?;
+        let attempt: Result<Option<Uuid>> = if kind == "transfer" {
+            let to_account: Uuid = row
+                .try_get::<Option<Uuid>, _>("to_account")?
+                .ok_or_else(|| Error::validation("transfer schedule has no destination"))?;
+            let currency = Currency::parse(&row.try_get::<String, _>("currency")?)?;
+            // NUMERIC(20,6) reads back at scale 6; normalise to the value's
+            // natural scale so Money's minor-unit check sees the real figure.
+            let money = Money::new(row.try_get::<Decimal, _>("amount")?.normalize(), currency)?;
+            transfers::transfer(
+                pool,
+                transfers::TransferRequest {
+                    from_account: row.try_get("account_id")?,
+                    to_account,
+                    money,
+                    reference: row.try_get("reference")?,
+                    idempotency_key: format!("schedule-transfer-{schedule_id}-{run_date}"),
+                    value_date: run_date,
+                    actor: "schedule-engine".into(),
+                },
+            )
+            .await
+            .map(|_| None)
+        } else {
+            submit_payment(
+                pool,
+                SubmitPaymentRequest {
+                    account_id: row.try_get("account_id")?,
+                    beneficiary_id: row.try_get("beneficiary_id")?,
+                    currency: row.try_get("currency")?,
+                    amount: row.try_get("amount")?,
+                    reference: row.try_get("reference")?,
+                    instant_requested: false,
+                    accept_post_funding: false,
+                    actor: "schedule-engine".into(),
+                },
+            )
+            .await
+            .map(|sub| Some(sub.payment_id))
+        };
 
         match attempt {
-            Ok(sub) => {
+            Ok(payment_id) => {
                 sqlx::query(
                     "INSERT INTO schedule_runs (schedule_id, run_date, outcome, payment_id) \
                      VALUES ($1, $2, 'submitted', $3)",
                 )
                 .bind(schedule_id)
                 .bind(run_date)
-                .bind(sub.payment_id)
+                .bind(payment_id)
                 .execute(pool)
                 .await?;
                 report.payments_submitted += 1;
@@ -1436,4 +1471,80 @@ pub async fn aged_pending_payments(
             })
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled own-account transfers (US-302, FR-508/509)
+// ---------------------------------------------------------------------------
+
+pub struct CreateTransferScheduleRequest {
+    pub account_id: Uuid,
+    pub to_account: Uuid,
+    pub currency: String,
+    pub amount: Decimal,
+    /// 'daily' | 'weekly' | 'monthly'
+    pub frequency: String,
+    pub next_run_date: NaiveDate,
+    pub reference: Option<String>,
+    pub actor: String,
+}
+
+pub async fn create_transfer_schedule(
+    pool: &PgPool,
+    req: CreateTransferScheduleRequest,
+) -> Result<ScheduleView> {
+    require_account_open(pool, req.account_id).await?;
+    require_account_open(pool, req.to_account).await?;
+    if req.account_id == req.to_account {
+        return Err(Error::validation(
+            "the source and destination accounts must differ",
+        ));
+    }
+    if req.amount <= Decimal::ZERO {
+        return Err(Error::validation("schedule amount must be positive"));
+    }
+    if !matches!(req.frequency.as_str(), "daily" | "weekly" | "monthly") {
+        return Err(Error::validation(format!(
+            "frequency must be daily, weekly or monthly, got '{}'",
+            req.frequency
+        )));
+    }
+
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_schedules (id, account_id, kind, to_account, currency, amount, \
+         frequency, reference, next_run_date, status, created_by) \
+         VALUES ($1, $2, 'transfer', $3, $4, $5, $6, $7, $8, 'active', $9)",
+    )
+    .bind(id)
+    .bind(req.account_id)
+    .bind(req.to_account)
+    .bind(&req.currency)
+    .bind(req.amount)
+    .bind(&req.frequency)
+    .bind(&req.reference)
+    .bind(req.next_run_date)
+    .bind(&req.actor)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'schedule_created', 'schedule', $2, $3)",
+    )
+    .bind(&req.actor)
+    .bind(id.to_string())
+    .bind(serde_json::json!({
+        "kind": "transfer",
+        "account_id": req.account_id.to_string(),
+        "to_account": req.to_account.to_string(),
+        "currency": req.currency,
+        "amount": req.amount.to_string(),
+        "frequency": req.frequency,
+        "next_run_date": req.next_run_date.to_string(),
+    }))
+    .execute(pool)
+    .await?;
+
+    schedule_view(pool, id).await
 }

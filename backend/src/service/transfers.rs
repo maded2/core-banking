@@ -13,13 +13,21 @@
 //! operations), FR-901 (audit).
 
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::money::Money;
+use crate::money::{Currency, Money};
 use crate::service::deposits;
 use crate::service::payments;
+
+/// FR-509: the reversal condition, stated with the transfer itself —
+/// before the customer relies on it, not after something goes wrong.
+pub const REVERSAL_POLICY: &str =
+    "This transfer can be reversed only while the receiving account still holds \
+     the funds — once the money is no longer recoverable there, reversal is not \
+     possible.";
 
 #[derive(Debug)]
 pub struct TransferRequest {
@@ -40,6 +48,9 @@ pub struct TransferResult {
     pub credit_movement_id: Uuid,
     /// True when this call was a resubmission returning the original outcome.
     pub duplicated: bool,
+    /// FR-509: the reversal condition, stated with the confirmation —
+    /// reversal is only possible while the funds are recoverable.
+    pub reversal_policy: String,
 }
 
 /// FR-411: look up a previously executed command by its idempotency key.
@@ -64,6 +75,7 @@ async fn find_original(pool: &PgPool, key: &str) -> Result<Option<TransferResult
         debit_movement_id: parse("debit_movement_id")?,
         credit_movement_id: parse("credit_movement_id")?,
         duplicated: true,
+        reversal_policy: REVERSAL_POLICY.to_string(),
     }))
 }
 
@@ -267,5 +279,144 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
         debit_movement_id: debit_id,
         credit_movement_id: credit_id,
         duplicated: false,
+        reversal_policy: REVERSAL_POLICY.to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Transfer reversal (US-302, FR-509)
+// ---------------------------------------------------------------------------
+
+pub struct ReverseTransferRequest {
+    /// The source leg (debit movement) of the original transfer.
+    pub original_debit_movement_id: Uuid,
+    pub reason: String,
+    pub value_date: chrono::NaiveDate,
+    pub actor: String,
+}
+
+#[derive(Debug)]
+pub struct ReversalResult {
+    pub reversal_debit_id: Uuid,
+    pub reversal_credit_id: Uuid,
+    pub amount: Decimal,
+}
+
+pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Result<ReversalResult> {
+    if req.reason.trim().is_empty() {
+        return Err(Error::validation(
+            "a reversal must carry a plain-language reason",
+        ));
+    }
+
+    // The original source leg (the transfer's debit).
+    let row = sqlx::query(
+        "SELECT account_id, currency, amount, direction, counterpart_movement_id, \
+         ownership_class, reference FROM movements WHERE id = $1",
+    )
+    .bind(req.original_debit_movement_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("movement {}", req.original_debit_movement_id)))?;
+
+    let direction: String = row.try_get("direction")?;
+    let ownership: Option<String> = row.try_get("ownership_class")?;
+    if direction != "debit" || ownership.is_none() {
+        return Err(Error::refused(
+            "only the source leg of a transfer can be reversed; \
+             this movement is not a transfer",
+        ));
+    }
+    let counterpart: Uuid = row
+        .try_get::<Option<Uuid>, _>("counterpart_movement_id")?
+        .ok_or_else(|| Error::validation("movement has no counterpart leg"))?;
+    let source_account: Uuid = row.try_get("account_id")?;
+    let currency = Currency::parse(&row.try_get::<String, _>("currency")?)?;
+    let amount: Decimal = row.try_get("amount")?;
+    let reference: Option<String> = row.try_get("reference")?;
+
+    // The destination leg.
+    let dest_row = sqlx::query("SELECT account_id FROM movements WHERE id = $1")
+        .bind(counterpart)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("counterpart movement {counterpart}")))?;
+    let dest_account: Uuid = dest_row.try_get("account_id")?;
+
+    // FR-509: reversal only where the funds are recoverable — the
+    // destination must still hold them.
+    let view = deposits::balance_view(pool, dest_account, currency).await?;
+    if view.booked < amount {
+        return Err(Error::refused(format!(
+            "the transfer is no longer recoverable: the destination account holds \
+             {} {}, less than the {} {} transferred — reversing would take it \
+             below zero",
+            view.booked, currency, amount, currency
+        )));
+    }
+
+    let rev_debit = Uuid::now_v7();
+    let rev_credit = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    // The mirror of the original: debit the destination, credit the source.
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, reason, reference, \
+         counterpart_movement_id, ownership_class) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9)",
+    )
+    .bind(rev_debit)
+    .bind(dest_account)
+    .bind(currency.code())
+    .bind(amount)
+    .bind(req.value_date)
+    .bind(req.reason.trim())
+    .bind(&reference)
+    .bind(rev_credit)
+    .bind(&ownership)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, reason, reference, \
+         counterpart_movement_id, ownership_class) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9)",
+    )
+    .bind(rev_credit)
+    .bind(source_account)
+    .bind(currency.code())
+    .bind(amount)
+    .bind(req.value_date)
+    .bind(req.reason.trim())
+    .bind(&reference)
+    .bind(rev_debit)
+    .bind(&ownership)
+    .execute(&mut *tx)
+    .await?;
+
+    // FR-901: who reversed, what, when, why.
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
+         VALUES ($1, 'transfer_reversed', 'movement', $2, $3, $4)",
+    )
+    .bind(&req.actor)
+    .bind(req.original_debit_movement_id.to_string())
+    .bind(serde_json::json!({
+        "reversal_debit_id": rev_debit.to_string(),
+        "reversal_credit_id": rev_credit.to_string(),
+        "amount": amount.to_string(),
+    }))
+    .bind(req.reason.trim())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(ReversalResult {
+        reversal_debit_id: rev_debit,
+        reversal_credit_id: rev_credit,
+        amount,
     })
 }

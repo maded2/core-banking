@@ -173,9 +173,12 @@ CREATE TABLE IF NOT EXISTS fx_rates (
 );
 
 CREATE TABLE IF NOT EXISTS fx_quotes (
-    id           UUID PRIMARY KEY,
-    account_id   UUID NOT NULL REFERENCES accounts(id),
-    from_ccy     TEXT NOT NULL,
+    id             UUID PRIMARY KEY,
+    account_id     UUID NOT NULL REFERENCES accounts(id),
+    -- FR-504: cross-currency *own-account* transfers debit one account and
+    -- credit another; NULL means both legs on `account_id` (US-103).
+    credit_account UUID REFERENCES accounts(id),
+    from_ccy       TEXT NOT NULL,
     to_ccy       TEXT NOT NULL,
     amount_from  NUMERIC(20,6) NOT NULL CHECK (amount_from > 0),
     rate         NUMERIC(20,10) NOT NULL,
@@ -282,10 +285,16 @@ CREATE TABLE IF NOT EXISTS payment_events (
 CREATE INDEX IF NOT EXISTS payment_events_payment_idx ON payment_events (payment_id, occurred_at);
 
 -- FR-408: scheduled and recurring instructions with skip/amend/cancel.
+-- FR-508: schedules are payments (beneficiary-targeted) or own-account
+-- transfers (to_account-targeted); exactly one target per kind, so the
+-- same skip/amend/cancel engine serves both.
 CREATE TABLE IF NOT EXISTS payment_schedules (
     id             UUID PRIMARY KEY,
     account_id     UUID NOT NULL REFERENCES accounts(id),
-    beneficiary_id UUID NOT NULL REFERENCES beneficiaries(id),
+    kind           TEXT NOT NULL DEFAULT 'payment'
+                   CHECK (kind IN ('payment', 'transfer')),
+    beneficiary_id UUID REFERENCES beneficiaries(id),
+    to_account     UUID REFERENCES accounts(id),
     currency       TEXT NOT NULL,
     amount         NUMERIC(20,6) NOT NULL CHECK (amount > 0),
     -- 'daily' | 'weekly' | 'monthly'
@@ -295,7 +304,9 @@ CREATE TABLE IF NOT EXISTS payment_schedules (
     status         TEXT NOT NULL DEFAULT 'active'
                    CHECK (status IN ('active', 'paused', 'cancelled')),
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    created_by     TEXT NOT NULL
+    created_by     TEXT NOT NULL,
+    CHECK ((kind = 'payment' AND beneficiary_id IS NOT NULL AND to_account IS NULL)
+        OR (kind = 'transfer' AND to_account IS NOT NULL AND beneficiary_id IS NULL))
 );
 
 -- FR-411: the run log is the schedule's idempotency rail — one run per
