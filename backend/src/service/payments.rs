@@ -1,0 +1,481 @@
+//! Payments out (US-201, Epic 2).
+//!
+//! Realises: FR-404 (beneficiaries, first-time vs previously used),
+//! FR-419/DR-17 (three fee layers collapse into one customer-visible
+//! price), FR-421/T-3 (the effective cut-off is the earliest binding
+//! constraint across vendor, scheme and funding partner — not the
+//! published scheme cut-off), FR-403 (expected value date told before
+//! submission), FR-420 ("instant" promised only where the route exists,
+//! stated plainly where it does not), FR-418 (screening refusals
+//! distinguish their origins; the funding partner's block is a hard stop
+//! that cannot be overridden), TR-22 (submission reserves capacity at
+//! acceptance — a held debit — not only at processing), TR-19 (the API
+//! acknowledges with a pending status handle; it never claims settlement),
+//! FR-901 (submission audited).
+
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use rust_decimal::Decimal;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+use crate::money::Currency;
+use crate::service::deposits;
+
+// ---------------------------------------------------------------------------
+// Beneficiaries (FR-404)
+// ---------------------------------------------------------------------------
+
+pub struct AddBeneficiaryRequest {
+    pub account_id: Uuid,
+    pub name: String,
+    pub currency: String,
+    pub scheme_details: serde_json::Value,
+    pub actor: String,
+}
+
+#[derive(Debug)]
+pub struct BeneficiaryView {
+    pub id: Uuid,
+    pub name: String,
+    pub currency: String,
+    /// True when this is the first time the beneficiary is used for the
+    /// account (FR-404 — first-time payees carry extra fraud attention,
+    /// Epic 5).
+    pub first_time: bool,
+}
+
+pub async fn add_beneficiary(pool: &PgPool, req: AddBeneficiaryRequest) -> Result<BeneficiaryView> {
+    // First-time vs previously used is decided by the database's own
+    // uniqueness: (account, name, currency).
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM beneficiaries WHERE account_id = $1 AND name = $2 AND currency = $3",
+    )
+    .bind(req.account_id)
+    .bind(&req.name)
+    .bind(&req.currency)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(id) = existing {
+        return Ok(BeneficiaryView {
+            id,
+            name: req.name,
+            currency: req.currency,
+            first_time: false,
+        });
+    }
+
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO beneficiaries (id, account_id, name, currency, scheme_details) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(req.account_id)
+    .bind(&req.name)
+    .bind(&req.currency)
+    .bind(&req.scheme_details)
+    .execute(pool)
+    .await?;
+
+    Ok(BeneficiaryView {
+        id,
+        name: req.name,
+        currency: req.currency,
+        first_time: true,
+    })
+}
+
+pub async fn list_beneficiaries(pool: &PgPool, account_id: Uuid) -> Result<Vec<BeneficiaryView>> {
+    let rows = sqlx::query(
+        "SELECT id, name, currency FROM beneficiaries \
+         WHERE account_id = $1 ORDER BY name, first_seen_at",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+
+    rows.iter()
+        .map(|row| {
+            Ok(BeneficiaryView {
+                id: row.try_get("id")?,
+                name: row.try_get("name")?,
+                currency: row.try_get("currency")?,
+                first_time: false, // listing never re-announces first-time use
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Payment configuration and disclosure
+// ---------------------------------------------------------------------------
+
+struct PaymentConfig {
+    vendor_cut_off: NaiveTime,
+    scheme_cut_off: NaiveTime,
+    funding_cut_off: NaiveTime,
+    instant_available: bool,
+    value_date_lag_days: i32,
+    fee_vendor: Decimal,
+    fee_correspondent: Decimal,
+    fee_scheme: Decimal,
+}
+
+async fn load_config(pool: &PgPool, currency: &str) -> Result<PaymentConfig> {
+    let row = sqlx::query(
+        "SELECT vendor_cut_off, scheme_cut_off, funding_cut_off, instant_available, \
+         value_date_lag_days, fee_vendor, fee_correspondent, fee_scheme \
+         FROM payment_configs WHERE currency = $1",
+    )
+    .bind(currency)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        Error::refused(format!(
+            "payments in {currency} are not offered: no payment configuration exists for this currency"
+        ))
+    })?;
+
+    Ok(PaymentConfig {
+        vendor_cut_off: row.try_get("vendor_cut_off")?,
+        scheme_cut_off: row.try_get("scheme_cut_off")?,
+        funding_cut_off: row.try_get("funding_cut_off")?,
+        instant_available: row.try_get("instant_available")?,
+        value_date_lag_days: row.try_get("value_date_lag_days")?,
+        fee_vendor: row.try_get("fee_vendor")?,
+        fee_correspondent: row.try_get("fee_correspondent")?,
+        fee_scheme: row.try_get("fee_scheme")?,
+    })
+}
+
+/// FR-419 / DR-17: the three layers collapse into one customer-visible
+/// price. The breakdown is disclosed alongside it.
+fn fee_total(cfg: &PaymentConfig) -> Decimal {
+    cfg.fee_vendor + cfg.fee_correspondent + cfg.fee_scheme
+}
+
+/// FR-421 / T-3: the effective cut-off is the **earliest binding
+/// constraint** across vendor, scheme and funding partner — and once the
+/// current time has passed it, it rolls to the next day. Only operations
+/// knows by how much earlier the funding partner is; the customer is told
+/// the earlier one.
+fn effective_cut_off(cfg: &PaymentConfig, now: DateTime<Utc>) -> (DateTime<Utc>, NaiveDate) {
+    let earliest = cfg
+        .vendor_cut_off
+        .min(cfg.scheme_cut_off)
+        .min(cfg.funding_cut_off);
+    let today = now.date_naive();
+    let today_cut = today
+        .and_time(earliest)
+        .and_utc();
+    if now <= today_cut {
+        (today_cut, today)
+    } else {
+        let tomorrow = today + Duration::days(1);
+        (tomorrow.and_time(earliest).and_utc(), tomorrow)
+    }
+}
+
+pub struct QuotePaymentRequest {
+    pub account_id: Uuid,
+    pub beneficiary_id: Uuid,
+    pub currency: String,
+    pub amount: Decimal,
+    pub instant_requested: bool,
+    pub actor: String,
+}
+
+/// The three fee layers that collapse into one customer-visible price
+/// (FR-419, DR-17).
+#[derive(Debug)]
+pub struct FeeBreakdown {
+    pub vendor: Decimal,
+    pub correspondent: Decimal,
+    pub scheme: Decimal,
+}
+
+#[derive(Debug)]
+pub struct PaymentQuote {
+    /// One customer-visible price (FR-419).
+    pub fee_total: Decimal,
+    pub fees: FeeBreakdown,
+    /// The earliest binding constraint across vendor, scheme and funding
+    /// partner — not the published scheme cut-off (FR-421, T-3).
+    pub effective_cut_off: DateTime<Utc>,
+    /// Told before submission (FR-403).
+    pub expected_value_date: NaiveDate,
+    /// "Instant" promised only where the route exists (FR-420).
+    pub instant: bool,
+    /// When instant is not available, the model says so without
+    /// appearing broken (FR-420).
+    pub instant_note: Option<String>,
+}
+
+pub async fn quote_payment(pool: &PgPool, req: QuotePaymentRequest) -> Result<PaymentQuote> {
+    require_account_open(pool, req.account_id).await?;
+    require_beneficiary(pool, req.beneficiary_id, req.account_id, &req.currency).await?;
+    let cfg = load_config(pool, &req.currency).await?;
+
+    let (cut_off, cut_day) = effective_cut_off(&cfg, Utc::now());
+
+    // FR-420: instant only where the route exists; where it does not, the
+    // model states "no instant route" plainly — whether or not it was asked
+    // for, so the absence never looks broken.
+    let instant = req.instant_requested && cfg.instant_available;
+    let instant_note = if cfg.instant_available {
+        None
+    } else {
+        Some(format!(
+            "no instant route is available for {}; the payment will use the standard route",
+            req.currency
+        ))
+    };
+
+    Ok(PaymentQuote {
+        fee_total: fee_total(&cfg),
+        fees: FeeBreakdown {
+            vendor: cfg.fee_vendor,
+            correspondent: cfg.fee_correspondent,
+            scheme: cfg.fee_scheme,
+        },
+        effective_cut_off: cut_off,
+        expected_value_date: cut_day + Duration::days(cfg.value_date_lag_days as i64),
+        instant,
+        instant_note,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Submission (TR-19, TR-22, FR-418)
+// ---------------------------------------------------------------------------
+
+pub struct SubmitPaymentRequest {
+    pub account_id: Uuid,
+    pub beneficiary_id: Uuid,
+    pub currency: String,
+    pub amount: Decimal,
+    pub reference: Option<String>,
+    pub instant_requested: bool,
+    pub actor: String,
+}
+
+/// What submission returns immediately: a status handle, never a
+/// settlement claim (TR-19).
+#[derive(Debug)]
+pub struct PaymentSubmission {
+    pub payment_id: Uuid,
+    /// Always "pending" at submission — outcomes arrive as events
+    /// (US-202 owns the state machine).
+    pub status: String,
+    pub fee_total: Decimal,
+    pub effective_cut_off: DateTime<Utc>,
+    pub expected_value_date: NaiveDate,
+    /// The capacity reservation created at acceptance (TR-22).
+    pub reservation_movement_id: Uuid,
+}
+
+async fn require_account_open(pool: &PgPool, account_id: Uuid) -> Result<()> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await?;
+    match status {
+        None => Err(Error::NotFound(format!("account {account_id}"))),
+        Some(s) if s != "open" => Err(Error::refused(format!(
+            "account is {s}; payments are only accepted from open accounts"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+async fn require_beneficiary(
+    pool: &PgPool,
+    beneficiary_id: Uuid,
+    account_id: Uuid,
+    currency: &str,
+) -> Result<()> {
+    let row = sqlx::query("SELECT account_id, currency FROM beneficiaries WHERE id = $1")
+        .bind(beneficiary_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("beneficiary {beneficiary_id}")))?;
+    let owner: Uuid = row.try_get("account_id")?;
+    let ccy: String = row.try_get("currency")?;
+    if owner != account_id {
+        return Err(Error::refused("the beneficiary does not belong to this account"));
+    }
+    if ccy != currency {
+        return Err(Error::refused(format!(
+            "the beneficiary is registered for {ccy}, not {currency}"
+        )));
+    }
+    Ok(())
+}
+
+/// FR-418: screening is the institution's obligation with exactly one
+/// decision-maker. The three refusal origins are distinguished by reason
+/// code — and the funding partner's block is a hard stop that cannot be
+/// overridden by anyone, including an allowance from another origin.
+async fn check_screening(
+    pool: &PgPool,
+    account_id: Uuid,
+    beneficiary_id: Uuid,
+    currency: &str,
+) -> Result<()> {
+    // Hard stop first: the funding partner's block wins over everything.
+    let fp_block: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT reason_code, reason FROM screening_decisions \
+         WHERE decision = 'block' AND origin = 'funding_partner' \
+           AND (account_id = $1 OR beneficiary_id = $2) \
+           AND (currency IS NULL OR currency = $3) \
+         ORDER BY created_at LIMIT 1",
+    )
+    .bind(account_id)
+    .bind(beneficiary_id)
+    .bind(currency)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((code, reason)) = fp_block {
+        return Err(Error::refused(format!(
+            "funding partner block (hard stop, cannot be overridden) [{}]: {}",
+            code,
+            reason.unwrap_or_else(|| "no reason given".into())
+        )));
+    }
+
+    // Then our own screening, then the scheme's — each attributable.
+    for origin in ["ours", "scheme"] {
+        let block: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT reason_code, reason FROM screening_decisions \
+             WHERE decision = 'block' AND origin = $1 \
+               AND (account_id = $2 OR beneficiary_id = $3) \
+               AND (currency IS NULL OR currency = $4) \
+             ORDER BY created_at LIMIT 1",
+        )
+        .bind(origin)
+        .bind(account_id)
+        .bind(beneficiary_id)
+        .bind(currency)
+        .fetch_optional(pool)
+        .await?;
+        if let Some((code, reason)) = block {
+            let label = if origin == "ours" {
+                "blocked by our screening"
+            } else {
+                "blocked by the scheme"
+            };
+            return Err(Error::refused(format!(
+                "{label} [{code}]: {}",
+                reason.unwrap_or_else(|| "no reason given".into())
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<PaymentSubmission> {
+    require_account_open(pool, req.account_id).await?;
+    require_beneficiary(pool, req.beneficiary_id, req.account_id, &req.currency).await?;
+    let cfg = load_config(pool, &req.currency).await?;
+
+    // FR-418: screening before release — the single decision-maker is the
+    // institution; origins are distinguished in the refusal.
+    check_screening(pool, req.account_id, req.beneficiary_id, &req.currency).await?;
+
+    if req.amount <= Decimal::ZERO {
+        return Err(Error::validation("payment amount must be positive"));
+    }
+
+    let fees = fee_total(&cfg);
+    let total_cost = req.amount + fees;
+
+    // Refused before commitment when funds cannot cover amount + fee.
+    let view = deposits::balance_view(pool, req.account_id, Currency::parse(&req.currency)?).await?;
+    if total_cost > view.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, required {} (amount {} + fee {})",
+            req.currency, view.available, total_cost, req.amount, fees
+        )));
+    }
+
+    let now = Utc::now();
+    let (cut_off, cut_day) = effective_cut_off(&cfg, now);
+    let expected_value_date = cut_day + Duration::days(cfg.value_date_lag_days as i64);
+    let instant = req.instant_requested && cfg.instant_available;
+
+    let payment_id = Uuid::now_v7();
+    let reservation_id = Uuid::now_v7();
+
+    let mut tx = pool.begin().await?;
+
+    // TR-19: the row is created as pending — a handle, not a settlement.
+    sqlx::query(
+        "INSERT INTO payments (id, account_id, beneficiary_id, currency, amount, \
+         fee_total, status, expected_value_date, effective_cut_off, instant, \
+         reference, reservation_movement_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11)",
+    )
+    .bind(payment_id)
+    .bind(req.account_id)
+    .bind(req.beneficiary_id)
+    .bind(&req.currency)
+    .bind(req.amount)
+    .bind(fees)
+    .bind(expected_value_date)
+    .bind(cut_off)
+    .bind(instant)
+    .bind(&req.reference)
+    .bind(reservation_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // TR-22: capacity reserved at acceptance — a held debit for the full
+    // cost (amount + fee), visible in the availability it reduces.
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, reason, reference) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'held', 'payment-reservation', $6, $7)",
+    )
+    .bind(reservation_id)
+    .bind(req.account_id)
+    .bind(&req.currency)
+    .bind(total_cost)
+    .bind(now.date_naive())
+    .bind(format!("capacity reservation for payment {payment_id}"))
+    .bind(&req.reference)
+    .execute(&mut *tx)
+    .await?;
+
+    // FR-901: who submitted, what, when — with the disclosed price.
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'payment_submitted', 'payment', $2, $3)",
+    )
+    .bind(&req.actor)
+    .bind(payment_id.to_string())
+    .bind(serde_json::json!({
+        "currency": req.currency,
+        "amount": req.amount.to_string(),
+        "fee_total": fees.to_string(),
+        "beneficiary_id": req.beneficiary_id.to_string(),
+        "effective_cut_off": cut_off.to_rfc3339(),
+        "expected_value_date": expected_value_date.to_string(),
+        "instant": instant,
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(PaymentSubmission {
+        payment_id,
+        status: "pending".into(),
+        fee_total: fees,
+        effective_cut_off: cut_off,
+        expected_value_date,
+        reservation_movement_id: reservation_id,
+    })
+}

@@ -164,6 +164,79 @@ CREATE TABLE IF NOT EXISTS fx_quotes (
     actor        TEXT NOT NULL
 );
 
+-- ---------------------------------------------------------------------------
+-- Payments out (US-201…, Epic 2). Beneficiaries, per-currency payment
+-- configuration (the three layers: vendor / scheme / funding — DR-17),
+-- the payment itself (three customer states — DR-19), and screening
+-- decisions with their origin (FR-418).
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS beneficiaries (
+    id             UUID PRIMARY KEY,
+    account_id     UUID NOT NULL REFERENCES accounts(id),
+    name           TEXT NOT NULL,
+    currency       TEXT NOT NULL,
+    scheme_details JSONB NOT NULL DEFAULT '{}',
+    first_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (account_id, name, currency)
+);
+
+-- Per-currency payment configuration: cut-offs from all three layers
+-- (FR-421: the customer's effective cut-off is the earliest binding
+-- constraint), instant-route availability (FR-420), value-date lag, and
+-- the three fee layers that collapse into one customer-visible price
+-- (FR-419, DR-17).
+CREATE TABLE IF NOT EXISTS payment_configs (
+    currency           TEXT PRIMARY KEY,
+    vendor_cut_off     TIME NOT NULL,
+    scheme_cut_off     TIME NOT NULL,
+    funding_cut_off    TIME NOT NULL,
+    instant_available  BOOLEAN NOT NULL DEFAULT FALSE,
+    value_date_lag_days INT NOT NULL DEFAULT 1,
+    fee_vendor         NUMERIC(20,6) NOT NULL DEFAULT 0,
+    fee_correspondent  NUMERIC(20,6) NOT NULL DEFAULT 0,
+    fee_scheme         NUMERIC(20,6) NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+    id                     UUID PRIMARY KEY,
+    account_id             UUID NOT NULL REFERENCES accounts(id),
+    beneficiary_id         UUID NOT NULL REFERENCES beneficiaries(id),
+    currency               TEXT NOT NULL,
+    amount                 NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    fee_total              NUMERIC(20,6) NOT NULL DEFAULT 0,
+    -- DR-19 / FR-402: exactly three customer states; returns and recalls
+    -- are events attached to a payment (later stories), never statuses.
+    status                 TEXT NOT NULL DEFAULT 'pending'
+                           CHECK (status IN ('pending', 'completed', 'failed')),
+    failure_reason         TEXT,
+    expected_value_date    DATE,
+    effective_cut_off      TIMESTAMPTZ,
+    instant                BOOLEAN NOT NULL DEFAULT FALSE,
+    reference              TEXT,
+    -- TR-22: submission reserves capacity at acceptance (a held debit
+    -- movement), not only at processing.
+    reservation_movement_id UUID,
+    submitted_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS payments_account_idx ON payments (account_id, submitted_at);
+
+-- FR-418: screening is the institution's obligation with exactly one
+-- decision-maker; the three refusal origins are distinguished by reason
+-- code, and the funding partner's block is a hard stop.
+CREATE TABLE IF NOT EXISTS screening_decisions (
+    id             UUID PRIMARY KEY,
+    origin         TEXT NOT NULL CHECK (origin IN ('ours', 'funding_partner', 'scheme')),
+    account_id     UUID REFERENCES accounts(id),
+    beneficiary_id UUID REFERENCES beneficiaries(id),
+    currency       TEXT,
+    decision       TEXT NOT NULL CHECK (decision IN ('block', 'allow')),
+    reason_code    TEXT NOT NULL,
+    reason         TEXT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE INDEX IF NOT EXISTS movements_account_currency_idx
     ON movements (account_id, currency, value_date);
 

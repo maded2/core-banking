@@ -312,7 +312,7 @@ pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -
                              AND status NOT IN ('failed','cancelled') \
                              THEN amount ELSE 0 END), 0) AS booked_credit, \
            coalesce(sum(CASE WHEN direction = 'debit' \
-                             AND status NOT IN ('failed','cancelled') \
+                             AND status NOT IN ('failed','cancelled','held') \
                              THEN amount ELSE 0 END), 0) AS booked_debit, \
            coalesce(sum(CASE WHEN status = 'held' THEN amount ELSE 0 END), 0) AS held, \
            coalesce(sum(CASE WHEN status = 'received' AND direction = 'credit' \
