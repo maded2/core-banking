@@ -54,7 +54,7 @@ pub struct BalanceView {
     pub negative_debt: Option<String>,
 }
 
-fn fetch_movement(row: &sqlx::postgres::PgRow) -> Result<Movement> {
+pub(crate) fn fetch_movement(row: &sqlx::postgres::PgRow) -> Result<Movement> {
     Ok(Movement {
         id: row.try_get("id")?,
         account_id: row.try_get("account_id")?,
@@ -76,7 +76,7 @@ fn fetch_movement(row: &sqlx::postgres::PgRow) -> Result<Movement> {
     })
 }
 
-const MOVEMENT_COLS: &str = "id, account_id, currency, amount, direction, value_date, \
+pub(crate) const MOVEMENT_COLS: &str = "id, account_id, currency, amount, direction, value_date, \
     booking_date, channel, counterparty, status, reason, counterpart_movement_id, \
     reference, source_of_funds, recorded_at";
 
