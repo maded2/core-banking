@@ -6,3 +6,9 @@
 
 # local scratch
 *.local.md
+
+# rust
+backend/target/
+
+# local env / secrets
+dev/.env

@@ -1,0 +1,153 @@
+-- Core banking schema.
+-- Each test run applies this file inside its own isolated Postgres schema
+-- (see backend/tests/common/mod.rs); production applies it to the ledger DB.
+--
+-- Ground rules from the requirements baseline:
+--   * TR-13 / FR-901 / FR-902: money-moving state is append-only.
+--     `movements` and `audit_log` may be inserted but never updated or
+--     deleted — enforced by triggers below, not by convention.
+--   * BR-01: every movement carries currency, amount, value date, booking date.
+--   * DR-01: one account identity, N per-currency balances.
+
+-- ---------------------------------------------------------------------------
+-- Accounts and ownership (US-001, FR-101..FR-107)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS products (
+    id              UUID PRIMARY KEY,
+    code            TEXT NOT NULL UNIQUE,          -- e.g. 'CURRENT', 'SAVINGS'
+    name            TEXT NOT NULL,
+    -- Interest behaviour is determined by the account type (FR-102).
+    pays_interest   BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Currencies this product may hold. Closed by default (FR-204):
+    -- an empty list means nothing is eligible.
+    eligible_currencies TEXT NOT NULL DEFAULT '{}',
+    -- Fee schedule and minimum-balance conditions, disclosed before
+    -- commitment (FR-1003, J-1). JSON for now; structured later.
+    fee_schedule    JSONB NOT NULL DEFAULT '{}',
+    min_balance     JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id              UUID PRIMARY KEY,
+    -- Identifier counterparties can use (FR-1003, US-001).
+    identifier      TEXT NOT NULL UNIQUE,
+    product_id      UUID NOT NULL REFERENCES products(id),
+    -- Exactly one account type, via its product (FR-102).
+    -- Lifecycle states (FR-107): open | frozen | dormant | closed.
+    status          TEXT NOT NULL DEFAULT 'open'
+                    CHECK (status IN ('open', 'frozen', 'dormant', 'closed')),
+    opened_on       DATE NOT NULL,
+    -- Terms snapshot in force at opening, reproducible later (FR-109).
+    terms_snapshot  JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS account_owners (
+    account_id      UUID NOT NULL REFERENCES accounts(id),
+    -- Legal owner and beneficial owner are recorded separately (FR-103).
+    party_id        UUID NOT NULL,
+    role            TEXT NOT NULL CHECK (role IN ('legal_owner', 'beneficial_owner')),
+    PRIMARY KEY (account_id, party_id, role)
+);
+
+-- ---------------------------------------------------------------------------
+-- Balances (DR-01, FR-201): one row per (account, currency).
+-- Booked balance is derived from movements; this table tracks holds and
+-- availability state (FR-701, FR-704) and which balances exist (FR-201c).
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS balances (
+    account_id      UUID NOT NULL REFERENCES accounts(id),
+    currency        TEXT NOT NULL,
+    -- How this balance came to exist: 'opened' or 'auto_created'
+    -- (a recorded, notified creation event — FR-201c, DR-04).
+    origin          TEXT NOT NULL DEFAULT 'opened'
+                    CHECK (origin IN ('opened', 'auto_created')),
+    created_on      DATE NOT NULL,
+    PRIMARY KEY (account_id, currency)
+);
+
+-- ---------------------------------------------------------------------------
+-- Movements (append-only, TR-13/FR-901/FR-902).
+-- Every movement is attributable to exactly one currency (FR-202) and has
+-- a counterpart (BR-03): `counterpart_movement_id` links the two legs.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS movements (
+    id                      UUID PRIMARY KEY,
+    account_id              UUID NOT NULL REFERENCES accounts(id),
+    currency                TEXT NOT NULL,
+    amount                  NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    -- 'credit' adds to the balance, 'debit' subtracts.
+    direction               TEXT NOT NULL CHECK (direction IN ('credit', 'debit')),
+    value_date              DATE NOT NULL,
+    booking_date            DATE NOT NULL,
+    -- Channel and counterparty (FR-301).
+    channel                 TEXT,
+    counterparty            TEXT,
+    -- Deposit lifecycle (FR-302): received | cleared | held | failed |
+    -- reversed | cancelled. Held is a status here; expiry/authoriser in
+    -- `hold_details` until US-503 gives holds their own table.
+    status                  TEXT NOT NULL DEFAULT 'received'
+                            CHECK (status IN ('received', 'cleared', 'held',
+                                              'failed', 'reversed', 'cancelled')),
+    -- Refusal / reversal reasons, in plain terms (FR-307, FR-402, FR-806).
+    reason                  TEXT,
+    -- Linked legs: reversals point at the original (FR-402a, FR-902);
+    -- transfer legs point at each other (FR-505, FR-510).
+    counterpart_movement_id UUID,
+    -- Reference preserved end-to-end (FR-412, FR-510).
+    reference               TEXT,
+    -- Source of funds where required (FR-308).
+    source_of_funds         TEXT,
+    recorded_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS movements_account_currency_idx
+    ON movements (account_id, currency, value_date);
+
+-- ---------------------------------------------------------------------------
+-- Audit log (FR-901): who / what / when / why for every state change
+-- affecting money or entitlement. Append-only.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          BIGSERIAL PRIMARY KEY,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor       TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    detail      JSONB NOT NULL DEFAULT '{}',
+    reason      TEXT
+);
+
+-- ---------------------------------------------------------------------------
+-- Append-only enforcement (TR-13: "enforceable, not merely conventional").
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION reject_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION '% is append-only: % not permitted', TG_TABLE_NAME, TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS movements_no_update ON movements;
+CREATE TRIGGER movements_no_update
+    BEFORE UPDATE ON movements
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS movements_no_delete ON movements;
+CREATE TRIGGER movements_no_delete
+    BEFORE DELETE ON movements
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS audit_no_update ON audit_log;
+CREATE TRIGGER audit_no_update
+    BEFORE UPDATE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS audit_no_delete ON audit_log;
+CREATE TRIGGER audit_no_delete
+    BEFORE DELETE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
