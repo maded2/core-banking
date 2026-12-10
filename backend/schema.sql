@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS movements (
     recorded_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS operations (
+    -- FR-411: every command carries an idempotency key; a duplicate returns
+    -- the original outcome and moves no money.
+    idempotency_key TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    result          JSONB NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE INDEX IF NOT EXISTS movements_account_currency_idx
     ON movements (account_id, currency, value_date);
 
