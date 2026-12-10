@@ -412,11 +412,12 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     let mut tx = pool.begin().await?;
 
     // TR-19: the row is created as pending — a handle, not a settlement.
+    // FR-402b: Pending carries an expected-by (the effective cut-off).
     sqlx::query(
         "INSERT INTO payments (id, account_id, beneficiary_id, currency, amount, \
-         fee_total, status, expected_value_date, effective_cut_off, instant, \
+         fee_total, status, expected_by, expected_value_date, effective_cut_off, instant, \
          reference, reservation_movement_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11)",
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $7, $9, $10, $11)",
     )
     .bind(payment_id)
     .bind(req.account_id)
@@ -424,8 +425,8 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .bind(&req.currency)
     .bind(req.amount)
     .bind(fees)
-    .bind(expected_value_date)
     .bind(cut_off)
+    .bind(expected_value_date)
     .bind(instant)
     .bind(&req.reference)
     .bind(reservation_id)
@@ -477,5 +478,173 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         effective_cut_off: cut_off,
         expected_value_date,
         reservation_movement_id: reservation_id,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Three-state tracking (US-202, DR-19, FR-402/402b/416/417)
+// ---------------------------------------------------------------------------
+
+pub struct RecordSchemeStatusRequest {
+    pub payment_id: Uuid,
+    pub scheme: String,
+    /// The scheme-native code — translated through the declared mapping,
+    /// never shown to the customer (FR-417).
+    pub scheme_code: String,
+    pub occurred_at: DateTime<Utc>,
+    pub reason: Option<String>,
+}
+
+/// The customer-facing view of a payment: exactly three states, each with
+/// its time (FR-402, FR-402b). Scheme-native codes never appear here.
+#[derive(Debug)]
+pub struct PaymentStatusView {
+    pub payment_id: Uuid,
+    /// Exactly one of: pending | completed | failed.
+    pub state: String,
+    /// Pending carries an expected-by (FR-402b).
+    pub expected_by: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub failed_at: Option<DateTime<Utc>>,
+    /// Failed carries a mandatory readable reason (FR-402).
+    pub failure_reason: Option<String>,
+}
+
+pub async fn record_scheme_status(
+    pool: &PgPool,
+    req: RecordSchemeStatusRequest,
+) -> Result<PaymentStatusView> {
+    // The payment must exist.
+    let row = sqlx::query(
+        "SELECT status FROM payments WHERE id = $1",
+    )
+    .bind(req.payment_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("payment {}", req.payment_id)))?;
+    let current: String = row.try_get("status")?;
+
+    // FR-416: every customer state is traceable to a scheme status through
+    // a declared mapping. An unmapped code raises an alarm and never
+    // defaults to Pending.
+    let mapped: Option<String> = sqlx::query_scalar(
+        "SELECT customer_state FROM scheme_status_mappings \
+         WHERE scheme = $1 AND scheme_code = $2",
+    )
+    .bind(&req.scheme)
+    .bind(&req.scheme_code)
+    .fetch_optional(pool)
+    .await?;
+    let Some(customer_state) = mapped else {
+        sqlx::query(
+            "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
+             VALUES ('scheme-interface', 'unmapped_scheme_code_alarm', 'payment', $1, $2, $3)",
+        )
+        .bind(req.payment_id.to_string())
+        .bind(serde_json::json!({
+            "scheme": req.scheme,
+            "scheme_code": req.scheme_code,
+        }))
+        .bind(format!(
+            "scheme code '{}' from {} is not in the declared mapping; \
+             the payment state was left untouched",
+            req.scheme_code, req.scheme
+        ))
+        .execute(pool)
+        .await?;
+        return Err(Error::refused(format!(
+            "unmapped scheme code '{}' for scheme '{}': the declared mapping has no \
+             customer state for it, and an unmapped code never defaults to Pending",
+            req.scheme_code, req.scheme
+        )));
+    };
+
+    // FR-402b: finality is the scheme's, not the status's — a completed
+    // (or failed) payment is final. A return would be an event attached to
+    // the payment (US-203), never a status change.
+    if current != "pending" {
+        return Err(Error::refused(format!(
+            "payment is {current} and final; returns, recalls and rejections are \
+             events attached to the payment, not status changes"
+        )));
+    }
+
+    let mut tx = pool.begin().await?;
+
+    match customer_state.as_str() {
+        "completed" => {
+            sqlx::query(
+                "UPDATE payments SET status = 'completed', completed_at = $2 WHERE id = $1",
+            )
+            .bind(req.payment_id)
+            .bind(req.occurred_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        "failed" => {
+            // FR-402: Failed carries a mandatory readable reason — even
+            // when the scheme gives none. Plain language, never the
+            // scheme-native code (FR-417).
+            let reason = req.reason.clone().unwrap_or_else(|| {
+                "the payment was rejected by the receiving bank; \
+                 contact us and we will explain what happened".to_string()
+            });
+            sqlx::query(
+                "UPDATE payments SET status = 'failed', failed_at = $2, failure_reason = $3 \
+                 WHERE id = $1",
+            )
+            .bind(req.payment_id)
+            .bind(req.occurred_at)
+            .bind(&reason)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // "pending" maps to pending: the state is already pending; the
+        // event is still recorded so the history is complete.
+        _ => {}
+    }
+
+    // FR-402: scheme activity is an event attached to the payment.
+    sqlx::query(
+        "INSERT INTO payment_events (id, payment_id, event_type, scheme, scheme_code, \
+         occurred_at, detail) \
+         VALUES ($1, $2, 'scheme_status', $3, $4, $5, $6)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(req.payment_id)
+    .bind(&req.scheme)
+    .bind(&req.scheme_code)
+    .bind(req.occurred_at)
+    .bind(serde_json::json!({
+        "customer_state": customer_state,
+        "reason": req.reason,
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    payment_status(pool, req.payment_id).await
+}
+
+/// FR-414: status enquiry — the customer-facing view at any time. Exactly
+/// three states, each with its time; scheme-native codes never appear.
+pub async fn payment_status(pool: &PgPool, payment_id: Uuid) -> Result<PaymentStatusView> {
+    let row = sqlx::query(
+        "SELECT status, expected_by, completed_at, failed_at, failure_reason \
+         FROM payments WHERE id = $1",
+    )
+    .bind(payment_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("payment {payment_id}")))?;
+
+    Ok(PaymentStatusView {
+        payment_id,
+        state: row.try_get("status")?,
+        expected_by: row.try_get("expected_by")?,
+        completed_at: row.try_get("completed_at")?,
+        failed_at: row.try_get("failed_at")?,
+        failure_reason: row.try_get("failure_reason")?,
     })
 }

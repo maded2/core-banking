@@ -210,6 +210,11 @@ CREATE TABLE IF NOT EXISTS payments (
     status                 TEXT NOT NULL DEFAULT 'pending'
                            CHECK (status IN ('pending', 'completed', 'failed')),
     failure_reason         TEXT,
+    -- FR-402b: every state carries a time — Pending has an expected-by,
+    -- Failed a timestamp, Completed is final (the scheme's finality).
+    expected_by            TIMESTAMPTZ,
+    completed_at           TIMESTAMPTZ,
+    failed_at              TIMESTAMPTZ,
     expected_value_date    DATE,
     effective_cut_off      TIMESTAMPTZ,
     instant                BOOLEAN NOT NULL DEFAULT FALSE,
@@ -219,6 +224,31 @@ CREATE TABLE IF NOT EXISTS payments (
     reservation_movement_id UUID,
     submitted_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- FR-416 / FR-417 / DR-19: every customer state is traceable to a scheme
+-- status through a **declared mapping**. An unmapped code raises an alarm
+-- and never defaults to Pending. One vocabulary across all schemes and
+-- currencies; scheme-native codes never surface to the customer.
+CREATE TABLE IF NOT EXISTS scheme_status_mappings (
+    scheme         TEXT NOT NULL,
+    scheme_code    TEXT NOT NULL,
+    customer_state TEXT NOT NULL CHECK (customer_state IN ('pending', 'completed', 'failed')),
+    PRIMARY KEY (scheme, scheme_code)
+);
+
+-- FR-402: returns, recalls and scheme rejections are **events attached to
+-- a payment**, never statuses.
+CREATE TABLE IF NOT EXISTS payment_events (
+    id          UUID PRIMARY KEY,
+    payment_id  UUID NOT NULL REFERENCES payments(id),
+    event_type  TEXT NOT NULL,
+    scheme      TEXT,
+    scheme_code TEXT,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    detail      JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS payment_events_payment_idx ON payment_events (payment_id, occurred_at);
 
 CREATE INDEX IF NOT EXISTS payments_account_idx ON payments (account_id, submitted_at);
 
