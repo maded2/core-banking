@@ -448,6 +448,31 @@ CREATE TABLE IF NOT EXISTS interest_accruals (
 CREATE INDEX IF NOT EXISTS interest_accruals_account_idx
     ON interest_accruals (account_id, currency, accrual_date);
 
+-- Capitalisation postings (US-402, FR-608/DR-13): accrued interest paid
+-- into the balance as principal, monthly on the last calendar day. The
+-- unrounded total and the once-rounded figure (DR-16) are both recorded,
+-- with the withholding breakdown (FR-610). Append-only: corrections are
+-- adjustments (US-403), never edits.
+CREATE TABLE IF NOT EXISTS interest_postings (
+    id               UUID PRIMARY KEY,
+    account_id       UUID NOT NULL REFERENCES accounts(id),
+    currency         TEXT NOT NULL,
+    period_start     DATE NOT NULL,
+    period_end       DATE NOT NULL,
+    -- The unrounded sum of the accruals in the period (FR-206a).
+    accrued_total    NUMERIC(30,18) NOT NULL,
+    -- Rounded exactly once, at capitalisation (DR-16).
+    gross            NUMERIC(20,6) NOT NULL,
+    withholding_rate NUMERIC(8,6) NOT NULL DEFAULT 0,
+    withholding      NUMERIC(20,6) NOT NULL DEFAULT 0,
+    -- What was paid into the balance as principal.
+    net              NUMERIC(20,6) NOT NULL,
+    -- The credit movement that paid it in.
+    movement_id      UUID,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (account_id, currency, period_end)
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id          BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -537,4 +562,14 @@ CREATE TRIGGER interest_accruals_no_update
 DROP TRIGGER IF EXISTS interest_accruals_no_delete ON interest_accruals;
 CREATE TRIGGER interest_accruals_no_delete
     BEFORE DELETE ON interest_accruals
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_postings_no_update ON interest_postings;
+CREATE TRIGGER interest_postings_no_update
+    BEFORE UPDATE ON interest_postings
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_postings_no_delete ON interest_postings;
+CREATE TRIGGER interest_postings_no_delete
+    BEFORE DELETE ON interest_postings
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();

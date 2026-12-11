@@ -14,7 +14,7 @@
 //! The (account, currency, date) unique key is the rail: re-running a day
 //! can never double-accrue.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -188,4 +188,356 @@ pub async fn accrued_interest(
     .fetch_one(pool)
     .await?;
     Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// Monthly capitalisation (US-402, FR-608/DR-13, FR-610, FR-608a)
+// ---------------------------------------------------------------------------
+
+pub struct CapitaliseRequest {
+    pub account_id: Uuid,
+    pub currency: Currency,
+    /// Must be the last calendar day of the month (FR-608).
+    pub period_end: NaiveDate,
+    pub actor: String,
+}
+
+pub struct SettleRequest {
+    pub account_id: Uuid,
+    pub currency: Currency,
+    /// The closure date — mid-month is fine (FR-608, FR-611).
+    pub on_date: NaiveDate,
+    pub actor: String,
+}
+
+/// One capitalisation posting: the unrounded total, the once-rounded
+/// figure (DR-16), the withholding breakdown (FR-610) and the movement
+/// that paid it into the balance.
+#[derive(Debug)]
+pub struct Posting {
+    pub id: Uuid,
+    pub account_id: Uuid,
+    pub currency: Currency,
+    pub period_start: NaiveDate,
+    pub period_end: NaiveDate,
+    pub accrued_total: Decimal,
+    pub gross: Decimal,
+    pub withholding_rate: Decimal,
+    pub withholding: Decimal,
+    pub net: Decimal,
+    pub movement_id: Option<Uuid>,
+    /// False when this period was already posted — the unique
+    /// (account, currency, period_end) key is the rail.
+    pub created: bool,
+}
+
+/// Capitalise accrued interest monthly, on the last calendar day (FR-608,
+/// DR-13): paid into the balance as principal, rounded exactly once
+/// (DR-16), withholding computed and reported (FR-610).
+pub async fn capitalise_month(pool: &PgPool, req: CapitaliseRequest) -> Result<Option<Posting>> {
+    post_accrued(
+        pool,
+        req.account_id,
+        req.currency,
+        req.period_end,
+        PostingMode {
+            enforce_month_end: true,
+            channel: "interest-capitalisation",
+            audit_action: "interest_capitalised",
+        },
+        &req.actor,
+    )
+    .await
+}
+
+/// Closing before capitalisation pays accrued interest (FR-608): the same
+/// mechanics, mid-month, for the unposted accruals up to the closure date.
+pub async fn settle_accrued_on_closure(
+    pool: &PgPool,
+    req: SettleRequest,
+) -> Result<Option<Posting>> {
+    post_accrued(
+        pool,
+        req.account_id,
+        req.currency,
+        req.on_date,
+        PostingMode {
+            enforce_month_end: false,
+            channel: "interest-settlement",
+            audit_action: "interest_settled",
+        },
+        &req.actor,
+    )
+    .await
+}
+
+fn is_month_end(on: NaiveDate) -> bool {
+    (on + chrono::Duration::days(1)).day() == 1
+}
+
+fn first_day_of_month(on: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(on.year(), on.month(), 1).unwrap_or(on)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// The shared capitalisation mechanics (FR-608/DR-13, DR-16, FR-610):
+/// post the unposted accruals up to `period_end` — rounded exactly once,
+/// withholding computed and disclosed, paid into the balance as principal.
+/// The unique (account, currency, period_end) key is the rail: a replay
+/// returns the existing posting, marked `created: false`, and the movement
+/// rolls back with it.
+/// Which capitalisation flavour: monthly (month-end enforced) or closure
+/// settlement (mid-month allowed).
+struct PostingMode {
+    enforce_month_end: bool,
+    channel: &'static str,
+    audit_action: &'static str,
+}
+
+async fn post_accrued(
+    pool: &PgPool,
+    account_id: Uuid,
+    currency: Currency,
+    period_end: NaiveDate,
+    mode: PostingMode,
+    actor: &str,
+) -> Result<Option<Posting>> {
+    // FR-608: capitalisation happens monthly — on the last calendar day.
+    if mode.enforce_month_end && !is_month_end(period_end) {
+        return Err(Error::refused(format!(
+            "capitalisation happens monthly on the last calendar day \
+             (FR-608, DR-13); {period_end} is not a month end"
+        )));
+    }
+
+    // The rail first: a replayed period returns the existing posting
+    // marked `created: false` — never a second payment (FR-411 spirit,
+    // consistent with the accrual and transfer rails).
+    let existing = sqlx::query(
+        "SELECT id, period_start, period_end, accrued_total, gross, withholding_rate, \
+         withholding, net, movement_id FROM interest_postings \
+         WHERE account_id = $1 AND currency = $2 AND period_end = $3",
+    )
+    .bind(account_id)
+    .bind(currency.code())
+    .bind(period_end)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(row) = existing {
+        return Ok(Some(Posting {
+            id: row.try_get("id")?,
+            account_id,
+            currency,
+            period_start: row.try_get("period_start")?,
+            period_end: row.try_get("period_end")?,
+            accrued_total: row.try_get("accrued_total")?,
+            gross: row.try_get("gross")?,
+            withholding_rate: row.try_get("withholding_rate")?,
+            withholding: row.try_get("withholding")?,
+            net: row.try_get("net")?,
+            movement_id: row.try_get("movement_id")?,
+            created: false,
+        }));
+    }
+
+    // What has already been posted for this account and currency?
+    let covered_until: Option<NaiveDate> = sqlx::query_scalar(
+        "SELECT max(period_end) FROM interest_postings \
+         WHERE account_id = $1 AND currency = $2",
+    )
+    .bind(account_id)
+    .bind(currency.code())
+    .fetch_one(pool)
+    .await?;
+
+    // The unposted accruals in the window.
+    let row = sqlx::query(
+        "SELECT coalesce(sum(accrued_amount), 0) AS total, count(*) AS n \
+         FROM interest_accruals \
+         WHERE account_id = $1 AND currency = $2 AND accrual_date <= $3 \
+           AND ($4::date IS NULL OR accrual_date > $4)",
+    )
+    .bind(account_id)
+    .bind(currency.code())
+    .bind(period_end)
+    .bind(covered_until)
+    .fetch_one(pool)
+    .await?;
+    let total: Decimal = row.try_get("total")?;
+    let count: i64 = row.try_get("n")?;
+    if count == 0 || total <= Decimal::ZERO {
+        // Nothing accrued — the zero/negative-balance edges (FR-611,
+        // FR-612 launch boundary): post nothing, no zero movements.
+        return Ok(None);
+    }
+
+    // Withholding in force at the period end (FR-610).
+    let product_code: String = sqlx::query_scalar(
+        "SELECT p.code FROM accounts a JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+    let withholding_rate: Decimal = sqlx::query_scalar(
+        "SELECT withholding_rate FROM interest_terms \
+         WHERE product_code = $1 AND currency = $2 AND effective_from <= $3 \
+           AND (effective_to IS NULL OR $3 <= effective_to) \
+         ORDER BY effective_from DESC LIMIT 1",
+    )
+    .bind(&product_code)
+    .bind(currency.code())
+    .bind(period_end)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(Decimal::ZERO);
+
+    // DR-16 / FR-206: rounding happens exactly once — at capitalisation.
+    let gross = total.round_dp(currency.exponent());
+    if gross <= Decimal::ZERO {
+        return Ok(None);
+    }
+    let withholding = (gross * withholding_rate).round_dp(currency.exponent());
+    let net = gross - withholding;
+
+    let posting_id = Uuid::now_v7();
+    let movement_id = (net > Decimal::ZERO).then(Uuid::now_v7);
+    let period_start = covered_until
+        .map(|c| c + chrono::Duration::days(1))
+        .unwrap_or_else(|| first_day_of_month(period_end));
+
+    let mut tx = pool.begin().await?;
+
+    // Paid into the balance as principal (FR-608).
+    if let Some(mid) = movement_id {
+        sqlx::query(
+            "INSERT INTO movements (id, account_id, currency, amount, direction, \
+             value_date, booking_date, status, channel, reference) \
+             VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7)",
+        )
+        .bind(mid)
+        .bind(account_id)
+        .bind(currency.code())
+        .bind(net)
+        .bind(period_end)
+        .bind(mode.channel)
+        .bind(format!("Interest {period_start}..{period_end}"))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // The rail: one posting per (account, currency, period_end).
+    let res = sqlx::query(
+        "INSERT INTO interest_postings (id, account_id, currency, period_start, period_end, \
+         accrued_total, gross, withholding_rate, withholding, net, movement_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         ON CONFLICT (account_id, currency, period_end) DO NOTHING",
+    )
+    .bind(posting_id)
+    .bind(account_id)
+    .bind(currency.code())
+    .bind(period_start)
+    .bind(period_end)
+    .bind(total)
+    .bind(gross)
+    .bind(withholding_rate)
+    .bind(withholding)
+    .bind(net)
+    .bind(movement_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        // Already posted: roll back — the movement goes with it — and
+        // return the existing posting marked as a replay.
+        tx.rollback().await?;
+        let existing = sqlx::query(
+            "SELECT id, period_start, period_end, accrued_total, gross, withholding_rate, \
+             withholding, net, movement_id FROM interest_postings \
+             WHERE account_id = $1 AND currency = $2 AND period_end = $3",
+        )
+        .bind(account_id)
+        .bind(currency.code())
+        .bind(period_end)
+        .fetch_one(pool)
+        .await?;
+        return Ok(Some(Posting {
+            id: existing.try_get("id")?,
+            account_id,
+            currency,
+            period_start: existing.try_get("period_start")?,
+            period_end: existing.try_get("period_end")?,
+            accrued_total: existing.try_get("accrued_total")?,
+            gross: existing.try_get("gross")?,
+            withholding_rate: existing.try_get("withholding_rate")?,
+            withholding: existing.try_get("withholding")?,
+            net: existing.try_get("net")?,
+            movement_id: existing.try_get("movement_id")?,
+            created: false,
+        }));
+    }
+
+    // FR-901 / FR-610: reported and disclosed — the breakdown is recorded.
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, 'interest_posting', $3, $4)",
+    )
+    .bind(actor)
+    .bind(mode.audit_action)
+    .bind(posting_id.to_string())
+    .bind(serde_json::json!({
+        "period_start": period_start.to_string(),
+        "period_end": period_end.to_string(),
+        "accrued_total": total.to_string(),
+        "gross": gross.to_string(),
+        "withholding_rate": withholding_rate.to_string(),
+        "withholding": withholding.to_string(),
+        "net": net.to_string(),
+        "movement_id": movement_id.map(|m| m.to_string()),
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(Some(Posting {
+        id: posting_id,
+        account_id,
+        currency,
+        period_start,
+        period_end,
+        accrued_total: total,
+        gross,
+        withholding_rate,
+        withholding,
+        net,
+        movement_id,
+        created: true,
+    }))
+}
+
+/// FR-608a: the advertised APY is derived from monthly capitalisation of
+/// a daily accrual — Act/365 daily (DR-15), compounded monthly. Not the
+/// nominal rate: for a constant balance the month with `d` days grows the
+/// balance by (1 + r·d/365), and the APY is the product over the year.
+pub fn advertised_apy(annual_rate: Decimal, year: i32) -> Decimal {
+    let mut factor = Decimal::ONE;
+    for month in 1..=12u32 {
+        let days = Decimal::from(days_in_month(year, month));
+        factor *= Decimal::ONE + annual_rate * days / Decimal::from(365u32);
+    }
+    factor - Decimal::ONE
 }
