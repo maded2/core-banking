@@ -416,6 +416,17 @@ CREATE TABLE IF NOT EXISTS interest_terms (
     capitalisation    TEXT NOT NULL DEFAULT 'monthly',
     -- FR-610: withholding where applicable (0 = none).
     withholding_rate  NUMERIC(8,6) NOT NULL DEFAULT 0,
+    -- FR-605: tiered rates — 'flat' applies annual_rate to the whole
+    -- balance; 'marginal' applies each band's rate to the portion of the
+    -- balance within that band; 'whole_balance' applies the matched
+    -- band's rate to the entire balance. Bands: [{"up_to": "10000.00",
+    -- "rate": "0.03650000"}, {"up_to": null, "rate": "0.01000000"}] —
+    -- the last band must be unbounded (up_to null).
+    tier_mode         TEXT NOT NULL DEFAULT 'flat'
+                      CHECK (tier_mode IN ('flat', 'marginal', 'whole_balance')),
+    tiers             JSONB NOT NULL DEFAULT '[]',
+    -- FR-606: minimum-balance condition, per currency (NULL = none).
+    min_balance       NUMERIC(20,6),
     effective_from    DATE NOT NULL,
     effective_to      DATE,
     CHECK (effective_to IS NULL OR effective_to >= effective_from)
@@ -440,6 +451,12 @@ CREATE TABLE IF NOT EXISTS interest_accruals (
     annual_rate       NUMERIC(12,8) NOT NULL,
     day_count_basis   TEXT NOT NULL,
     accrued_amount    NUMERIC(30,18) NOT NULL,
+    -- FR-606: why nothing accrued despite a positive balance, when the
+    -- minimum-balance condition suppressed it (NULL = normal accrual).
+    suppression       TEXT,
+    -- FR-602 reproducibility for tiered accruals: the mode and the
+    -- bands/portions actually applied; '{}' for flat.
+    tier_detail       JSONB NOT NULL DEFAULT '{}',
     terms_id          UUID NOT NULL REFERENCES interest_terms(id),
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (account_id, currency, accrual_date)

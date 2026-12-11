@@ -41,6 +41,12 @@ pub struct Accrual {
     pub annual_rate: Decimal,
     pub day_count_basis: String,
     pub accrued_amount: Decimal,
+    /// FR-606: why nothing accrued despite a positive balance, when the
+    /// minimum-balance condition suppressed it.
+    pub suppressed: Option<String>,
+    /// FR-602 reproducibility for tiered accruals: the mode and the
+    /// bands/portions actually applied.
+    pub tier_detail: serde_json::Value,
     pub terms_id: Uuid,
     /// False when an accrual already existed for this day — the unique
     /// (account, currency, date) key is the rail: re-running a day can
@@ -71,7 +77,7 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     // FR-616 / FR-1002: terms are effective-dated parameters; the accrual
     // uses the terms in effect on the value date.
     let terms = sqlx::query(
-        "SELECT id, annual_rate, day_count_basis FROM interest_terms \
+        "SELECT id, annual_rate, day_count_basis, tier_mode, tiers, min_balance FROM interest_terms \
          WHERE product_code = $1 AND currency = $2 \
            AND effective_from <= $3 \
            AND (effective_to IS NULL OR $3 <= effective_to) \
@@ -91,6 +97,9 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     let terms_id: Uuid = terms.try_get("id")?;
     let annual_rate: Decimal = terms.try_get("annual_rate")?;
     let basis: String = terms.try_get("day_count_basis")?;
+    let tier_mode: String = terms.try_get("tier_mode")?;
+    let tiers: serde_json::Value = terms.try_get("tiers")?;
+    let min_balance: Option<Decimal> = terms.try_get("min_balance")?;
 
     // FR-616: the day-count basis is a parameter; DR-15 decides the launch
     // value. The engine implements the decided basis and refuses anything
@@ -116,18 +125,58 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     .fetch_one(pool)
     .await?;
 
-    // DR-15: Act/365 FIXED — the divisor is 365 in every year, leap years
-    // included. FR-612 launch boundary: no negative interest until a
-    // product requires it — a non-positive balance accrues nothing.
+    // FR-606: the minimum-balance condition, tested on the same basis as
+    // accrual (FR-601). Suppression is recorded, never silent.
+    let suppression = min_balance
+        .filter(|min| booked < *min)
+        .map(|min| {
+            format!(
+                "closing booked balance {booked} {} is below the \
+                 minimum-balance condition {min} for this currency — no \
+                 interest accrued",
+                req.currency
+            )
+        });
+
+    // FR-605 / DR-15: Act/365 FIXED — the divisor is 365 in every year,
+    // leap years included. Tiered rates (marginal vs whole-balance) or
+    // the flat rate. FR-612 launch boundary: no negative interest until
+    // a product requires it — a non-positive balance accrues nothing.
     let basis_amount = if booked > Decimal::ZERO { booked } else { Decimal::ZERO };
-    let accrued = basis_amount * annual_rate / Decimal::from(365u32);
+    let (accrued, tier_detail, stored_rate) = if suppression.is_some() {
+        (Decimal::ZERO, serde_json::json!({}), annual_rate)
+    } else {
+        match tier_mode.as_str() {
+            "flat" => (
+                basis_amount * annual_rate / Decimal::from(365u32),
+                serde_json::json!({}),
+                annual_rate,
+            ),
+            "marginal" | "whole_balance" => {
+                let bands = parse_tiers(&tiers)?;
+                let (base, detail) = tier_base(&tier_mode, &bands, basis_amount)?;
+                let weighted = if basis_amount > Decimal::ZERO {
+                    base / basis_amount
+                } else {
+                    Decimal::ZERO
+                };
+                (base / Decimal::from(365u32), detail, weighted)
+            }
+            other => {
+                return Err(Error::refused(format!(
+                    "tier mode '{other}' is not implemented"
+                )));
+            }
+        }
+    };
 
     // The rail: one accrual per (account, currency, day).
     let id = Uuid::now_v7();
     let res = sqlx::query(
         "INSERT INTO interest_accruals (id, account_id, currency, accrual_date, \
-         booked_balance, annual_rate, day_count_basis, accrued_amount, terms_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         booked_balance, annual_rate, day_count_basis, accrued_amount, \
+         suppression, tier_detail, terms_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
          ON CONFLICT (account_id, currency, accrual_date) DO NOTHING",
     )
     .bind(id)
@@ -135,9 +184,11 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     .bind(req.currency.code())
     .bind(req.on_date)
     .bind(booked)
-    .bind(annual_rate)
+    .bind(stored_rate)
     .bind(&basis)
     .bind(accrued)
+    .bind(&suppression)
+    .bind(&tier_detail)
     .bind(terms_id)
     .execute(pool)
     .await?;
@@ -146,8 +197,8 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     // Read the row back: stored precision, and the existing record when the
     // day was already accrued.
     let row = sqlx::query(
-        "SELECT id, booked_balance, annual_rate, day_count_basis, accrued_amount, terms_id \
-         FROM interest_accruals \
+        "SELECT id, booked_balance, annual_rate, day_count_basis, accrued_amount, \
+         suppression, tier_detail, terms_id FROM interest_accruals \
          WHERE account_id = $1 AND currency = $2 AND accrual_date = $3",
     )
     .bind(req.account_id)
@@ -165,9 +216,104 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
         annual_rate: row.try_get("annual_rate")?,
         day_count_basis: row.try_get("day_count_basis")?,
         accrued_amount: row.try_get("accrued_amount")?,
+        suppressed: row.try_get("suppression")?,
+        tier_detail: row.try_get("tier_detail")?,
         terms_id: row.try_get("terms_id")?,
         created,
     })
+}
+
+/// FR-605: parses the tier bands of a tiered rate. Bands are
+/// `{"up_to": "10000.00", "rate": "0.03650000"}` — `up_to` null is the
+/// unbounded top band, which must come last. Malformed configuration is
+/// refused loudly (FR-616), never silently guessed.
+fn parse_tiers(tiers: &serde_json::Value) -> Result<Vec<(Option<Decimal>, Decimal)>> {
+    let arr = tiers
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| Error::validation("tiered rates require a non-empty list of bands"))?;
+    let mut bands: Vec<(Option<Decimal>, Decimal)> = Vec::new();
+    let mut prev: Option<Decimal> = None;
+    for band in arr {
+        let up_to = match band.get("up_to") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(
+                Decimal::from_str_exact(s)
+                    .map_err(|_| Error::validation("tier band 'up_to' must be an amount or null"))?,
+            ),
+            Some(_) => {
+                return Err(Error::validation(
+                    "tier band 'up_to' must be an amount or null",
+                ));
+            }
+        };
+        let rate = band
+            .get("rate")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Decimal::from_str_exact(s).ok())
+            .filter(|r| *r >= Decimal::ZERO)
+            .ok_or_else(|| Error::validation("tier band 'rate' must be a non-negative amount"))?;
+        if let (Some(u), Some(p)) = (up_to, prev) {
+            if u <= p {
+                return Err(Error::validation("tier bands must ascend by threshold"));
+            }
+            prev = Some(u);
+        }
+        bands.push((up_to, rate));
+    }
+    // The top band must be unbounded: a bounded top leaves high balances
+    // with no rate to apply.
+    if !bands.last().is_some_and(|(u, _)| u.is_none()) {
+        return Err(Error::validation(
+            "the last tier band must be unbounded (up_to null)",
+        ));
+    }
+    Ok(bands)
+}
+
+/// FR-605: computes the tiered base amount and the reproducibility
+/// record (FR-602). `marginal` applies each band's rate to the portion
+/// of the balance within that band; `whole_balance` applies the matched
+/// band's rate to the entire balance.
+fn tier_base(
+    mode: &str,
+    bands: &[(Option<Decimal>, Decimal)],
+    balance: Decimal,
+) -> Result<(Decimal, serde_json::Value)> {
+    if mode == "marginal" {
+        let mut base = Decimal::ZERO;
+        let mut applied: Vec<serde_json::Value> = Vec::new();
+        let mut lower = Decimal::ZERO;
+        for &(up_to, rate) in bands {
+            let upper = up_to.unwrap_or(balance);
+            let portion = (upper.min(balance) - lower).max(Decimal::ZERO);
+            if portion > Decimal::ZERO {
+                base += portion * rate;
+                applied.push(serde_json::json!({
+                    "portion": portion.to_string(),
+                    "rate": rate.to_string(),
+                }));
+            }
+            lower = upper;
+            if lower >= balance {
+                break;
+            }
+        }
+        return Ok((base, serde_json::json!({"mode": "marginal", "bands": applied})));
+    }
+    // whole_balance: the matched band's rate applies to everything.
+    let matched = bands
+        .iter()
+        .find(|&&(up_to, _)| up_to.is_none_or(|u| balance <= u))
+        .ok_or_else(|| Error::validation("no tier band covers this balance"))?;
+    Ok((
+        balance * matched.1,
+        serde_json::json!({
+            "mode": "whole_balance",
+            "band_up_to": matched.0.map(|u| u.to_string()),
+            "band_rate": matched.1.to_string(),
+        }),
+    ))
 }
 
 /// Accrued-but-not-capitalised interest as of a date, unrounded (FR-607).
