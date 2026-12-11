@@ -104,16 +104,11 @@ async fn snapshot(pool: &PgPool, account_id: Uuid, currency: Currency, on: Naive
     let booked = credit - debit;
     let available = booked - held - pending;
     // FR-206a / FR-607: accrued-but-not-capitalised interest, unrounded and
-    // distinct — it is not part of booked until capitalised (FR-608).
-    let accrued_interest: Decimal = sqlx::query_scalar(
-        "SELECT coalesce(sum(accrued_amount), 0) FROM interest_accruals \
-         WHERE account_id = $1 AND currency = $2 AND accrual_date <= $3",
-    )
-    .bind(account_id)
-    .bind(currency.code())
-    .bind(on)
-    .fetch_one(pool)
-    .await?;
+    // distinct — it is not part of booked until capitalised (FR-608). One
+    // truth: the same figure the interest engine reports, restatement
+    // adjustments included (FR-603).
+    let accrued_interest =
+        crate::service::interest::accrued_interest(pool, account_id, currency, on).await?;
     let negative_debt = (booked < Decimal::ZERO).then(|| {
         format!(
             "your {currency} balance is negative ({booked} {currency}): \

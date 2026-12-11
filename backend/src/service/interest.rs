@@ -171,7 +171,8 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
 }
 
 /// Accrued-but-not-capitalised interest as of a date, unrounded (FR-607).
-/// Per currency independently, never netted (FR-609).
+/// Per currency independently, never netted (FR-609). Restatement
+/// adjustments (FR-603) are part of the figure — one truth everywhere.
 pub async fn accrued_interest(
     pool: &PgPool,
     account_id: Uuid,
@@ -179,8 +180,14 @@ pub async fn accrued_interest(
     as_of: NaiveDate,
 ) -> Result<Decimal> {
     let total: Decimal = sqlx::query_scalar(
-        "SELECT coalesce(sum(accrued_amount), 0) FROM interest_accruals \
-         WHERE account_id = $1 AND currency = $2 AND accrual_date <= $3",
+        "SELECT coalesce(sum(amt), 0) FROM ( \
+           SELECT accrued_amount AS amt FROM interest_accruals \
+           WHERE account_id = $1 AND currency = $2 AND accrual_date <= $3 \
+           UNION ALL \
+           SELECT delta AS amt FROM interest_adjustments \
+           WHERE account_id = $1 AND currency = $2 \
+             AND kind = 'accrual_restatement' AND effective_date <= $3 \
+         ) windowed",
     )
     .bind(account_id)
     .bind(currency.code())
@@ -364,12 +371,20 @@ async fn post_accrued(
     .fetch_one(pool)
     .await?;
 
-    // The unposted accruals in the window.
+    // The unposted accruals in the window — plus any restatement
+    // adjustments attributed to them (FR-603): the period pays the
+    // corrected figure, never the original one.
     let row = sqlx::query(
-        "SELECT coalesce(sum(accrued_amount), 0) AS total, count(*) AS n \
-         FROM interest_accruals \
-         WHERE account_id = $1 AND currency = $2 AND accrual_date <= $3 \
-           AND ($4::date IS NULL OR accrual_date > $4)",
+        "SELECT coalesce(sum(amt), 0) AS total, count(*) AS n FROM ( \
+           SELECT accrued_amount AS amt FROM interest_accruals \
+           WHERE account_id = $1 AND currency = $2 AND accrual_date <= $3 \
+             AND ($4::date IS NULL OR accrual_date > $4) \
+           UNION ALL \
+           SELECT delta AS amt FROM interest_adjustments \
+           WHERE account_id = $1 AND currency = $2 \
+             AND kind = 'accrual_restatement' AND effective_date <= $3 \
+             AND ($4::date IS NULL OR effective_date > $4) \
+         ) windowed",
     )
     .bind(account_id)
     .bind(currency.code())
@@ -540,4 +555,198 @@ pub fn advertised_apy(annual_rate: Decimal, year: i32) -> Decimal {
         factor *= Decimal::ONE + annual_rate * days / Decimal::from(365u32);
     }
     factor - Decimal::ONE
+}
+
+// ---------------------------------------------------------------------------
+// Corrections (US-403, FR-603/FR-613): explicit, auditable adjustments.
+// The target record is never edited — history stands, the correction is a
+// new record beside it.
+// ---------------------------------------------------------------------------
+
+pub struct RestateRequest {
+    pub account_id: Uuid,
+    pub currency: Currency,
+    pub target_accrual_id: Uuid,
+    /// Signed correction, unrounded (FR-603): added to the target
+    /// accrual's figure and attributed to the accrual's business day.
+    pub delta: Decimal,
+    pub reason: String,
+    pub actor: String,
+}
+
+pub struct ReversePostingRequest {
+    pub posting_id: Uuid,
+    pub value_date: NaiveDate,
+    pub reason: String,
+    pub actor: String,
+}
+
+#[derive(Debug)]
+pub struct ReversalResult {
+    pub adjustment_id: Uuid,
+    pub movement_id: Uuid,
+    pub amount: Decimal,
+}
+
+pub async fn restate_accrual(pool: &PgPool, req: RestateRequest) -> Result<Uuid> {
+    if req.reason.trim().is_empty() {
+        return Err(Error::validation(
+            "a restatement must carry a reason — corrections are auditable by definition",
+        ));
+    }
+    if req.delta == Decimal::ZERO {
+        return Err(Error::validation(
+            "a restatement must change something — a zero delta adjusts nothing",
+        ));
+    }
+
+    // The target must exist and belong to this account and currency.
+    let target = sqlx::query(
+        "SELECT account_id, currency, accrual_date FROM interest_accruals WHERE id = $1",
+    )
+    .bind(req.target_accrual_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("accrual {}", req.target_accrual_id)))?;
+    let t_account: Uuid = target.try_get("account_id")?;
+    let t_currency: String = target.try_get("currency")?;
+    if t_account != req.account_id || t_currency != req.currency.code() {
+        return Err(Error::refused(
+            "the accrual to restate belongs to a different account or currency",
+        ));
+    }
+    // The correction is attributed to the accrual's business day.
+    let effective_date: NaiveDate = target.try_get("accrual_date")?;
+
+    let adjustment_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO interest_adjustments (id, account_id, currency, kind, target_id, delta, \
+         effective_date, reason, actor) \
+         VALUES ($1, $2, $3, 'accrual_restatement', $4, $5, $6, $7, $8)",
+    )
+    .bind(adjustment_id)
+    .bind(req.account_id)
+    .bind(req.currency.code())
+    .bind(req.target_accrual_id)
+    .bind(req.delta)
+    .bind(effective_date)
+    .bind(req.reason.trim())
+    .bind(&req.actor)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
+         VALUES ($1, 'accrual_rested', 'interest_adjustment', $2, $3, $4)",
+    )
+    .bind(&req.actor)
+    .bind(adjustment_id.to_string())
+    .bind(serde_json::json!({
+        "target_accrual_id": req.target_accrual_id.to_string(),
+        "delta": req.delta.to_string(),
+        "effective_date": effective_date.to_string(),
+    }))
+    .bind(req.reason.trim())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(adjustment_id)
+}
+
+/// FR-613: reverse a capitalisation posting through an auditable
+/// adjustment. The posting and its movement are never edited — a new
+/// movement pays the net back out and the reversal is recorded beside it.
+/// The rail: one reversal per posting; a second would pay twice.
+pub async fn reverse_posting(
+    pool: &PgPool,
+    req: ReversePostingRequest,
+) -> Result<ReversalResult> {
+    if req.reason.trim().is_empty() {
+        return Err(Error::validation(
+            "a reversal must carry a reason — corrections are auditable by definition",
+        ));
+    }
+
+    let posting = sqlx::query(
+        "SELECT account_id, currency, net FROM interest_postings WHERE id = $1",
+    )
+    .bind(req.posting_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("posting {}", req.posting_id)))?;
+    let account_id: Uuid = posting.try_get("account_id")?;
+    let currency = Currency::parse(&posting.try_get::<String, _>("currency")?)?;
+    let net: Decimal = posting.try_get("net")?;
+
+    let already: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM interest_adjustments \
+         WHERE kind = 'posting_reversal' AND target_id = $1",
+    )
+    .bind(req.posting_id)
+    .fetch_one(pool)
+    .await?;
+    if already > 0 {
+        return Err(Error::refused(
+            "this posting has already been reversed — a second reversal would pay twice",
+        ));
+    }
+
+    let adjustment_id = Uuid::now_v7();
+    let movement_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    // Pay back exactly what was paid in: a new debit movement.
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, reason, reference) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'interest-reversal', $6, $7)",
+    )
+    .bind(movement_id)
+    .bind(account_id)
+    .bind(currency.code())
+    .bind(net)
+    .bind(req.value_date)
+    .bind(req.reason.trim())
+    .bind(format!("reversal of posting {}", req.posting_id))
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO interest_adjustments (id, account_id, currency, kind, target_id, delta, \
+         effective_date, reason, actor) \
+         VALUES ($1, $2, $3, 'posting_reversal', $4, $5, $6, $7, $8)",
+    )
+    .bind(adjustment_id)
+    .bind(account_id)
+    .bind(currency.code())
+    .bind(req.posting_id)
+    .bind(-net)
+    .bind(req.value_date)
+    .bind(req.reason.trim())
+    .bind(&req.actor)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
+         VALUES ($1, 'interest_posting_reversed', 'interest_adjustment', $2, $3, $4)",
+    )
+    .bind(&req.actor)
+    .bind(adjustment_id.to_string())
+    .bind(serde_json::json!({
+        "posting_id": req.posting_id.to_string(),
+        "movement_id": movement_id.to_string(),
+        "amount": net.to_string(),
+    }))
+    .bind(req.reason.trim())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(ReversalResult {
+        adjustment_id,
+        movement_id,
+        amount: net,
+    })
 }

@@ -473,6 +473,28 @@ CREATE TABLE IF NOT EXISTS interest_postings (
     UNIQUE (account_id, currency, period_end)
 );
 
+-- Corrections (US-403, FR-603/FR-613): explicit, auditable adjustments.
+-- Append-only: the target accrual or posting is never edited — what the
+-- customer was told stands, and the correction is a new record beside it.
+CREATE TABLE IF NOT EXISTS interest_adjustments (
+    id             UUID PRIMARY KEY,
+    account_id     UUID NOT NULL REFERENCES accounts(id),
+    currency       TEXT NOT NULL,
+    kind           TEXT NOT NULL
+                   CHECK (kind IN ('accrual_restatement', 'posting_reversal')),
+    target_id      UUID NOT NULL,
+    -- Signed delta, unrounded.
+    delta          NUMERIC(30,18) NOT NULL,
+    -- The business date the delta is attributed to (the target's date).
+    effective_date DATE NOT NULL,
+    reason         TEXT NOT NULL,
+    actor          TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS interest_adjustments_target_idx
+    ON interest_adjustments (target_id);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id          BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -572,4 +594,14 @@ CREATE TRIGGER interest_postings_no_update
 DROP TRIGGER IF EXISTS interest_postings_no_delete ON interest_postings;
 CREATE TRIGGER interest_postings_no_delete
     BEFORE DELETE ON interest_postings
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_adjustments_no_update ON interest_adjustments;
+CREATE TRIGGER interest_adjustments_no_update
+    BEFORE UPDATE ON interest_adjustments
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_adjustments_no_delete ON interest_adjustments;
+CREATE TRIGGER interest_adjustments_no_delete
+    BEFORE DELETE ON interest_adjustments
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
