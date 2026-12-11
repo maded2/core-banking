@@ -17,6 +17,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::service::authority;
 use crate::model::{Direction, Movement, MovementStatus};
 use crate::money::{Currency, Money};
 
@@ -99,11 +100,9 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
     let status: String = row.try_get("status")?;
     let eligible: Vec<String> = row.try_get("eligible_currencies")?;
-    if status != "open" {
-        return Err(Error::refused(format!(
-            "account is {status}; deposits are only accepted into open accounts"
-        )));
-    }
+    // FR-107: the lifecycle matrix decides — a dormant account still
+    // accepts inbound value; frozen and closed accept nothing.
+    authority::check_lifecycle(&status, authority::Operation::Inbound, "account")?;
 
     // FR-204 / FR-201a: the currency must be one the product offers. The
     // currency comes from the message — never defaulted, never guessed
@@ -122,8 +121,8 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, channel, counterparty, status, \
-         source_of_funds) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $6, $7, $8, 'received', $9)",
+         source_of_funds, initiated_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $6, $7, $8, 'received', $9, $10)",
     )
     .bind(movement_id)
     .bind(req.account_id)
@@ -134,6 +133,7 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     .bind(&req.channel)
     .bind(&req.counterparty)
     .bind(&req.source_of_funds)
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 
@@ -267,8 +267,9 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
 
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, reason, counterpart_movement_id) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7)",
+         value_date, booking_date, status, reason, counterpart_movement_id, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7, $8)",
     )
     .bind(reversal_id)
     .bind(original.account_id)
@@ -277,6 +278,7 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     .bind(req.value_date)
     .bind(&req.reason)
     .bind(original.id)
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 

@@ -199,8 +199,9 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     // amounts disclosed in the quote (FR-205).
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'conversion', $6, $7)",
+         value_date, booking_date, status, channel, counterpart_movement_id, reference, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'conversion', $6, $7, $8)",
     )
     .bind(debit_id)
     .bind(account_id)
@@ -209,13 +210,15 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .bind(today)
     .bind(credit_id)
     .bind(req.quote_id.to_string())
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'conversion', $6, $7)",
+         value_date, booking_date, status, channel, counterpart_movement_id, reference, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'conversion', $6, $7, $8)",
     )
     .bind(credit_id)
     .bind(account_id)
@@ -224,6 +227,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .bind(today)
     .bind(debit_id)
     .bind(req.quote_id.to_string())
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 
@@ -428,8 +432,9 @@ pub async fn execute_cross_currency_transfer(
     // exactly the amounts disclosed in the quote (FR-205).
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7)",
+         value_date, booking_date, status, channel, counterpart_movement_id, reference, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7, $8)",
     )
     .bind(debit_id)
     .bind(from_account)
@@ -438,13 +443,15 @@ pub async fn execute_cross_currency_transfer(
     .bind(today)
     .bind(credit_id)
     .bind(quote_id.to_string())
+    .bind(actor)
     .execute(&mut *tx)
     .await?;
 
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, counterpart_movement_id, reference) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7)",
+         value_date, booking_date, status, channel, counterpart_movement_id, reference, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7, $8)",
     )
     .bind(credit_id)
     .bind(to_account)
@@ -453,6 +460,7 @@ pub async fn execute_cross_currency_transfer(
     .bind(today)
     .bind(debit_id)
     .bind(quote_id.to_string())
+    .bind(actor)
     .execute(&mut *tx)
     .await?;
 

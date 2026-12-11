@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
+use crate::service::authority;
 use crate::service::deposits;
 use crate::service::payments;
 
@@ -167,6 +168,54 @@ async fn classify_ownership(
 }
 
 pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferResult> {
+    // FR-411: a duplicate resubmission returns the original outcome — a
+    // committed command is past the point of irrevocability (FR-105), so
+    // the replay never re-asks authority.
+    if let Some(original) = find_original(pool, &req.idempotency_key).await? {
+        return Ok(original);
+    }
+
+    // FR-106: joint-account operating instructions are enforced on every
+    // movement — under 'all', money out moves only through the approval
+    // rail.
+    let instructions: Option<String> =
+        sqlx::query_scalar("SELECT operating_instructions FROM accounts WHERE id = $1")
+            .bind(req.from_account)
+            .fetch_optional(pool)
+            .await?;
+    match instructions.as_deref() {
+        None => return Err(Error::NotFound(format!("source account {}", req.from_account))),
+        Some("all") => {
+            return Err(Error::refused(
+                "joint-account operating instructions 'all' require a second holder's \
+                 approval — submit the transfer through the approval workflow (FR-106)",
+            ));
+        }
+        Some(_) => {}
+    }
+
+    // FR-104 / FR-105: authority at the moment of action.
+    authority::require_initiate(
+        pool,
+        req.from_account,
+        &req.actor,
+        req.money.currency.code(),
+        req.money.amount,
+        req.value_date,
+    )
+    .await?;
+
+    transfer_inner(pool, req, None).await
+}
+
+/// The execution itself — shared by the direct path and the approval rail's
+/// replay. `approved_by` is stamped onto both legs when an approval
+/// executed the transfer (FR-801).
+pub(crate) async fn transfer_inner(
+    pool: &PgPool,
+    req: TransferRequest,
+    approved_by: Option<&str>,
+) -> Result<TransferResult> {
     // FR-411: duplicate resubmission returns the original outcome.
     if let Some(original) = find_original(pool, &req.idempotency_key).await? {
         return Ok(original);
@@ -209,8 +258,8 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, reference, counterpart_movement_id, \
-         ownership_class) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7, $8)",
+         ownership_class, initiated_by, approved_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7, $8, $9, $10)",
     )
     .bind(debit_id)
     .bind(req.from_account)
@@ -220,14 +269,16 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
     .bind(&req.reference)
     .bind(credit_id)
     .bind(ownership.as_str())
+    .bind(&req.actor)
+    .bind(approved_by)
     .execute(&mut *tx)
     .await?;
 
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, reference, counterpart_movement_id, \
-         ownership_class) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8)",
+         ownership_class, initiated_by, approved_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8, $9, $10)",
     )
     .bind(credit_id)
     .bind(req.to_account)
@@ -237,6 +288,8 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
     .bind(&req.reference)
     .bind(debit_id)
     .bind(ownership.as_str())
+    .bind(&req.actor)
+    .bind(approved_by)
     .execute(&mut *tx)
     .await?;
 
@@ -269,6 +322,7 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
         "reference": req.reference,
         "value_date": req.value_date.to_string(),
         "ownership_class": ownership.as_str(),
+        "approved_by": approved_by,
     }))
     .execute(&mut *tx)
     .await?;
@@ -363,8 +417,8 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
-         counterpart_movement_id, ownership_class) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9)",
+         counterpart_movement_id, ownership_class, initiated_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9, $10)",
     )
     .bind(rev_debit)
     .bind(dest_account)
@@ -375,14 +429,15 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
     .bind(&reference)
     .bind(rev_credit)
     .bind(&ownership)
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
-         counterpart_movement_id, ownership_class) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9)",
+         counterpart_movement_id, ownership_class, initiated_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9, $10)",
     )
     .bind(rev_credit)
     .bind(source_account)
@@ -393,6 +448,7 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
     .bind(&reference)
     .bind(rev_debit)
     .bind(&ownership)
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 

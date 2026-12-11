@@ -202,6 +202,7 @@ pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<Open
             req.opened_on,
             Some("opening"),
             None,
+            &req.actor,
         )
         .await?;
     }
@@ -244,7 +245,8 @@ pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<Open
 }
 
 /// Record one movement leg inside an open transaction (shared with later
-/// stories — deposits, transfers).
+/// stories — deposits, transfers). FR-801: the initiator is recorded with
+/// every movement.
 pub(crate) async fn record_movement(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: Uuid,
@@ -252,12 +254,14 @@ pub(crate) async fn record_movement(
     value_date: NaiveDate,
     channel: Option<&str>,
     source_of_funds: Option<&str>,
+    initiated_by: &str,
 ) -> Result<Uuid> {
     let movement_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, source_of_funds) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7)",
+         value_date, booking_date, status, channel, source_of_funds, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -266,6 +270,7 @@ pub(crate) async fn record_movement(
     .bind(value_date)
     .bind(channel)
     .bind(source_of_funds)
+    .bind(initiated_by)
     .execute(&mut **tx)
     .await?;
     Ok(movement_id)

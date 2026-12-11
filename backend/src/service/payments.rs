@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
+use crate::service::authority;
 use crate::service::deposits;
 use crate::service::transfers;
 
@@ -391,6 +392,16 @@ pub(crate) async fn check_screening(
 
 pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<PaymentSubmission> {
     require_account_open(pool, req.account_id).await?;
+    // FR-104 / FR-105: authority at the moment of action.
+    authority::require_initiate(
+        pool,
+        req.account_id,
+        &req.actor,
+        &req.currency,
+        req.amount,
+        Utc::now().date_naive(),
+    )
+    .await?;
     require_beneficiary(pool, req.beneficiary_id, req.account_id, &req.currency).await?;
     let cfg = load_config(pool, &req.currency).await?;
 
@@ -492,8 +503,9 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     // cost (amount + fee), visible in the availability it reduces.
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, reason, reference) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'held', 'payment-reservation', $6, $7)",
+         value_date, booking_date, status, channel, reason, reference, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'held', 'payment-reservation', $6, $7, $8)",
     )
     .bind(reservation_id)
     .bind(req.account_id)
@@ -502,6 +514,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .bind(now.date_naive())
     .bind(format!("capacity reservation for payment {payment_id}"))
     .bind(&req.reference)
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 
@@ -817,8 +830,9 @@ pub async fn record_payment_return(
     // own status is never silently reversed.
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, reason, reference) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'payment-return', $6, $7)",
+         value_date, booking_date, status, channel, reason, reference, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'payment-return', $6, $7, $8)",
     )
     .bind(credit_id)
     .bind(account_id)
@@ -828,6 +842,7 @@ pub async fn record_payment_return(
     .bind(&req.reason)
     // FR-412: the remittance reference survives end-to-end.
     .bind(&reference)
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 

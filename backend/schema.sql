@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     -- Lifecycle states (FR-107): open | frozen | dormant | closed.
     status          TEXT NOT NULL DEFAULT 'open'
                     CHECK (status IN ('open', 'frozen', 'dormant', 'closed')),
+    -- FR-106: joint-account operating instructions, enforced on every
+    -- movement. 'any' — one holder may act; 'all' — money out moves only
+    -- through the approval rail (a second holder must approve).
+    operating_instructions TEXT NOT NULL DEFAULT 'any'
+                    CHECK (operating_instructions IN ('any', 'all')),
     opened_on       DATE NOT NULL,
     -- Terms snapshot in force at opening, reproducible later (FR-109).
     terms_snapshot  JSONB NOT NULL DEFAULT '{}'
@@ -128,6 +133,10 @@ CREATE TABLE IF NOT EXISTS movements (
     ownership_class         TEXT
                             CHECK (ownership_class IS NULL OR ownership_class IN
                                    ('same_owner', 'related_party', 'third_party')),
+    -- FR-801: every movement has an identified initiator; where an
+    -- approval was required, the approver is identified too.
+    initiated_by            TEXT,
+    approved_by             TEXT,
     recorded_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -388,6 +397,56 @@ CREATE TABLE IF NOT EXISTS screening_decisions (
 
 CREATE INDEX IF NOT EXISTS movements_account_currency_idx
     ON movements (account_id, currency, value_date);
+
+-- ---------------------------------------------------------------------------
+-- Mandates and approvals (US-501, Epic 5).
+--
+-- FR-104: mandate roles (view, initiate, approve, administer) with
+-- per-currency per-operation limits. One role per principal keeps
+-- segregation of duties (FR-802) structural. Authority is enforced at the
+-- moment of action (FR-105); revocation is a date on the row, and the
+-- audit log records every grant and revocation — no one changes the rules
+-- mid-transaction silently.
+--
+-- FR-106 / Q-04 (binding choice): under 'all' operating instructions, a
+-- transfer is submitted to the approval rail and the movement is created
+-- only when a second principal approves — the point of irrevocability. A
+-- revocation before that point voids the pending request.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS account_mandates (
+    id          UUID PRIMARY KEY,
+    account_id  UUID NOT NULL REFERENCES accounts(id),
+    principal   TEXT NOT NULL,
+    role        TEXT NOT NULL CHECK (role IN ('view', 'initiate', 'approve', 'administer')),
+    -- Per-currency per-operation caps (FR-104); a currency absent from the
+    -- map is uncapped for this mandate. Composition across currencies and
+    -- accounts is US-502 (Q-27).
+    limits      JSONB NOT NULL DEFAULT '{}',
+    granted_on  DATE NOT NULL,
+    granted_by  TEXT,
+    revoked_on  DATE
+);
+
+CREATE INDEX IF NOT EXISTS account_mandates_account_idx
+    ON account_mandates (account_id, principal);
+
+CREATE TABLE IF NOT EXISTS approval_requests (
+    id           UUID PRIMARY KEY,
+    account_id   UUID NOT NULL REFERENCES accounts(id),
+    operation    TEXT NOT NULL CHECK (operation IN ('transfer')),
+    payload      JSONB NOT NULL,
+    initiated_by TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+    decided_by   TEXT,
+    decided_at   TIMESTAMPTZ,
+    reason       TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS approval_requests_account_idx
+    ON approval_requests (account_id, status);
 
 -- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change

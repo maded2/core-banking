@@ -586,8 +586,9 @@ async fn post_accrued(
     if let Some(mid) = movement_id {
         sqlx::query(
             "INSERT INTO movements (id, account_id, currency, amount, direction, \
-             value_date, booking_date, status, channel, reference) \
-             VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7)",
+             value_date, booking_date, status, channel, reference, \
+             initiated_by) \
+             VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8)",
         )
         .bind(mid)
         .bind(account_id)
@@ -596,6 +597,7 @@ async fn post_accrued(
         .bind(period_end)
         .bind(mode.channel)
         .bind(format!("Interest {period_start}..{period_end}"))
+        .bind(actor)
         .execute(&mut *tx)
         .await?;
     }
@@ -844,8 +846,9 @@ pub async fn reverse_posting(
     // Pay back exactly what was paid in: a new debit movement.
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, reason, reference) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'interest-reversal', $6, $7)",
+         value_date, booking_date, status, channel, reason, reference, \
+         initiated_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'interest-reversal', $6, $7, $8)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -854,6 +857,7 @@ pub async fn reverse_posting(
     .bind(req.value_date)
     .bind(req.reason.trim())
     .bind(format!("reversal of posting {}", req.posting_id))
+    .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
 
