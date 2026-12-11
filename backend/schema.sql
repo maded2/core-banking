@@ -394,6 +394,60 @@ CREATE INDEX IF NOT EXISTS movements_account_currency_idx
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
 
+-- ---------------------------------------------------------------------------
+-- Interest engine (US-401…, Epic 4). Terms are effective-dated parameters
+-- per product and currency (FR-616, DR-07) — rate, day-count basis,
+-- capitalisation frequency and withholding are configuration, never
+-- hard-coded constants. Append-only: a changed convention is a new
+-- effective-dated row, never an edit (FR-1002).
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS interest_terms (
+    id                UUID PRIMARY KEY,
+    product_code      TEXT NOT NULL REFERENCES products(code),
+    currency          TEXT NOT NULL,
+    annual_rate       NUMERIC(12,8) NOT NULL CHECK (annual_rate >= 0),
+    -- FR-616: the day-count basis is a parameter. DR-15 decides the launch
+    -- value: 'act_365_fixed' — 1/365 in every year, leap years included.
+    -- The engine refuses any basis it does not implement.
+    day_count_basis   TEXT NOT NULL DEFAULT 'act_365_fixed',
+    -- FR-616: capitalisation frequency is a parameter; DR-13 decides the
+    -- launch value: 'monthly'.
+    capitalisation    TEXT NOT NULL DEFAULT 'monthly',
+    -- FR-610: withholding where applicable (0 = none).
+    withholding_rate  NUMERIC(8,6) NOT NULL DEFAULT 0,
+    effective_from    DATE NOT NULL,
+    effective_to      DATE,
+    CHECK (effective_to IS NULL OR effective_to >= effective_from)
+);
+
+CREATE INDEX IF NOT EXISTS interest_terms_lookup_idx
+    ON interest_terms (product_code, currency, effective_from);
+
+-- Daily accrual records (FR-601). Append-only: corrections are explicit
+-- auditable adjustments (US-403, FR-603/FR-613), never edits. Amounts are
+-- stored unrounded (FR-206a); rounding happens once, at capitalisation
+-- (DR-16). The inputs are recorded so every accrual is reproducible
+-- (FR-602).
+CREATE TABLE IF NOT EXISTS interest_accruals (
+    id                UUID PRIMARY KEY,
+    account_id        UUID NOT NULL REFERENCES accounts(id),
+    currency          TEXT NOT NULL,
+    -- The value date the accrual is attributed to (DR-12).
+    accrual_date      DATE NOT NULL,
+    -- The closing booked balance the accrual was computed on (FR-601).
+    booked_balance    NUMERIC(20,6) NOT NULL,
+    annual_rate       NUMERIC(12,8) NOT NULL,
+    day_count_basis   TEXT NOT NULL,
+    accrued_amount    NUMERIC(30,18) NOT NULL,
+    terms_id          UUID NOT NULL REFERENCES interest_terms(id),
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (account_id, currency, accrual_date)
+);
+
+CREATE INDEX IF NOT EXISTS interest_accruals_account_idx
+    ON interest_accruals (account_id, currency, accrual_date);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id          BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -463,4 +517,24 @@ CREATE TRIGGER audit_no_update
 DROP TRIGGER IF EXISTS audit_no_delete ON audit_log;
 CREATE TRIGGER audit_no_delete
     BEFORE DELETE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_terms_no_update ON interest_terms;
+CREATE TRIGGER interest_terms_no_update
+    BEFORE UPDATE ON interest_terms
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_terms_no_delete ON interest_terms;
+CREATE TRIGGER interest_terms_no_delete
+    BEFORE DELETE ON interest_terms
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;
+CREATE TRIGGER interest_accruals_no_update
+    BEFORE UPDATE ON interest_accruals
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS interest_accruals_no_delete ON interest_accruals;
+CREATE TRIGGER interest_accruals_no_delete
+    BEFORE DELETE ON interest_accruals
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
