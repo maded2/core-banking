@@ -545,6 +545,66 @@ CREATE TABLE IF NOT EXISTS screening_overrides (
 );
 
 -- ---------------------------------------------------------------------------
+-- Disputes and tracked clocks (US-602, Epic 6).
+--
+-- FR-905: a dispute links claim, movement, investigation, outcome and any
+-- provisional credit — the link table (dispute_events) is append-only.
+-- FR-911: one dispute carries multiple concurrent deadlines, each tracked
+-- separately. Q-30 (negotiable, depends on unresolved Q-36): the clocks
+-- themselves are configuration (dispute_clock_settings), never hard-
+-- coded; deadlines are materialised at raise time and never moved after.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS disputes (
+    id           UUID PRIMARY KEY,
+    account_id   UUID NOT NULL REFERENCES accounts(id),
+    movement_id  UUID NOT NULL REFERENCES movements(id),
+    currency     TEXT NOT NULL,
+    amount       NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    raised_by    TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'open'
+                 CHECK (status IN ('open', 'investigating',
+                                   'resolved_upheld', 'resolved_rejected')),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS disputes_account_idx ON disputes (account_id, status);
+
+CREATE TABLE IF NOT EXISTS dispute_deadlines (
+    id          UUID PRIMARY KEY,
+    dispute_id  UUID NOT NULL REFERENCES disputes(id),
+    kind        TEXT NOT NULL,
+    due_on      DATE NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'open'
+                CHECK (status IN ('open', 'met', 'breached')),
+    settled_at  TIMESTAMPTZ,
+    note        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS dispute_deadlines_dispute_idx
+    ON dispute_deadlines (dispute_id, status);
+
+CREATE TABLE IF NOT EXISTS dispute_events (
+    id          UUID PRIMARY KEY,
+    dispute_id  UUID NOT NULL REFERENCES disputes(id),
+    kind        TEXT NOT NULL CHECK (kind IN ('investigation_note',
+                  'provisional_credit', 'outcome')),
+    actor       TEXT NOT NULL,
+    detail      JSONB NOT NULL DEFAULT '{}',
+    movement_id UUID,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS dispute_clock_settings (
+    clock      TEXT PRIMARY KEY,
+    days       INT NOT NULL CHECK (days > 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor      TEXT
+);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
@@ -766,6 +826,16 @@ CREATE TRIGGER screening_overrides_no_update
 DROP TRIGGER IF EXISTS screening_overrides_no_delete ON screening_overrides;
 CREATE TRIGGER screening_overrides_no_delete
     BEFORE DELETE ON screening_overrides
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS dispute_events_no_update ON dispute_events;
+CREATE TRIGGER dispute_events_no_update
+    BEFORE UPDATE ON dispute_events
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS dispute_events_no_delete ON dispute_events;
+CREATE TRIGGER dispute_events_no_delete
+    BEFORE DELETE ON dispute_events
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;
