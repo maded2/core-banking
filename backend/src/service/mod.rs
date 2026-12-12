@@ -8,6 +8,7 @@ pub mod deposits;
 pub mod disputes;
 pub mod fraud;
 pub mod interest;
+pub mod lifecycle;
 pub mod limits;
 pub mod payments;
 pub mod reconciliation;
