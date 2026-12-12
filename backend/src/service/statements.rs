@@ -17,7 +17,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::Direction;
 use crate::money::Currency;
 use crate::service::deposits::{fetch_movement, MOVEMENT_COLS};
@@ -64,6 +64,13 @@ pub struct Statement {
     pub opening: BalanceSnapshot,
     pub closing: BalanceSnapshot,
     pub lines: Vec<StatementLine>,
+    /// FR-903: fees disclosed in the period — every payment whose
+    /// capacity reservation is value-dated in the period, whatever the
+    /// payment's outcome (disclosure omits nothing).
+    pub fees: Decimal,
+    /// FR-903: tax withheld in the period — the withholding of every
+    /// capitalisation whose period ends inside the window.
+    pub tax_withheld: Decimal,
     /// FR-702: every figure states which balance it is.
     pub basis: String,
 }
@@ -184,6 +191,32 @@ pub async fn statement(pool: &PgPool, req: StatementRequest) -> Result<Statement
         });
     }
 
+    // FR-903: fees — every payment whose capacity reservation is
+    // value-dated in the period, whatever its outcome.
+    let fees: Decimal = sqlx::query_scalar(
+        "SELECT coalesce(sum(p.fee_total), 0) \
+         FROM payments p JOIN movements m ON m.id = p.reservation_movement_id \
+         WHERE m.account_id = $1 AND m.value_date >= $2 AND m.value_date <= $3",
+    )
+    .bind(req.account_id)
+    .bind(req.from)
+    .bind(req.to)
+    .fetch_one(pool)
+    .await?;
+
+    // FR-903: tax withheld — capitalisations whose period ends in the window.
+    let tax_withheld: Decimal = sqlx::query_scalar(
+        "SELECT coalesce(sum(withholding), 0) FROM interest_postings \
+         WHERE account_id = $1 AND currency = $2 \
+           AND period_end >= $3 AND period_end <= $4",
+    )
+    .bind(req.account_id)
+    .bind(req.currency.code())
+    .bind(req.from)
+    .bind(req.to)
+    .fetch_one(pool)
+    .await?;
+
     Ok(Statement {
         account_id: req.account_id,
         currency: req.currency,
@@ -192,6 +225,195 @@ pub async fn statement(pool: &PgPool, req: StatementRequest) -> Result<Statement
         opening,
         closing,
         lines,
+        fees,
+        tax_withheld,
         basis: BASIS.to_string(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// FR-210: the consolidated view — its basis is always stated.
+// ---------------------------------------------------------------------------
+
+/// A consolidated statement: every currency the account holds, stated
+/// separately, plus a consolidated figure whose basis is stated (FR-210).
+#[derive(Debug)]
+pub struct ConsolidatedStatement {
+    pub account_id: Uuid,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub consolidation_currency: Currency,
+    pub per_currency: Vec<Statement>,
+    /// Closing booked balances converted on the stated basis.
+    pub booked_total: Decimal,
+    /// FR-210: the consolidation basis, stated — never implicit.
+    pub basis: String,
+}
+
+pub async fn consolidated_statement(
+    pool: &PgPool,
+    account_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    consolidation_currency: Currency,
+) -> Result<ConsolidatedStatement> {
+    let currencies: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT currency FROM movements WHERE account_id = $1 ORDER BY currency",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut per_currency = Vec::new();
+    let mut booked_total = Decimal::ZERO;
+    let mut conversions = Vec::new();
+    for code in currencies {
+        let ccy: Currency = code.parse()?;
+        let st = statement(
+            pool,
+            StatementRequest {
+                account_id,
+                currency: ccy,
+                from,
+                to,
+            },
+        )
+        .await?;
+        let closing = st.closing.booked;
+        if ccy.code() == consolidation_currency.code() {
+            booked_total += closing;
+        } else {
+            // FR-208 / FR-210: the defined basis — the directional fx_rates
+            // pair as of the period end. A missing rate fails closed: an
+            // unevaluable currency is never hidden inside a total.
+            let rate: Option<Decimal> = sqlx::query_scalar(
+                "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+            )
+            .bind(ccy.code())
+            .bind(consolidation_currency.code())
+            .fetch_optional(pool)
+            .await?;
+            let rate = rate.ok_or_else(|| {
+                Error::refused(format!(
+                    "cannot consolidate {ccy} into {}: no {ccy}→{} conversion rate \
+                     on the fx_rates basis (FR-208, FR-210)",
+                    consolidation_currency, consolidation_currency
+                ))
+            })?;
+            conversions.push(format!("{ccy}→{} at {rate}", consolidation_currency));
+            booked_total += closing * rate;
+        }
+        per_currency.push(st);
+    }
+
+    let extra = if conversions.is_empty() {
+        " — no conversion was needed".to_string()
+    } else {
+        format!(" — converted: {}", conversions.join(", "))
+    };
+    let basis = format!(
+        "consolidation basis: each currency's closing booked balance converted to {} \
+         at the directional fx_rates rate as of {to} (FR-208, FR-210){extra}; the \
+         per-currency statements above are the primary disclosure",
+        consolidation_currency
+    );
+
+    Ok(ConsolidatedStatement {
+        account_id,
+        from,
+        to,
+        consolidation_currency,
+        per_currency,
+        booked_total,
+        basis,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// FR-908 / FR-907: customer-initiated search and export.
+// ---------------------------------------------------------------------------
+
+/// FR-908: every filter optional — a customer's search omits nothing by
+/// construction; every outcome is retrievable (FR-907: retention in usable
+/// form; movements are append-only and never purged in this skeleton).
+#[derive(Debug)]
+pub struct SearchRequest {
+    pub account_id: Uuid,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub currency: Option<Currency>,
+    pub direction: Option<Direction>,
+    pub status: Option<String>,
+}
+
+pub async fn search_transactions(
+    pool: &PgPool,
+    req: SearchRequest,
+) -> Result<Vec<crate::model::Movement>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {MOVEMENT_COLS} FROM movements \
+         WHERE account_id = $1 AND value_date >= $2 AND value_date <= $3 \
+           AND ($4::text IS NULL OR currency = $4) \
+           AND ($5::text IS NULL OR direction = $5) \
+           AND ($6::text IS NULL OR status = $6) \
+         ORDER BY value_date, recorded_at, id"
+    ))
+    .bind(req.account_id)
+    .bind(req.from)
+    .bind(req.to)
+    .bind(req.currency.map(|c| c.code().to_string()))
+    .bind(req.direction.map(|dr| dr.as_str().to_string()))
+    .bind(req.status)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(fetch_movement).collect()
+}
+
+/// FR-908 / FR-907: export — the statement in machine-readable form,
+/// retrievable long after the fact, in usable form.
+pub async fn export_statement(pool: &PgPool, req: StatementRequest) -> Result<serde_json::Value> {
+    let st = statement(pool, req).await?;
+    let snap = |s: &BalanceSnapshot| {
+        serde_json::json!({
+            "booked": s.booked.to_string(),
+            "available": s.available.to_string(),
+            "held": s.held.to_string(),
+            "pending": s.pending.to_string(),
+            "accrued_interest": s.accrued_interest.to_string(),
+            "negative_debt": s.negative_debt,
+        })
+    };
+    let lines: Vec<serde_json::Value> = st
+        .lines
+        .iter()
+        .map(|line| {
+            serde_json::json!({
+                "movement_id": line.movement.id.to_string(),
+                "direction": line.movement.direction.as_str(),
+                "amount": line.movement.amount.to_string(),
+                "currency": line.movement.currency.code(),
+                "value_date": line.movement.value_date.to_string(),
+                "booking_date": line.movement.booking_date.to_string(),
+                "status": line.movement.status.as_str(),
+                "channel": line.movement.channel,
+                "counterparty": line.movement.counterparty,
+                "reason": line.movement.reason,
+                "reference": line.movement.reference,
+                "affects_booked": line.affects_booked,
+                "running_booked": line.running_booked.to_string(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "account_id": st.account_id.to_string(),
+        "currency": st.currency.code(),
+        "from": st.from.to_string(),
+        "to": st.to.to_string(),
+        "opening": snap(&st.opening),
+        "closing": snap(&st.closing),
+        "fees": st.fees.to_string(),
+        "tax_withheld": st.tax_withheld.to_string(),
+        "basis": st.basis,
+        "lines": lines,
+    }))
 }
