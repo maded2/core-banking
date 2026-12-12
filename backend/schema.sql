@@ -20,6 +20,10 @@
 CREATE TABLE IF NOT EXISTS tenants (
     tenant_key  TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
+    -- Q-29 (negotiable): the jurisdictions this tenant operates in —
+    -- configurable per tenant; composition semantics land with Q-29's
+    -- answer (R-09).
+    jurisdiction_scope JSONB NOT NULL DEFAULT '[]',
     status      TEXT NOT NULL DEFAULT 'active'
                 CHECK (status IN ('active', 'suspended')),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -47,6 +51,55 @@ CREATE TABLE IF NOT EXISTS tenant_disclosures (
     actor           TEXT NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_key, doc_type, version)
+);
+
+-- ---------------------------------------------------------------------------
+-- Change authority (US-902, Epic 9).
+--
+-- Q-31 (negotiable) — who may change rates, fees and limits, per tenant,
+-- with what approval: automatic passthrough, single approver,
+-- maker-checker, or committee quorum. NFR-15: changes are effective-dated
+-- and reversible without corrupting history — a correction is a new row,
+-- never an edit, so nothing is retroactive (FR-1002). FR-901: every step
+-- is recorded who/what/when/why. Until a tenant chooses, changes pass
+-- through automatically — audited, never silent.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS tenant_change_authority (
+    tenant_key  TEXT PRIMARY KEY REFERENCES tenants(tenant_key),
+    mode        TEXT NOT NULL
+                CHECK (mode IN ('automatic', 'single', 'maker_checker', 'committee')),
+    rules       JSONB NOT NULL DEFAULT '{}',
+    actor       TEXT NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS tenant_change_requests (
+    id            UUID PRIMARY KEY,
+    tenant_key    TEXT NOT NULL REFERENCES tenants(tenant_key),
+    change_class  TEXT NOT NULL
+                  CHECK (change_class IN ('interest_terms', 'customer_limit', 'disclosure')),
+    payload       JSONB NOT NULL,
+    maker         TEXT NOT NULL,
+    why           TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending', 'applied', 'rejected')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at    TIMESTAMPTZ,
+    decided_by    TEXT,
+    reject_reason TEXT,
+    applied_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS tenant_change_requests_tenant_idx
+    ON tenant_change_requests (tenant_key, status);
+
+CREATE TABLE IF NOT EXISTS tenant_change_approvals (
+    id          UUID PRIMARY KEY,
+    request_id  UUID NOT NULL REFERENCES tenant_change_requests(id),
+    approver    TEXT NOT NULL,
+    approved_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (request_id, approver)
 );
 
 -- ---------------------------------------------------------------------------
@@ -1256,6 +1309,16 @@ CREATE TRIGGER tenant_disclosures_no_update
 DROP TRIGGER IF EXISTS tenant_disclosures_no_delete ON tenant_disclosures;
 CREATE TRIGGER tenant_disclosures_no_delete
     BEFORE DELETE ON tenant_disclosures
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS tenant_change_approvals_no_update ON tenant_change_approvals;
+CREATE TRIGGER tenant_change_approvals_no_update
+    BEFORE UPDATE ON tenant_change_approvals
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS tenant_change_approvals_no_delete ON tenant_change_approvals;
+CREATE TRIGGER tenant_change_approvals_no_delete
+    BEFORE DELETE ON tenant_change_approvals
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;

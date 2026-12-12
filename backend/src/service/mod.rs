@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod authority;
 pub mod audit;
 pub mod batches;
+pub mod change_authority;
 pub mod conversion;
 pub mod credits;
 pub mod deposits;
