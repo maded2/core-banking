@@ -11,5 +11,6 @@ pub mod interest;
 pub mod limits;
 pub mod payments;
 pub mod reconciliation;
+pub mod reimbursement;
 pub mod statements;
 pub mod transfers;

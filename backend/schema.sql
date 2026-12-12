@@ -605,6 +605,59 @@ CREATE TABLE IF NOT EXISTS dispute_clock_settings (
 );
 
 -- ---------------------------------------------------------------------------
+-- Push-payment fraud reimbursement (US-603, Epic 6).
+--
+-- FR-909: where the market imposes push-payment fraud reimbursement, the
+-- system supports a claim, a decision, a payment out and the deadline
+-- clock. FR-910: a claim records vulnerability indicators and the basis
+-- for any excess or refusal. S-13/S-14: decisions are auditable and
+-- unreimbursed fraud is made visible.
+--
+-- The story's blocking dependency is honoured in the schema itself: Q-36
+-- (which markets, what cap, what excess, what evidence) is unresolved,
+-- so the regime is configuration (reimbursement_markets) — a market
+-- without a configured obligation carries none, and the answer will be
+-- pure configuration. interest_rate is declared but not computed: the
+-- computation machinery awaits Q-36.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS reimbursement_markets (
+    market        TEXT PRIMARY KEY,
+    enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+    cap           NUMERIC(20,6),
+    deadline_days INT NOT NULL CHECK (deadline_days > 0),
+    interest_rate NUMERIC(8,6) NOT NULL DEFAULT 0,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS reimbursement_claims (
+    id                       UUID PRIMARY KEY,
+    market                   TEXT NOT NULL REFERENCES reimbursement_markets(market),
+    account_id               UUID NOT NULL REFERENCES accounts(id),
+    payment_id               UUID NOT NULL REFERENCES payments(id),
+    currency                 TEXT NOT NULL,
+    amount_claimed           NUMERIC(20,6) NOT NULL CHECK (amount_claimed > 0),
+    raised_by                TEXT NOT NULL,
+    vulnerability_indicators JSONB NOT NULL DEFAULT '[]',
+    status                   TEXT NOT NULL DEFAULT 'filed'
+                             CHECK (status IN ('filed', 'decided_upheld',
+                                               'decided_refused', 'paid')),
+    decision_basis           TEXT,
+    reimbursed_amount        NUMERIC(20,6),
+    excess_amount            NUMERIC(20,6),
+    deadline                 DATE NOT NULL,
+    decided_at               TIMESTAMPTZ,
+    decided_by               TEXT,
+    paid_at                  TIMESTAMPTZ,
+    paid_movement_id         UUID,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS reimbursement_claims_market_idx
+    ON reimbursement_claims (market, status, deadline);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
