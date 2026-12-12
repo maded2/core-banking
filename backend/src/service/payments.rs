@@ -413,13 +413,23 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .await?;
     // FR-803 / FR-804: customer-level limits — across channels and
     // accounts. The instructed amount is checked; fees reserve on top.
+    // FR-1008: limits resolve within the account's product tenant.
     if let Some(customer) = limits::legal_owner(pool, req.account_id).await? {
+        let tenant: String = sqlx::query_scalar(
+            "SELECT p.tenant_key FROM accounts a \
+             JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+        )
+        .bind(req.account_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or_else(|| "platform".to_string());
         limits::check_outflow(
             pool,
             customer,
             req.currency.parse()?,
             req.amount,
             Utc::now().date_naive(),
+            &tenant,
         )
         .await?;
     }

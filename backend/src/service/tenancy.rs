@@ -1,0 +1,283 @@
+//! Tenancy (US-901, Epic 9): the registry and the disclosure surface.
+//!
+//! FR-1008: product configuration is tenant-scoped — one tenant's rates,
+//! currencies, limits and disclosures never apply to another. The
+//! registry is the gate: accounts open inside registered, active tenants
+//! (accounts::open_account_in_tenant), and configuration resolves within
+//! them.
+//!
+//! FR-1009: disclosure text is per tenant and per jurisdiction, versioned
+//! with the product. Versions are append-only rows — never edited. The
+//! jurisdiction is a governance attribute here; its interpretation lands
+//! with US-902's jurisdictional scope (Q-29), and disclosure content
+//! depends on Q-41 (who is the legal PSP per tenant) — the isolation
+//! holds regardless.
+//!
+//! Documented relationship: migration books carry tenant labels today;
+//! the registry governs product/configuration tenancy.
+
+use chrono::NaiveDate;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+
+async fn audit(
+    pool: &PgPool,
+    actor: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    detail: serde_json::Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(detail)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// FR-1008: the registry
+// ---------------------------------------------------------------------------
+
+pub async fn register_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    name: &str,
+    actor: &str,
+) -> Result<()> {
+    if tenant_key.trim().is_empty() {
+        return Err(Error::validation(
+            "a tenant is identified by its key (FR-1008)",
+        ));
+    }
+    if name.trim().is_empty() {
+        return Err(Error::validation(
+            "a tenant is named (FR-1008)",
+        ));
+    }
+    let res = sqlx::query(
+        "INSERT INTO tenants (tenant_key, name, actor) VALUES ($1, $2, $3) \
+         ON CONFLICT (tenant_key) DO NOTHING",
+    )
+    .bind(tenant_key.trim())
+    .bind(name.trim())
+    .bind(actor)
+    .execute(pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(Error::refused(format!(
+            "tenant '{tenant_key}' is already registered (FR-1008)"
+        )));
+    }
+    audit(
+        pool,
+        actor,
+        "tenant_registered",
+        "tenant",
+        tenant_key.trim(),
+        serde_json::json!({ "name": name.trim() }),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn set_tenant_status(
+    pool: &PgPool,
+    tenant_key: &str,
+    status: &str,
+    actor: &str,
+) -> Result<()> {
+    if !matches!(status, "active" | "suspended") {
+        return Err(Error::validation(
+            "a tenant is 'active' or 'suspended' (FR-1008)",
+        ));
+    }
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT status FROM tenants WHERE tenant_key = $1")
+            .bind(tenant_key)
+            .fetch_optional(pool)
+            .await?;
+    match current {
+        None => Err(Error::NotFound(format!("tenant {tenant_key}"))),
+        Some(cur) if cur == status => Ok(()),
+        Some(_) => {
+            sqlx::query("UPDATE tenants SET status = $2 WHERE tenant_key = $1")
+                .bind(tenant_key)
+                .bind(status)
+                .execute(pool)
+                .await?;
+            audit(
+                pool,
+                actor,
+                "tenant_status_changed",
+                "tenant",
+                tenant_key,
+                serde_json::json!({ "status": status }),
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FR-1009: the disclosure surface — per tenant, per jurisdiction,
+// versioned with the product
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct SetDisclosureRequest {
+    pub tenant_key: String,
+    /// Versioned with the product: None is the tenant-wide disclosure.
+    pub product_code: Option<String>,
+    pub doc_type: String,
+    pub jurisdiction: Option<String>,
+    pub version: i32,
+    pub text: String,
+    pub effective_from: NaiveDate,
+    pub effective_to: Option<NaiveDate>,
+    pub actor: String,
+}
+
+pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<Uuid> {
+    if req.doc_type.trim().is_empty() {
+        return Err(Error::validation(
+            "a disclosure names its document type (FR-1009)",
+        ));
+    }
+    if req.text.trim().is_empty() {
+        return Err(Error::validation(
+            "a disclosure carries its text (FR-1009)",
+        ));
+    }
+    if req.version <= 0 {
+        return Err(Error::validation(
+            "a disclosure version is positive (FR-1009)",
+        ));
+    }
+    if let Some(to) = req.effective_to && to < req.effective_from {
+        return Err(Error::validation(
+            "effective_to must not precede effective_from",
+        ));
+    }
+    let tenant_exists: Option<String> = sqlx::query_scalar(
+        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
+    )
+    .bind(&req.tenant_key)
+    .fetch_optional(pool)
+    .await?;
+    if tenant_exists.is_none() {
+        return Err(Error::refused(format!(
+            "tenant '{}' is not registered (FR-1008)",
+            req.tenant_key
+        )));
+    }
+    let product = req.product_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let id = Uuid::now_v7();
+    let res = sqlx::query(
+        "INSERT INTO tenant_disclosures (id, tenant_key, product_code, doc_type, \
+         jurisdiction, version, text, effective_from, effective_to, actor) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (tenant_key, doc_type, version) DO NOTHING",
+    )
+    .bind(id)
+    .bind(&req.tenant_key)
+    .bind(product)
+    .bind(req.doc_type.trim())
+    .bind(req.jurisdiction.as_deref().map(str::trim))
+    .bind(req.version)
+    .bind(req.text.trim())
+    .bind(req.effective_from)
+    .bind(req.effective_to)
+    .bind(&req.actor)
+    .execute(pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(Error::refused(format!(
+            "version {} of '{}' is already set for this tenant (FR-1009)",
+            req.version,
+            req.doc_type.trim()
+        )));
+    }
+    audit(
+        pool,
+        &req.actor,
+        "disclosure_set",
+        "tenant",
+        &req.tenant_key,
+        serde_json::json!({
+            "product_code": product,
+            "doc_type": req.doc_type.trim(),
+            "jurisdiction": req.jurisdiction,
+            "version": req.version,
+            "effective_from": req.effective_from.to_string(),
+            "effective_to": req.effective_to.map(|t| t.to_string()),
+        }),
+    )
+    .await?;
+    Ok(id)
+}
+
+#[derive(Debug)]
+pub struct DisclosureView {
+    pub tenant_key: String,
+    pub product_code: Option<String>,
+    pub doc_type: String,
+    pub jurisdiction: Option<String>,
+    pub version: i32,
+    pub text: String,
+    pub effective_from: NaiveDate,
+    pub effective_to: Option<NaiveDate>,
+}
+
+/// The disclosure version in force at a date. `product_code` scopes the
+/// lookup: Some(pc) is that product's disclosure, None is the tenant-wide
+/// one. The jurisdiction is carried, not interpreted — its scope lands
+/// with Q-29 (US-902), and the content with Q-41.
+pub async fn active_disclosure(
+    pool: &PgPool,
+    tenant_key: &str,
+    doc_type: &str,
+    product_code: Option<&str>,
+    on_date: NaiveDate,
+) -> Result<Option<DisclosureView>> {
+    let product = product_code.map(str::trim).filter(|s| !s.is_empty());
+    let row = sqlx::query(
+        "SELECT tenant_key, product_code, doc_type, jurisdiction, version, text, \
+         effective_from, effective_to FROM tenant_disclosures \
+         WHERE tenant_key = $1 AND doc_type = $2 \
+           AND (($3::text IS NULL AND product_code IS NULL) \
+             OR ($3::text IS NOT NULL AND product_code = $3)) \
+           AND effective_from <= $4 \
+           AND (effective_to IS NULL OR effective_to >= $4) \
+         ORDER BY version DESC LIMIT 1",
+    )
+    .bind(tenant_key)
+    .bind(doc_type)
+    .bind(product)
+    .bind(on_date)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|row| {
+        Ok(DisclosureView {
+            tenant_key: row.try_get("tenant_key")?,
+            product_code: row.try_get("product_code")?,
+            doc_type: row.try_get("doc_type")?,
+            jurisdiction: row.try_get("jurisdiction")?,
+            version: row.try_get("version")?,
+            text: row.try_get("text")?,
+            effective_from: row.try_get("effective_from")?,
+            effective_to: row.try_get("effective_to")?,
+        })
+    })
+    .transpose()
+}

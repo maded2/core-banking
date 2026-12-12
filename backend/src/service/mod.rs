@@ -16,4 +16,5 @@ pub mod payments;
 pub mod reconciliation;
 pub mod reimbursement;
 pub mod statements;
+pub mod tenancy;
 pub mod transfers;

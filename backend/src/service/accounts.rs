@@ -91,13 +91,59 @@ fn issue_identifier() -> String {
 }
 
 pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<OpenedAccount> {
-    // 1. Resolve the product. Unknown product code is a refusal with a reason.
+    open_account_as(pool, "platform", req).await
+}
+
+/// US-901 / FR-1008: open inside a registered tenant — the product code
+/// resolves within that tenant, and the terms snapshot records the
+/// tenant's convention.
+pub async fn open_account_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    req: OpenAccountRequest,
+) -> Result<OpenedAccount> {
+    open_account_as(pool, tenant_key, req).await
+}
+
+async fn open_account_as(
+    pool: &PgPool,
+    tenant_key: &str,
+    req: OpenAccountRequest,
+) -> Result<OpenedAccount> {
+    // 0. FR-1008: the tenant must be registered, and active.
+    let tenant_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM tenants WHERE tenant_key = $1")
+            .bind(tenant_key)
+            .fetch_optional(pool)
+            .await?;
+    match tenant_status.as_deref() {
+        None => {
+            return Err(Error::refused(format!(
+                "tenant '{tenant_key}' is not registered (FR-1008)"
+            )));
+        }
+        Some("suspended") => {
+            return Err(Error::refused(format!(
+                "tenant '{tenant_key}' is suspended — no new accounts (FR-1008)"
+            )));
+        }
+        Some("active") => {}
+        Some(other) => {
+            return Err(Error::refused(format!(
+                "tenant '{tenant_key}' is in an unknown state '{other}'"
+            )));
+        }
+    }
+
+    // 1. Resolve the product within the tenant. Unknown product code is a
+    //    refusal with a reason.
     let product = sqlx::query(
         "SELECT id, code, name, pays_interest, eligible_currencies, \
          fee_schedule, min_balance \
-         FROM products WHERE code = $1",
+         FROM products WHERE code = $1 AND tenant_key = $2",
     )
     .bind(&req.product_code)
+    .bind(tenant_key)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| Error::refused(format!("no product '{}' is offered", req.product_code)))?;
@@ -131,6 +177,7 @@ pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<Open
     // 4. Terms snapshot in force at opening (FR-109): what the customer saw
     //    before committing (J-1) is reproducible later.
     let terms_snapshot = serde_json::json!({
+        "tenant_key": tenant_key,
         "product_code": req.product_code,
         "pays_interest": pays_interest,
         "eligible_currencies": eligible,

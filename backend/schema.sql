@@ -10,12 +10,55 @@
 --   * DR-01: one account identity, N per-currency balances.
 
 -- ---------------------------------------------------------------------------
+-- Tenancy (US-901, Epic 9). FR-1008/DR-07: product configuration is
+-- tenant-scoped — one tenant's rates, currencies, limits and disclosures
+-- never apply to another. The platform is the implicit tenant; every
+-- configuration table defaults to it, so tenancy is additive isolation,
+-- never a retrofit risk.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_key  TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'suspended')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor       TEXT NOT NULL
+);
+
+INSERT INTO tenants (tenant_key, name, actor)
+VALUES ('platform', 'Platform', 'system')
+ON CONFLICT (tenant_key) DO NOTHING;
+
+-- FR-1009: disclosure text is per tenant and per jurisdiction, versioned
+-- with the product. Versions are append-only rows — never edited.
+CREATE TABLE IF NOT EXISTS tenant_disclosures (
+    id              UUID PRIMARY KEY,
+    tenant_key      TEXT NOT NULL REFERENCES tenants(tenant_key),
+    -- Versioned with the product: NULL product_code is the tenant-wide
+    -- disclosure; a product_code ties the text to that product.
+    product_code    TEXT,
+    doc_type        TEXT NOT NULL,
+    jurisdiction    TEXT,
+    version         INT NOT NULL CHECK (version > 0),
+    text            TEXT NOT NULL,
+    effective_from  DATE NOT NULL,
+    effective_to    DATE,
+    actor           TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_key, doc_type, version)
+);
+
+-- ---------------------------------------------------------------------------
 -- Accounts and ownership (US-001, FR-101..FR-107)
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS products (
     id              UUID PRIMARY KEY,
-    code            TEXT NOT NULL UNIQUE,          -- e.g. 'CURRENT', 'SAVINGS'
+    -- FR-1008: the product belongs to a tenant; the platform's products
+    -- are the default.
+    tenant_key      TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    code            TEXT NOT NULL,          -- e.g. 'CURRENT', 'SAVINGS'
     name            TEXT NOT NULL,
     -- Interest behaviour is determined by the account type (FR-102).
     pays_interest   BOOLEAN NOT NULL DEFAULT FALSE,
@@ -25,7 +68,10 @@ CREATE TABLE IF NOT EXISTS products (
     -- Fee schedule and minimum-balance conditions, disclosed before
     -- commitment (FR-1003, J-1). JSON for now; structured later.
     fee_schedule    JSONB NOT NULL DEFAULT '{}',
-    min_balance     JSONB NOT NULL DEFAULT '{}'
+    min_balance     JSONB NOT NULL DEFAULT '{}',
+    -- FR-1008: the code is unique within a tenant — two tenants may each
+    -- offer their own 'SAVINGS'.
+    UNIQUE (tenant_key, code)
 );
 
 CREATE TABLE IF NOT EXISTS accounts (
@@ -463,6 +509,8 @@ CREATE INDEX IF NOT EXISTS approval_requests_account_idx
 
 CREATE TABLE IF NOT EXISTS customer_limits (
     id                 UUID PRIMARY KEY,
+    -- FR-1008: limits resolve within a tenant.
+    tenant_key         TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
     -- The customer: an owner party (account_owners), not an account.
     customer_id        UUID NOT NULL,
     scope              TEXT NOT NULL CHECK (scope IN ('per_transaction', 'daily_out')),
@@ -708,6 +756,7 @@ CREATE INDEX IF NOT EXISTS dormancy_notices_account_idx
 
 CREATE TABLE IF NOT EXISTS fee_policies (
     id                  UUID PRIMARY KEY,
+    tenant_key          TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
     product_code        TEXT NOT NULL,
     currency            TEXT NOT NULL,             -- the charge currency
     settlement_currency TEXT NOT NULL,             -- FR-1006: defined
@@ -934,7 +983,9 @@ CREATE TABLE IF NOT EXISTS migration_tolerance_settings (
 
 CREATE TABLE IF NOT EXISTS interest_terms (
     id                UUID PRIMARY KEY,
-    product_code      TEXT NOT NULL REFERENCES products(code),
+    -- FR-1008: terms belong to a tenant's product.
+    tenant_key        TEXT NOT NULL DEFAULT 'platform',
+    product_code      TEXT NOT NULL,
     currency          TEXT NOT NULL,
     annual_rate       NUMERIC(12,8) NOT NULL CHECK (annual_rate >= 0),
     -- FR-616: the day-count basis is a parameter. DR-15 decides the launch
@@ -959,11 +1010,15 @@ CREATE TABLE IF NOT EXISTS interest_terms (
     min_balance       NUMERIC(20,6),
     effective_from    DATE NOT NULL,
     effective_to      DATE,
+    -- FR-1008: the (tenant, product code) pair resolves within the
+    -- tenant's own products.
+    CONSTRAINT interest_terms_tenant_product_fk
+        FOREIGN KEY (tenant_key, product_code) REFERENCES products(tenant_key, code),
     CHECK (effective_to IS NULL OR effective_to >= effective_from)
 );
 
 CREATE INDEX IF NOT EXISTS interest_terms_lookup_idx
-    ON interest_terms (product_code, currency, effective_from);
+    ON interest_terms (tenant_key, product_code, currency, effective_from);
 
 -- Daily accrual records (FR-601). Append-only: corrections are explicit
 -- auditable adjustments (US-403, FR-603/FR-613), never edits. Amounts are
@@ -1191,6 +1246,16 @@ CREATE TRIGGER migration_exceptions_no_update
 DROP TRIGGER IF EXISTS migration_exceptions_no_delete ON migration_exceptions;
 CREATE TRIGGER migration_exceptions_no_delete
     BEFORE DELETE ON migration_exceptions
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS tenant_disclosures_no_update ON tenant_disclosures;
+CREATE TRIGGER tenant_disclosures_no_update
+    BEFORE UPDATE ON tenant_disclosures
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS tenant_disclosures_no_delete ON tenant_disclosures;
+CREATE TRIGGER tenant_disclosures_no_delete
+    BEFORE DELETE ON tenant_disclosures
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;

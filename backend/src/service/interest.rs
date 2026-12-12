@@ -58,7 +58,7 @@ pub struct Accrual {
 pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     // FR-102: interest behaviour is a property of the account type.
     let acct = sqlx::query(
-        "SELECT p.code AS product_code, p.pays_interest \
+        "SELECT p.code AS product_code, p.pays_interest, p.tenant_key AS product_tenant \
          FROM accounts a JOIN products p ON p.id = a.product_id \
          WHERE a.id = $1",
     )
@@ -68,6 +68,7 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
     let pays_interest: bool = acct.try_get("pays_interest")?;
     let product_code: String = acct.try_get("product_code")?;
+    let product_tenant: String = acct.try_get("product_tenant")?;
     if !pays_interest {
         return Err(Error::refused(format!(
             "the {product_code} account type does not pay interest (FR-102)"
@@ -78,12 +79,13 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     // uses the terms in effect on the value date.
     let terms = sqlx::query(
         "SELECT id, annual_rate, day_count_basis, tier_mode, tiers, min_balance FROM interest_terms \
-         WHERE product_code = $1 AND currency = $2 \
-           AND effective_from <= $3 \
-           AND (effective_to IS NULL OR $3 <= effective_to) \
+         WHERE product_code = $1 AND tenant_key = $2 AND currency = $3 \
+           AND effective_from <= $4 \
+           AND (effective_to IS NULL OR $4 <= effective_to) \
          ORDER BY effective_from DESC LIMIT 1",
     )
     .bind(&product_code)
+    .bind(&product_tenant)
     .bind(req.currency.code())
     .bind(req.on_date)
     .fetch_optional(pool)
@@ -553,20 +555,24 @@ async fn post_accrued(
         return Ok(None);
     }
 
-    // Withholding in force at the period end (FR-610).
-    let product_code: String = sqlx::query_scalar(
-        "SELECT p.code FROM accounts a JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    // Withholding in force at the period end (FR-610), within the
+    // account's product tenant (FR-1008).
+    let (product_code, product_tenant): (String, String) = sqlx::query_as(
+        "SELECT p.code, p.tenant_key FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
     )
     .bind(account_id)
     .fetch_one(pool)
     .await?;
     let withholding_rate: Decimal = sqlx::query_scalar(
         "SELECT withholding_rate FROM interest_terms \
-         WHERE product_code = $1 AND currency = $2 AND effective_from <= $3 \
-           AND (effective_to IS NULL OR $3 <= effective_to) \
+         WHERE product_code = $1 AND tenant_key = $2 AND currency = $3 \
+           AND effective_from <= $4 \
+           AND (effective_to IS NULL OR $4 <= effective_to) \
          ORDER BY effective_from DESC LIMIT 1",
     )
     .bind(&product_code)
+    .bind(&product_tenant)
     .bind(currency.code())
     .bind(period_end)
     .fetch_optional(pool)

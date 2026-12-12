@@ -142,6 +142,7 @@ async fn set_limit(
     limits::set_limit(
         &db.pool,
         SetLimitRequest {
+            tenant_key: "platform".into(),
             customer_id: customer,
             scope,
             reference_currency: ref_ccy,

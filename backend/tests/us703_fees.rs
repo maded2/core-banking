@@ -140,6 +140,7 @@ async fn policy(
     fees::set_fee_policy(
         &db.pool,
         SetFeePolicyRequest {
+            tenant_key: "platform".into(),
             product_code: product.into(),
             currency: currency.into(),
             settlement_currency: settlement.into(),
@@ -171,6 +172,7 @@ async fn event_policy(
     fees::set_fee_policy(
         &db.pool,
         SetFeePolicyRequest {
+            tenant_key: "platform".into(),
             product_code: product.into(),
             currency: currency.into(),
             settlement_currency: settlement.into(),
@@ -283,6 +285,7 @@ async fn conditional_and_dormancy_fees() {
     fees::set_fee_policy(
         &db.pool,
         SetFeePolicyRequest {
+            tenant_key: "platform".into(),
             product_code: "SAVINGS".into(),
             currency: "GBP".into(),
             settlement_currency: "GBP".into(),

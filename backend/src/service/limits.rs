@@ -60,6 +60,8 @@ impl LimitScope {
 
 #[derive(Debug)]
 pub struct SetLimitRequest {
+    /// FR-1008: the tenant in which the limit operates.
+    pub tenant_key: String,
     pub customer_id: Uuid,
     pub scope: LimitScope,
     pub reference_currency: Currency,
@@ -72,6 +74,18 @@ pub struct SetLimitRequest {
 /// FR-1002 pattern: limits are effective-dated parameters — append-only
 /// (the table triggers refuse edits), audited, never silently changed.
 pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
+    let tenant_exists: Option<String> = sqlx::query_scalar(
+        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
+    )
+    .bind(&req.tenant_key)
+    .fetch_optional(pool)
+    .await?;
+    if tenant_exists.is_none() {
+        return Err(Error::refused(format!(
+            "tenant '{}' is not registered (FR-1008)",
+            req.tenant_key
+        )));
+    }
     if req.limit_amount <= Decimal::ZERO {
         return Err(Error::validation("limit amount must be positive"));
     }
@@ -82,11 +96,12 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
     }
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO customer_limits (id, customer_id, scope, reference_currency, \
+        "INSERT INTO customer_limits (id, tenant_key, customer_id, scope, reference_currency, \
          limit_amount, conversion_basis, effective_from, effective_to, actor) \
-         VALUES ($1, $2, $3, $4, $5, 'fx_rates', $6, $7, $8)",
+         VALUES ($1, $2, $3, $4, $5, $6, 'fx_rates', $7, $8, $9)",
     )
     .bind(id)
+    .bind(&req.tenant_key)
     .bind(req.customer_id)
     .bind(req.scope.as_str())
     .bind(req.reference_currency.code())
@@ -179,7 +194,18 @@ pub async fn check_transfer_outflow(
     let (from_owner, to_owner) = (legal_owner(pool, from).await?, legal_owner(pool, to).await?);
     match (from_owner, to_owner) {
         (Some(a), Some(b)) if a == b => Ok(()),
-        (Some(customer), _) => check_outflow(pool, customer, currency, amount, value_date).await,
+        (Some(customer), _) => {
+            // FR-1008: limits resolve within the account's product tenant.
+            let tenant: String = sqlx::query_scalar(
+                "SELECT p.tenant_key FROM accounts a \
+                 JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+            )
+            .bind(from)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("account {from}")))?;
+            check_outflow(pool, customer, currency, amount, value_date, &tenant).await
+        }
         (None, _) => Ok(()),
     }
 }
@@ -193,18 +219,21 @@ pub async fn check_outflow(
     currency: Currency,
     amount: Decimal,
     value_date: NaiveDate,
+    tenant_key: &str,
 ) -> Result<()> {
-    // The limits in force — the latest effective row per scope.
+    // The limits in force — the latest effective row per scope, within
+    // the account's tenant (FR-1008).
     let limits = sqlx::query(
         "SELECT DISTINCT ON (scope) scope, reference_currency, limit_amount \
          FROM customer_limits \
-         WHERE customer_id = $1 \
+         WHERE customer_id = $1 AND tenant_key = $3 \
            AND effective_from <= $2 \
            AND (effective_to IS NULL OR effective_to >= $2) \
          ORDER BY scope, effective_from DESC",
     )
     .bind(customer_id)
     .bind(value_date)
+    .bind(tenant_key)
     .fetch_all(pool)
     .await?;
     if limits.is_empty() {

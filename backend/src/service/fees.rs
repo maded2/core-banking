@@ -83,6 +83,8 @@ impl FeeKind {
 
 #[derive(Debug)]
 pub struct SetFeePolicyRequest {
+    /// FR-1008: the tenant that owns the fee policy.
+    pub tenant_key: String,
     pub product_code: String,
     /// The charge currency — the currency the fee is expressed in.
     pub currency: String,
@@ -102,6 +104,18 @@ pub struct SetFeePolicyRequest {
 }
 
 pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<Uuid> {
+    let tenant_exists: Option<String> = sqlx::query_scalar(
+        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
+    )
+    .bind(&req.tenant_key)
+    .fetch_optional(pool)
+    .await?;
+    if tenant_exists.is_none() {
+        return Err(Error::refused(format!(
+            "tenant '{}' is not registered (FR-1008)",
+            req.tenant_key
+        )));
+    }
     if req.amount <= Decimal::ZERO {
         return Err(Error::validation("a fee amount must be positive (FR-1006)"));
     }
@@ -138,12 +152,13 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
 
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO fee_policies (id, product_code, currency, settlement_currency, \
+        "INSERT INTO fee_policies (id, tenant_key, product_code, currency, settlement_currency, \
          kind, amount, event_name, condition_below, disclosure_text, \
          effective_from, effective_to, actor) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(id)
+    .bind(&req.tenant_key)
     .bind(&req.product_code)
     .bind(&req.currency)
     .bind(&req.settlement_currency)
@@ -394,7 +409,8 @@ pub async fn run_fee_sweep(
 
     // FR-107: frozen and closed accounts are never charged.
     let accounts = sqlx::query(
-        "SELECT a.id, a.status, p.code AS product_code, p.eligible_currencies \
+        "SELECT a.id, a.status, p.code AS product_code, p.tenant_key AS product_tenant, \
+         p.eligible_currencies \
          FROM accounts a JOIN products p ON p.id = a.product_id \
          WHERE a.status IN ('open', 'dormant') ORDER BY a.id",
     )
@@ -405,6 +421,7 @@ pub async fn run_fee_sweep(
         let account_id: Uuid = acct.try_get("id")?;
         let status: String = acct.try_get("status")?;
         let product_code: String = acct.try_get("product_code")?;
+        let product_tenant: String = acct.try_get("product_tenant")?;
         let eligible: Vec<String> = acct.try_get("eligible_currencies")?;
 
         if status == "open" {
@@ -414,13 +431,15 @@ pub async fn run_fee_sweep(
                 "SELECT DISTINCT ON (currency, kind) id, currency, settlement_currency, \
                  kind, amount, condition_below, disclosure_text \
                  FROM fee_policies \
-                 WHERE product_code = $1 AND kind IN ('periodic', 'conditional') \
+                 WHERE product_code = $1 AND tenant_key = $3 \
+                   AND kind IN ('periodic', 'conditional') \
                    AND effective_from <= $2 \
                    AND (effective_to IS NULL OR effective_to >= $2) \
                  ORDER BY currency, kind, effective_from DESC, id",
             )
             .bind(&product_code)
             .bind(as_of)
+            .bind(&product_tenant)
             .fetch_all(pool)
             .await?;
             for pol in policies {
@@ -560,7 +579,8 @@ pub struct EventFeeRequest {
 
 pub async fn charge_event_fee(pool: &PgPool, req: EventFeeRequest) -> Result<Option<ChargedFee>> {
     let acct = sqlx::query(
-        "SELECT p.code AS product_code, p.eligible_currencies FROM accounts a \
+        "SELECT p.code AS product_code, p.tenant_key AS product_tenant, \
+         p.eligible_currencies FROM accounts a \
          JOIN products p ON p.id = a.product_id WHERE a.id = $1",
     )
     .bind(req.account_id)
@@ -568,18 +588,20 @@ pub async fn charge_event_fee(pool: &PgPool, req: EventFeeRequest) -> Result<Opt
     .await?
     .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
     let product_code: String = acct.try_get("product_code")?;
+    let product_tenant: String = acct.try_get("product_tenant")?;
     let eligible: Vec<String> = acct.try_get("eligible_currencies")?;
 
     let pol = sqlx::query(
         "SELECT id, currency, settlement_currency, amount, disclosure_text \
          FROM fee_policies \
-         WHERE product_code = $1 AND kind = 'event' AND event_name = $2 \
+         WHERE product_code = $1 AND tenant_key = $4 AND kind = 'event' AND event_name = $2 \
            AND effective_from <= $3 AND (effective_to IS NULL OR effective_to >= $3) \
          ORDER BY effective_from DESC, id LIMIT 1",
     )
     .bind(&product_code)
     .bind(&req.event_name)
     .bind(req.on_date)
+    .bind(&product_tenant)
     .fetch_optional(pool)
     .await?;
     let Some(pol) = pol else {
