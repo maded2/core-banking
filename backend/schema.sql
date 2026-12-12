@@ -497,7 +497,8 @@ CREATE TABLE IF NOT EXISTS hold_details (
     payment_id         UUID REFERENCES payments(id),
     account_id         UUID NOT NULL REFERENCES accounts(id),
     kind               TEXT NOT NULL CHECK (kind IN ('first_time_beneficiary',
-                          'velocity', 'unusual_amount', 'deposit_hold')),
+                          'velocity', 'unusual_amount', 'deposit_hold',
+                          'migration_hold')),
     reason             TEXT NOT NULL,
     amount             NUMERIC(20,6) NOT NULL CHECK (amount > 0),
     currency           TEXT NOT NULL,
@@ -776,6 +777,48 @@ CREATE TABLE IF NOT EXISTS migration_openings (
 
 CREATE INDEX IF NOT EXISTS migration_openings_batch_idx
     ON migration_openings (batch_id, source_account_id);
+
+-- ---------------------------------------------------------------------------
+-- Open items across the seam (US-802, Epic 8).
+--
+-- FR-1103: holds, in-flight payments, scheduled/recurring instructions
+-- and beneficiaries continue. FR-1106/DR-17: an item in flight at a
+-- scheme or correspondent is SHADOWED until settled, then reconciled —
+-- the R-21 path: never re-sent, settled once, audited. FR-1112: an
+-- unmapped or malformed item fails the stage. FR-1105: imported dates
+-- are exact — the payload carries the source's own dates as issued.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS migration_open_items (
+    id                 UUID PRIMARY KEY,
+    batch_id           UUID NOT NULL REFERENCES migration_batches(id),
+    kind               TEXT NOT NULL CHECK (kind IN ('beneficiary', 'schedule',
+                          'hold', 'inflight_payment')),
+    source_account_id  TEXT NOT NULL,
+    payload            JSONB NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS migration_open_items_batch_idx
+    ON migration_open_items (batch_id, kind);
+
+CREATE TABLE IF NOT EXISTS migration_shadows (
+    id                 UUID PRIMARY KEY,
+    batch_id           UUID NOT NULL REFERENCES migration_batches(id),
+    account_id         UUID NOT NULL REFERENCES accounts(id),
+    source_payment_ref TEXT NOT NULL,
+    currency           TEXT NOT NULL,
+    amount             NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    in_flight_at       TEXT NOT NULL CHECK (in_flight_at IN ('scheme', 'correspondent')),
+    state              TEXT NOT NULL DEFAULT 'shadowed'
+                       CHECK (state IN ('shadowed', 'settled_completed', 'settled_failed')),
+    settled_at         TIMESTAMPTZ,
+    settlement_detail  TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS migration_shadows_batch_idx
+    ON migration_shadows (batch_id, state);
 
 -- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change

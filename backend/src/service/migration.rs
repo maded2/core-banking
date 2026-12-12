@@ -28,6 +28,17 @@
 //!    includes committed openings). Whether the first post-migration
 //!    capitalisation pays the opening figure is a product decision beyond
 //!    this story — the figure is declared, disclosed, never recomputed.
+//!  * Open items (US-802) commit after the openings — beneficiaries,
+//!    then schedules, holds, shadows, in staging order. A carried hold
+//!    is a held debit in the ledger's own reservation semantics (TR-22,
+//!    FR-704): the carried balance stays booked and availability drops
+//!    by exactly the hold; one hold per source account and currency,
+//!    expiry = cutover + expiry_days. Release/capture of carried holds
+//!    and expiry enforcement are documented boundaries beyond this story.
+//!  * An in-flight source payment is imported as a shadow — never a
+//!    payment of ours, never re-sent. Settlement records the outcome and
+//!    reconciles in the audit (FR-1106, DR-17); balance effects against
+//!    the source's control totals are US-804's reconciliation job.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -37,6 +48,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::accounts::{self, OpenAccountRequest};
+use crate::service::payments::{self, AddBeneficiaryRequest};
 
 async fn audit(
     pool: &PgPool,
@@ -266,6 +278,284 @@ pub async fn stage_account_opening(pool: &PgPool, req: StageOpeningRequest) -> R
 }
 
 // ---------------------------------------------------------------------------
+// FR-1103: open items — holds, in-flight payments, schedules, beneficiaries
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenItemKind {
+    Beneficiary,
+    Schedule,
+    Hold,
+    InflightPayment,
+}
+
+impl OpenItemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Beneficiary => "beneficiary",
+            Self::Schedule => "schedule",
+            Self::Hold => "hold",
+            Self::InflightPayment => "inflight_payment",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct StageOpenItemRequest {
+    pub batch_id: Uuid,
+    pub kind: OpenItemKind,
+    pub source_account_id: String,
+    /// The source's own data as issued — FR-1105 keeps the dates exact.
+    pub payload: serde_json::Value,
+}
+
+fn payload_str(payload: &serde_json::Value, field: &str) -> Result<String> {
+    payload
+        .get(field)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Error::validation(format!(
+                "the open item payload must carry '{field}' (FR-1112)"
+            ))
+        })
+}
+
+fn payload_currency(payload: &serde_json::Value, field: &str) -> Result<Currency> {
+    let s = payload_str(payload, field)?;
+    Currency::parse(&s).map_err(|_| {
+        Error::validation(format!("unknown currency '{s}' in the open item (FR-1112)"))
+    })
+}
+
+fn payload_decimal(payload: &serde_json::Value, field: &str, positive: bool) -> Result<Decimal> {
+    let s = payload_str(payload, field)?;
+    let value = Decimal::from_str_exact(&s)
+        .map_err(|_| Error::validation(format!("'{field}' must be an amount (FR-1112")))?;
+    if positive && value <= Decimal::ZERO {
+        return Err(Error::validation(format!(
+            "'{field}' must be positive (FR-1112)"
+        )));
+    }
+    Ok(value)
+}
+
+fn payload_i64(payload: &serde_json::Value, field: &str) -> Result<i64> {
+    payload.get(field).and_then(|v| v.as_i64()).ok_or_else(|| {
+        Error::validation(format!("'{field}' must be a whole number (FR-1112)"))
+    })
+}
+
+pub async fn stage_open_item(pool: &PgPool, req: StageOpenItemRequest) -> Result<()> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM migration_batches WHERE id = $1")
+            .bind(req.batch_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(status) = status else {
+        return Err(Error::NotFound(format!(
+            "migration batch {}",
+            req.batch_id
+        )));
+    };
+    if status != "staged" {
+        return Err(Error::refused(format!(
+            "the book is already {status}; open items are staged only while staged (FR-1103)"
+        )));
+    }
+    if req.source_account_id.trim().is_empty() {
+        return Err(Error::validation(
+            "the open item must name its source account (FR-1103)",
+        ));
+    }
+    // FR-1103/FR-1112: the item belongs to an account the book carries.
+    let carried: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM migration_openings WHERE batch_id = $1 AND source_account_id = $2",
+    )
+    .bind(req.batch_id)
+    .bind(req.source_account_id.trim())
+    .fetch_one(pool)
+    .await?;
+    if carried == 0 {
+        return Err(Error::refused(format!(
+            "the '{}' item names source account '{}' — the book does not carry \
+             it (FR-1103)",
+            req.kind.as_str(),
+            req.source_account_id
+        )));
+    }
+
+    match req.kind {
+        OpenItemKind::Beneficiary => {
+            let _sb = payload_str(&req.payload, "source_beneficiary_id")?;
+            let _name = payload_str(&req.payload, "name")?;
+            let ccy = payload_currency(&req.payload, "currency")?;
+            if req.payload.get("scheme_details").is_none() {
+                return Err(Error::validation(
+                    "the beneficiary payload must carry scheme_details (FR-1103)",
+                ));
+            }
+            // FR-1112: the carried product must offer the currency.
+            let product: String = sqlx::query_scalar(
+                "SELECT product_code FROM migration_openings \
+                 WHERE batch_id = $1 AND source_account_id = $2 LIMIT 1",
+            )
+            .bind(req.batch_id)
+            .bind(req.source_account_id.trim())
+            .fetch_one(pool)
+            .await?;
+            let eligible: Vec<String> = sqlx::query_scalar(
+                "SELECT eligible_currencies FROM products WHERE code = $1",
+            )
+            .bind(&product)
+            .fetch_one(pool)
+            .await?;
+            if !eligible.iter().any(|c| c == ccy.code()) {
+                return Err(Error::refused(format!(
+                    "the carried product does not offer {ccy} — the field is \
+                     unmapped (FR-1112)"
+                )));
+            }
+        }
+        OpenItemKind::Schedule => {
+            let schedule_kind = payload_str(&req.payload, "schedule_kind")?;
+            if !matches!(schedule_kind.as_str(), "payment" | "transfer") {
+                return Err(Error::validation(
+                    "a schedule is a 'payment' or a 'transfer' (FR-1103)",
+                ));
+            }
+            let _ccy = payload_currency(&req.payload, "currency")?;
+            let _amount = payload_decimal(&req.payload, "amount", true)?;
+            let frequency = payload_str(&req.payload, "frequency")?;
+            if !matches!(frequency.as_str(), "daily" | "weekly" | "monthly") {
+                return Err(Error::validation(format!(
+                    "frequency '{frequency}' is not daily, weekly or monthly (FR-1103)"
+                )));
+            }
+            NaiveDate::parse_from_str(&payload_str(&req.payload, "next_run_date")?, "%Y-%m-%d")
+                .map_err(|_| {
+                    Error::validation(
+                        "the schedule's run date must be a date (FR-1105)",
+                    )
+                })?;
+            if schedule_kind == "payment" {
+                let sb_ref = payload_str(&req.payload, "beneficiary_ref")?;
+                let resolved: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM migration_open_items \
+                     WHERE batch_id = $1 AND kind = 'beneficiary' \
+                       AND source_account_id = $2 \
+                       AND payload->>'source_beneficiary_id' = $3",
+                )
+                .bind(req.batch_id)
+                .bind(req.source_account_id.trim())
+                .bind(&sb_ref)
+                .fetch_one(pool)
+                .await?;
+                if resolved == 0 {
+                    return Err(Error::refused(format!(
+                        "the schedule references beneficiary '{sb_ref}' — stage \
+                         the beneficiary first (FR-1112)"
+                    )));
+                }
+            } else {
+                let to_ref = payload_str(&req.payload, "to_account_ref")?;
+                let carried_to: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM migration_openings WHERE batch_id = $1 \
+                     AND source_account_id = $2",
+                )
+                .bind(req.batch_id)
+                .bind(&to_ref)
+                .fetch_one(pool)
+                .await?;
+                if carried_to == 0 {
+                    return Err(Error::refused(format!(
+                        "the schedule transfers to source account '{to_ref}' — the \
+                         book does not carry it (FR-1112)"
+                    )));
+                }
+            }
+        }
+        OpenItemKind::Hold => {
+            let ccy = payload_currency(&req.payload, "currency")?;
+            let amount = payload_decimal(&req.payload, "amount", true)?;
+            let _reason = payload_str(&req.payload, "reason")?;
+            let expiry_days = payload_i64(&req.payload, "expiry_days")?;
+            if expiry_days <= 0 {
+                return Err(Error::validation(
+                    "the hold's expiry must be a positive number of days (FR-304)",
+                ));
+            }
+            // The carried balance for this currency.
+            let row = sqlx::query(
+                "SELECT opening_balance FROM migration_openings \
+                 WHERE batch_id = $1 AND source_account_id = $2 AND currency = $3",
+            )
+            .bind(req.batch_id)
+            .bind(req.source_account_id.trim())
+            .bind(ccy.code())
+            .fetch_optional(pool)
+            .await?;
+            let Some(row) = row else {
+                return Err(Error::refused(format!(
+                    "the hold names {ccy} — a currency the book does not carry \
+                     for this account (FR-1103)"
+                )));
+            };
+            let balance: Decimal = row.try_get("opening_balance")?;
+            if amount > balance {
+                return Err(Error::refused(format!(
+                    "the hold of {amount} {ccy} exceeds the carried balance {balance} \
+                     (FR-1103)"
+                )));
+            }
+            // One hold per source account and currency.
+            let existing: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT payload FROM migration_open_items \
+                 WHERE batch_id = $1 AND kind = 'hold' AND source_account_id = $2",
+            )
+            .bind(req.batch_id)
+            .bind(req.source_account_id.trim())
+            .fetch_all(pool)
+            .await?;
+            if existing
+                .iter()
+                .any(|p| p.get("currency").and_then(|v| v.as_str()) == Some(ccy.code()))
+            {
+                return Err(Error::refused(format!(
+                    "the book already carries a hold on {ccy} for this account (FR-1103)"
+                )));
+            }
+        }
+        OpenItemKind::InflightPayment => {
+            let _source_ref = payload_str(&req.payload, "source_payment_ref")?;
+            let _ccy = payload_currency(&req.payload, "currency")?;
+            let _amount = payload_decimal(&req.payload, "amount", true)?;
+            let at = payload_str(&req.payload, "in_flight_at")?;
+            if !matches!(at.as_str(), "scheme" | "correspondent") {
+                return Err(Error::validation(
+                    "an in-flight item is at a 'scheme' or a 'correspondent' (FR-1106)",
+                ));
+            }
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO migration_open_items (id, batch_id, kind, source_account_id, payload) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(req.batch_id)
+    .bind(req.kind.as_str())
+    .bind(req.source_account_id.trim())
+    .bind(&req.payload)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // FR-1101: committing — the moment accounts and openings come into being
 // ---------------------------------------------------------------------------
 
@@ -274,6 +564,7 @@ pub struct CommitResult {
     pub batch_id: Uuid,
     pub accounts_created: usize,
     pub openings_committed: usize,
+    pub open_items_committed: usize,
 }
 
 struct OpeningRow {
@@ -337,6 +628,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
 
     let mut accounts_created = 0usize;
     let mut openings_committed = 0usize;
+    let mut account_map: std::collections::HashMap<String, Uuid> =
+        std::collections::HashMap::new();
     for source in &order {
         let rows = &groups[source];
         // FR-1110 / DR-08: the ledger's own model — opened as any account.
@@ -353,6 +646,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         )
         .await?;
         let account_id = opened.account.id;
+        account_map.insert(source.clone(), account_id);
         accounts_created += 1;
 
         for row in rows {
@@ -389,6 +683,219 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         }
     }
 
+    // FR-1103: open items continue across the seam — beneficiaries, then
+    // schedules, holds, shadows, in staging order.
+    let items = sqlx::query(
+        "SELECT kind, source_account_id, payload FROM migration_open_items \
+         WHERE batch_id = $1 ORDER BY created_at, id",
+    )
+    .bind(batch_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut beneficiary_map: std::collections::HashMap<String, Uuid> =
+        std::collections::HashMap::new();
+    let mut open_items_committed = 0usize;
+    for irow in &items {
+        let kind: String = irow.try_get("kind")?;
+        let source: String = irow.try_get("source_account_id")?;
+        let payload: serde_json::Value = irow.try_get("payload")?;
+        let Some(account_id) = account_map.get(&source).copied() else {
+            return Err(Error::refused(format!(
+                "the '{kind}' item names source account '{source}' — the book did \
+                 not carry it (FR-1103)"
+            )));
+        };
+        match kind.as_str() {
+            "beneficiary" => {
+                let sb_id = payload_str(&payload, "source_beneficiary_id")?;
+                let name = payload_str(&payload, "name")?;
+                let ccy = payload_currency(&payload, "currency")?;
+                let details = payload
+                    .get("scheme_details")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let view = payments::add_beneficiary(
+                    pool,
+                    AddBeneficiaryRequest {
+                        account_id,
+                        name,
+                        currency: ccy.code().to_string(),
+                        scheme_details: details,
+                        actor: actor.to_string(),
+                    },
+                )
+                .await?;
+                beneficiary_map.insert(sb_id, view.id);
+            }
+            "schedule" => {
+                let schedule_kind = payload_str(&payload, "schedule_kind")?;
+                let ccy = payload_currency(&payload, "currency")?;
+                let amount = payload_decimal(&payload, "amount", true)?;
+                let frequency = payload_str(&payload, "frequency")?;
+                let next_run =
+                    NaiveDate::parse_from_str(&payload_str(&payload, "next_run_date")?, "%Y-%m-%d")
+                        .map_err(|_| {
+                            Error::validation(
+                                "the schedule's run date must be a date (FR-1105)",
+                            )
+                        })?;
+                let reference = payload
+                    .get("reference")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let (beneficiary_id, to_account) = if schedule_kind == "payment" {
+                    let sb_ref = payload_str(&payload, "beneficiary_ref")?;
+                    let Some(bid) = beneficiary_map.get(&sb_ref).copied() else {
+                        return Err(Error::refused(format!(
+                            "the schedule references beneficiary '{sb_ref}' — not \
+                             carried by the book (FR-1112)"
+                        )));
+                    };
+                    (Some(bid), None)
+                } else if schedule_kind == "transfer" {
+                    let to_ref = payload_str(&payload, "to_account_ref")?;
+                    let Some(tid) = account_map.get(&to_ref).copied() else {
+                        return Err(Error::refused(format!(
+                            "the schedule transfers to source account '{to_ref}' — \
+                             the book did not carry it (FR-1112)"
+                        )));
+                    };
+                    (None, Some(tid))
+                } else {
+                    return Err(Error::validation(format!(
+                        "schedule kind '{schedule_kind}' is not payment or transfer (FR-1103)"
+                    )));
+                };
+                sqlx::query(
+                    "INSERT INTO payment_schedules (id, account_id, kind, beneficiary_id, \
+                     to_account, currency, amount, frequency, reference, next_run_date, \
+                     status, created_by) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(account_id)
+                .bind(&schedule_kind)
+                .bind(beneficiary_id)
+                .bind(to_account)
+                .bind(ccy.code())
+                .bind(amount)
+                .bind(&frequency)
+                .bind(&reference)
+                .bind(next_run)
+                .bind(actor)
+                .execute(pool)
+                .await?;
+            }
+            "hold" => {
+                let ccy = payload_currency(&payload, "currency")?;
+                let amount = payload_decimal(&payload, "amount", true)?;
+                let reason = payload_str(&payload, "reason")?;
+                let expiry_days = payload_i64(&payload, "expiry_days")?;
+                if expiry_days <= 0 {
+                    return Err(Error::validation(
+                        "the hold's expiry must be a positive number of days (FR-304)",
+                    ));
+                }
+                // FR-1105: the expiry is exact — cutover + expiry_days.
+                let expiry = cutover + chrono::Duration::days(expiry_days);
+                // FR-704: the hold is visible in the amount it reduces
+                // availability — a held debit in the ledger's own
+                // reservation semantics (TR-22): the carried balance stays
+                // booked, availability drops by exactly the hold.
+                let carried: Option<Decimal> = sqlx::query_scalar(
+                    "SELECT amount FROM movements \
+                     WHERE account_id = $1 AND currency = $2 \
+                       AND channel = 'migration-opening'",
+                )
+                .bind(account_id)
+                .bind(ccy.code())
+                .fetch_optional(pool)
+                .await?;
+                let carried = carried.ok_or_else(|| {
+                    Error::refused(format!(
+                        "the hold names {ccy} — a currency the book did not carry \
+                         for this account (FR-1103)"
+                    ))
+                })?;
+                if amount > carried {
+                    return Err(Error::refused(format!(
+                        "the hold of {amount} {ccy} exceeds the carried balance \
+                         {carried} (FR-1103)"
+                    )));
+                }
+                let movement_id = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO movements (id, account_id, currency, amount, direction, \
+                     value_date, booking_date, status, channel, reason, reference, \
+                     initiated_by) \
+                     VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'held', 'migration-hold', \
+                             $6, $7, $8)",
+                )
+                .bind(movement_id)
+                .bind(account_id)
+                .bind(ccy.code())
+                .bind(amount)
+                .bind(cutover)
+                .bind(format!("migration hold carried from source: {reason}"))
+                .bind(format!(
+                    "migration book {batch_id} source {source} {ccy} hold"
+                ))
+                .bind(actor)
+                .execute(pool)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO hold_details (id, movement_id, account_id, kind, reason, \
+                     amount, currency, expires_at, authorising_party) \
+                     VALUES ($1, $2, $3, 'migration_hold', $4, $5, $6, $7, $8)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(movement_id)
+                .bind(account_id)
+                .bind(&reason)
+                .bind(amount)
+                .bind(ccy.code())
+                .bind(expiry.and_time(chrono::NaiveTime::MIN).and_utc())
+                .bind(actor)
+                .execute(pool)
+                .await?;
+            }
+            "inflight_payment" => {
+                let source_ref = payload_str(&payload, "source_payment_ref")?;
+                let ccy = payload_currency(&payload, "currency")?;
+                let amount = payload_decimal(&payload, "amount", true)?;
+                let at = payload_str(&payload, "in_flight_at")?;
+                if !matches!(at.as_str(), "scheme" | "correspondent") {
+                    return Err(Error::validation(
+                        "an in-flight item is at a 'scheme' or a 'correspondent' (FR-1106)",
+                    ));
+                }
+                // FR-1106/DR-17: shadowed — never a payment of ours, never
+                // re-sent; settled once, reconciled in the audit.
+                sqlx::query(
+                    "INSERT INTO migration_shadows (id, batch_id, account_id, \
+                     source_payment_ref, currency, amount, in_flight_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(batch_id)
+                .bind(account_id)
+                .bind(&source_ref)
+                .bind(ccy.code())
+                .bind(amount)
+                .bind(&at)
+                .execute(pool)
+                .await?;
+            }
+            other => {
+                return Err(Error::refused(format!(
+                    "unknown open item kind '{other}' (FR-1103)"
+                )));
+            }
+        }
+        open_items_committed += 1;
+    }
+
     sqlx::query(
         "UPDATE migration_batches SET status = 'committed', committed_at = now() \
          WHERE id = $1 AND status = 'staged'",
@@ -408,6 +915,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
             "cutover_date": cutover.to_string(),
             "accounts_created": accounts_created,
             "openings_committed": openings_committed,
+            "open_items_committed": open_items_committed,
         }),
     )
     .await?;
@@ -415,6 +923,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         batch_id,
         accounts_created,
         openings_committed,
+        open_items_committed,
     })
 }
 
@@ -459,4 +968,68 @@ pub async fn list_batches(pool: &PgPool, tenant: &str) -> Result<Vec<BatchView>>
             })
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// FR-1106 / DR-17: the shadow's settlement — reconciled once, audited
+// ---------------------------------------------------------------------------
+
+pub async fn record_shadow_settlement(
+    pool: &PgPool,
+    shadow_id: Uuid,
+    outcome: &str,
+    detail: Option<&str>,
+    actor: &str,
+) -> Result<()> {
+    if !matches!(outcome, "completed" | "failed") {
+        return Err(Error::validation(
+            "a settlement outcome is 'completed' or 'failed' (FR-1106)",
+        ));
+    }
+    let row = sqlx::query(
+        "SELECT state, source_payment_ref, currency, amount \
+         FROM migration_shadows WHERE id = $1",
+    )
+    .bind(shadow_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("shadow {shadow_id}")))?;
+    let state: String = row.try_get("state")?;
+    let source_ref: String = row.try_get("source_payment_ref")?;
+    let currency: String = row.try_get("currency")?;
+    let amount: Decimal = row.try_get("amount")?;
+    if state != "shadowed" {
+        return Err(Error::refused(format!(
+            "the shadow is already {state} — reconciliation happens once (FR-1106)"
+        )));
+    }
+    sqlx::query(
+        "UPDATE migration_shadows SET state = $2, settled_at = now(), settlement_detail = $3 \
+         WHERE id = $1 AND state = 'shadowed'",
+    )
+    .bind(shadow_id)
+    .bind(if outcome == "completed" {
+        "settled_completed"
+    } else {
+        "settled_failed"
+    })
+    .bind(detail)
+    .execute(pool)
+    .await?;
+    audit(
+        pool,
+        actor,
+        "migration_shadow_settled",
+        "migration_shadow",
+        &shadow_id.to_string(),
+        serde_json::json!({
+            "outcome": outcome,
+            "detail": detail,
+            "source_payment_ref": source_ref,
+            "currency": currency,
+            "amount": amount.to_string(),
+        }),
+    )
+    .await?;
+    Ok(())
 }
