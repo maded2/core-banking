@@ -692,6 +692,42 @@ CREATE INDEX IF NOT EXISTS dormancy_notices_account_idx
     ON dormancy_notices (account_id, closed_on);
 
 -- ---------------------------------------------------------------------------
+-- Fees (US-703, Epic 7).
+--
+-- FR-1006: periodic, event-based and conditional fees, per currency with
+-- a defined settlement currency. FR-209/DR-03: a fee in a currency the
+-- product does not offer is skipped with a reason, never forced into
+-- another balance; DR-04/FR-201c: a balance created to charge a fee is
+-- recorded and notified. FR-1007: waivers/refunds are auditable
+-- compensating operations. FR-1009/DR-07: the disclosure text travels
+-- with the policy; effective-dated append-only rows ARE the versioning
+-- with the product (per-tenant/per-jurisdiction overlays land with
+-- US-901; householding, FR-110, is a documented boundary).
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS fee_policies (
+    id                  UUID PRIMARY KEY,
+    product_code        TEXT NOT NULL,
+    currency            TEXT NOT NULL,             -- the charge currency
+    settlement_currency TEXT NOT NULL,             -- FR-1006: defined
+    kind                TEXT NOT NULL CHECK (kind IN ('periodic', 'event', 'conditional')),
+    amount              NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    event_name          TEXT,                      -- kind = 'event'
+    condition_below     NUMERIC(20,6),             -- kind = 'conditional'
+    disclosure_text     TEXT NOT NULL,
+    effective_from      DATE NOT NULL,
+    effective_to        DATE,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor               TEXT,
+    CHECK ((kind = 'event' AND event_name IS NOT NULL)
+        OR (kind = 'conditional' AND condition_below IS NOT NULL)
+        OR kind = 'periodic')
+);
+
+CREATE INDEX IF NOT EXISTS fee_policies_product_idx
+    ON fee_policies (product_code, effective_from);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
@@ -923,6 +959,16 @@ CREATE TRIGGER dispute_events_no_update
 DROP TRIGGER IF EXISTS dispute_events_no_delete ON dispute_events;
 CREATE TRIGGER dispute_events_no_delete
     BEFORE DELETE ON dispute_events
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS fee_policies_no_update ON fee_policies;
+CREATE TRIGGER fee_policies_no_update
+    BEFORE UPDATE ON fee_policies
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS fee_policies_no_delete ON fee_policies;
+CREATE TRIGGER fee_policies_no_delete
+    BEFORE DELETE ON fee_policies
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;

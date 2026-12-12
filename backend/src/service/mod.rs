@@ -6,6 +6,7 @@ pub mod conversion;
 pub mod credits;
 pub mod deposits;
 pub mod disputes;
+pub mod fees;
 pub mod fraud;
 pub mod interest;
 pub mod lifecycle;
