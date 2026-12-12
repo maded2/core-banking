@@ -319,6 +319,8 @@ fn tier_base(
 /// Accrued-but-not-capitalised interest as of a date, unrounded (FR-607).
 /// Per currency independently, never netted (FR-609). Restatement
 /// adjustments (FR-603) are part of the figure — one truth everywhere.
+/// Migration opening figures (FR-1102) are part of it from the seam —
+/// declared by the source, never recomputed under the new convention.
 pub async fn accrued_interest(
     pool: &PgPool,
     account_id: Uuid,
@@ -333,6 +335,11 @@ pub async fn accrued_interest(
            SELECT delta AS amt FROM interest_adjustments \
            WHERE account_id = $1 AND currency = $2 \
              AND kind = 'accrual_restatement' AND effective_date <= $3 \
+           UNION ALL \
+           SELECT mo.opening_accrued AS amt FROM migration_openings mo \
+           JOIN migration_batches b ON b.id = mo.batch_id \
+           WHERE mo.account_id = $1 AND mo.currency = $2 \
+             AND b.status = 'committed' AND b.cutover_date <= $3 \
          ) windowed",
     )
     .bind(account_id)

@@ -728,6 +728,56 @@ CREATE INDEX IF NOT EXISTS fee_policies_product_idx
     ON fee_policies (product_code, effective_from);
 
 -- ---------------------------------------------------------------------------
+-- Migration and cut-over (US-801, Epic 8).
+--
+-- FR-1101: receiving a book is a repeatable operation, per tenant, at any
+-- time — a batch is received (staged) and committed once. FR-1102: each
+-- currency balance is carried separately (one row per source account and
+-- currency); the accrued-to-date is an opening figure, declared with its
+-- disclosure (FR-1108) or zero (FR-1114, A-15), never recomputed under
+-- the new convention. FR-1110/DR-08: the ledger's own model carries the
+-- book — opening movements on the exact cutover date, the source's
+-- labels in the reference. FR-1112's rule starts here: an unmapped field
+-- (unknown product, unoffered currency, split mapping) fails the stage.
+-- FR-1109 (DoD): every batch carries its tenant and every query is
+-- tenant-scoped here; platform-level isolation lands with US-901.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS migration_batches (
+    id              UUID PRIMARY KEY,
+    tenant          TEXT NOT NULL,
+    source_name     TEXT NOT NULL,
+    cutover_date    DATE NOT NULL,
+    mapping_version TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'staged'
+                    CHECK (status IN ('staged', 'committed', 'rejected')),
+    control_totals  JSONB,
+    actor           TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    committed_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS migration_batches_tenant_idx
+    ON migration_batches (tenant, created_at);
+
+CREATE TABLE IF NOT EXISTS migration_openings (
+    id                 UUID PRIMARY KEY,
+    batch_id           UUID NOT NULL REFERENCES migration_batches(id),
+    source_account_id  TEXT NOT NULL,
+    account_id         UUID REFERENCES accounts(id),
+    product_code       TEXT NOT NULL,
+    legal_owner        UUID NOT NULL,
+    currency           TEXT NOT NULL,
+    opening_balance    NUMERIC(20,6) NOT NULL,
+    opening_accrued    NUMERIC(20,6) NOT NULL DEFAULT 0,
+    accrued_disclosure TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS migration_openings_batch_idx
+    ON migration_openings (batch_id, source_account_id);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------

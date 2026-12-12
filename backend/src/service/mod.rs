@@ -11,6 +11,7 @@ pub mod fraud;
 pub mod interest;
 pub mod lifecycle;
 pub mod limits;
+pub mod migration;
 pub mod payments;
 pub mod reconciliation;
 pub mod reimbursement;
