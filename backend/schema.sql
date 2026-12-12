@@ -869,6 +869,57 @@ CREATE INDEX IF NOT EXISTS migration_documents_batch_idx
     ON migration_documents (batch_id);
 
 -- ---------------------------------------------------------------------------
+-- Parity proof (US-804, Epic 8) — R-08: under replacement mode, "the
+-- feature works" is no longer the acceptance bar; migration parity is.
+--
+-- FR-1111: reconciliation to the source's control totals per currency,
+-- per account and in aggregate. FR-1107: parallel-run tolerances for
+-- balances, accruals and fees; differences outside them are explained
+-- before cut-over is complete. A-14: a source that cannot supply
+-- control totals bounds the migration by declared exception — never
+-- silently absorbed. FR-1113: mapping definitions are versioned,
+-- retained and attributable (the batch carries the version).
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS migration_control_totals (
+    id                 UUID PRIMARY KEY,
+    batch_id           UUID NOT NULL REFERENCES migration_batches(id),
+    scope              TEXT NOT NULL CHECK (scope IN ('account', 'currency', 'accrued')),
+    source_account_id  TEXT,
+    currency           TEXT NOT NULL,
+    amount             NUMERIC(20,6) NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by         TEXT,
+    CHECK ((scope = 'account' AND source_account_id IS NOT NULL) OR scope <> 'account')
+);
+
+CREATE INDEX IF NOT EXISTS migration_control_totals_batch_idx
+    ON migration_control_totals (batch_id, scope);
+
+CREATE TABLE IF NOT EXISTS migration_exceptions (
+    id          UUID PRIMARY KEY,
+    batch_id    UUID NOT NULL REFERENCES migration_batches(id),
+    kind        TEXT NOT NULL CHECK (kind IN ('declared_exception', 'difference_explanation')),
+    scope       TEXT,
+    diff_key    TEXT,
+    reason      TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK ((kind = 'declared_exception' AND scope IS NOT NULL AND diff_key IS NULL)
+        OR (kind = 'difference_explanation' AND diff_key IS NOT NULL AND scope IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS migration_exceptions_batch_idx
+    ON migration_exceptions (batch_id, kind);
+
+CREATE TABLE IF NOT EXISTS migration_tolerance_settings (
+    kind       TEXT PRIMARY KEY CHECK (kind IN ('balance', 'accrual', 'fee')),
+    amount     NUMERIC(20,6) NOT NULL CHECK (amount >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor      TEXT
+);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
@@ -1130,6 +1181,16 @@ CREATE TRIGGER migration_documents_no_update
 DROP TRIGGER IF EXISTS migration_documents_no_delete ON migration_documents;
 CREATE TRIGGER migration_documents_no_delete
     BEFORE DELETE ON migration_documents
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS migration_exceptions_no_update ON migration_exceptions;
+CREATE TRIGGER migration_exceptions_no_update
+    BEFORE UPDATE ON migration_exceptions
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS migration_exceptions_no_delete ON migration_exceptions;
+CREATE TRIGGER migration_exceptions_no_delete
+    BEFORE DELETE ON migration_exceptions
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;
