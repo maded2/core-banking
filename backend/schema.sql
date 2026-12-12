@@ -449,6 +449,34 @@ CREATE INDEX IF NOT EXISTS approval_requests_account_idx
     ON approval_requests (account_id, status);
 
 -- ---------------------------------------------------------------------------
+-- Customer limits (US-502, Epic 5).
+--
+-- FR-803/FR-804: limits that apply across currencies, channels and
+-- accounts on a defined basis, so splitting cannot circumvent them.
+-- FR-208: the reference currency and the conversion basis are declared on
+-- the row. Effective-dated parameters (FR-1002 pattern): append-only — a
+-- changed limit is a new row, never an edit. Composition is Q-27
+-- (negotiable); the layered scopes below are the story's decision.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS customer_limits (
+    id                 UUID PRIMARY KEY,
+    -- The customer: an owner party (account_owners), not an account.
+    customer_id        UUID NOT NULL,
+    scope              TEXT NOT NULL CHECK (scope IN ('per_transaction', 'daily_out')),
+    reference_currency TEXT NOT NULL,
+    limit_amount       NUMERIC(20,6) NOT NULL CHECK (limit_amount > 0),
+    conversion_basis   TEXT NOT NULL DEFAULT 'fx_rates',
+    effective_from     DATE NOT NULL,
+    effective_to       DATE,
+    actor              TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS customer_limits_customer_idx
+    ON customer_limits (customer_id, scope, effective_from);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
@@ -650,6 +678,16 @@ CREATE TRIGGER interest_terms_no_update
 DROP TRIGGER IF EXISTS interest_terms_no_delete ON interest_terms;
 CREATE TRIGGER interest_terms_no_delete
     BEFORE DELETE ON interest_terms
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS customer_limits_no_update ON customer_limits;
+CREATE TRIGGER customer_limits_no_update
+    BEFORE UPDATE ON customer_limits
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS customer_limits_no_delete ON customer_limits;
+CREATE TRIGGER customer_limits_no_delete
+    BEFORE DELETE ON customer_limits
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;

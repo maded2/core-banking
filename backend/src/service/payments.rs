@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
 use crate::service::authority;
 use crate::service::deposits;
+use crate::service::limits;
 use crate::service::transfers;
 
 // ---------------------------------------------------------------------------
@@ -402,6 +403,18 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         Utc::now().date_naive(),
     )
     .await?;
+    // FR-803 / FR-804: customer-level limits — across channels and
+    // accounts. The instructed amount is checked; fees reserve on top.
+    if let Some(customer) = limits::legal_owner(pool, req.account_id).await? {
+        limits::check_outflow(
+            pool,
+            customer,
+            req.currency.parse()?,
+            req.amount,
+            Utc::now().date_naive(),
+        )
+        .await?;
+    }
     require_beneficiary(pool, req.beneficiary_id, req.account_id, &req.currency).await?;
     let cfg = load_config(pool, &req.currency).await?;
 

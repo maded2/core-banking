@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
 use crate::service::authority;
 use crate::service::deposits;
+use crate::service::limits;
 use crate::service::payments;
 
 /// FR-509: the reversal condition, stated with the transfer itself —
@@ -200,6 +201,19 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
         req.from_account,
         &req.actor,
         req.money.currency.code(),
+        req.money.amount,
+        req.value_date,
+    )
+    .await?;
+
+    // FR-803 / FR-804: customer-level limits — aggregated across
+    // currencies, accounts and channels; an internal leg (same legal
+    // owner) consumes nothing.
+    limits::check_transfer_outflow(
+        pool,
+        req.from_account,
+        req.to_account,
+        req.money.currency,
         req.money.amount,
         req.value_date,
     )
