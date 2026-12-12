@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::service::authority;
+use crate::service::fraud;
 use crate::model::{Direction, Movement, MovementStatus};
 use crate::money::{Currency, Money};
 
@@ -180,12 +181,50 @@ pub async fn hold_deposit(pool: &PgPool, movement_id: Uuid, reason: &str, actor:
         actor,
         "deposit_held",
     )
-    .await
+    .await?;
+    // FR-304: the hold now carries its own record — reason, amount,
+    // currency, expiry and authorising party — not just a status.
+    let row = sqlx::query(
+        "SELECT account_id, currency, amount FROM movements WHERE id = $1",
+    )
+    .bind(movement_id)
+    .fetch_one(pool)
+    .await?;
+    let account_id: Uuid = row.try_get("account_id")?;
+    let currency: String = row.try_get("currency")?;
+    let amount: Decimal = row.try_get("amount")?;
+    let expiry_hours = fraud::hold_expiry_hours(pool).await?;
+    fraud::insert_hold(
+        pool,
+        &fraud::NewHold {
+            payment_id: None,
+            movement_id: Some(movement_id),
+            account_id,
+            kind: "deposit_hold",
+            reason,
+            amount,
+            currency: &currency,
+            authorising_party: actor,
+            expiry_hours,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// held → cleared: availability restored.
 pub async fn release_hold(pool: &PgPool, movement_id: Uuid, actor: &str) -> Result<()> {
-    transition(pool, movement_id, &["held"], "cleared", None, actor, "hold_released").await
+    transition(pool, movement_id, &["held"], "cleared", None, actor, "hold_released").await?;
+    // The hold's own record follows the movement (FR-304).
+    sqlx::query(
+        "UPDATE hold_details SET status = 'released', released_by = $2, released_at = now() \
+         WHERE movement_id = $1 AND status = 'active'",
+    )
+    .bind(movement_id)
+    .bind(actor)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Shared status-transition path with audit and guard rails.

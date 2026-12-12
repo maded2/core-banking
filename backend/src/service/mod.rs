@@ -5,6 +5,7 @@ pub mod batches;
 pub mod conversion;
 pub mod credits;
 pub mod deposits;
+pub mod fraud;
 pub mod interest;
 pub mod limits;
 pub mod payments;

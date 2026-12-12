@@ -477,6 +477,74 @@ CREATE INDEX IF NOT EXISTS customer_limits_customer_idx
     ON customer_limits (customer_id, scope, effective_from);
 
 -- ---------------------------------------------------------------------------
+-- Fraud controls and holds (US-503, Epic 5).
+--
+-- FR-304: holds carry reason, amount, currency, expiry and authorising
+-- party — their own record, not just a movement status. FR-805: the
+-- controls (first-time beneficiary, velocity, unusual amount) are
+-- parameters — enabled by configuration, inert without it (the A-17
+-- precedent); Q-12 (hold maxima): risk-based within a disclosed cap —
+-- `hold_expiry_hours`, default 72. FR-807: freezes carry reason, scope,
+-- duration and audit trail. FR-418: screening overrides are recorded,
+-- append-only, and can never touch a funding-partner hard stop.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS hold_details (
+    id                 UUID PRIMARY KEY,
+    movement_id        UUID REFERENCES movements(id),
+    payment_id         UUID REFERENCES payments(id),
+    account_id         UUID NOT NULL REFERENCES accounts(id),
+    kind               TEXT NOT NULL CHECK (kind IN ('first_time_beneficiary',
+                          'velocity', 'unusual_amount', 'deposit_hold')),
+    reason             TEXT NOT NULL,
+    amount             NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    currency           TEXT NOT NULL,
+    expires_at         TIMESTAMPTZ NOT NULL,
+    authorising_party  TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status IN ('active', 'released', 'expired', 'cancelled')),
+    released_by        TEXT,
+    released_at        TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (movement_id IS NOT NULL OR payment_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS hold_details_payment_idx
+    ON hold_details (payment_id, status);
+CREATE INDEX IF NOT EXISTS hold_details_movement_idx
+    ON hold_details (movement_id, status);
+
+CREATE TABLE IF NOT EXISTS fraud_control_settings (
+    setting    TEXT PRIMARY KEY,
+    value      JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS account_freezes (
+    id           UUID PRIMARY KEY,
+    account_id   UUID NOT NULL REFERENCES accounts(id),
+    reason       TEXT NOT NULL,
+    scope        TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at   TIMESTAMPTZ NOT NULL,
+    ended_at     TIMESTAMPTZ,
+    end_reason   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS account_freezes_account_idx
+    ON account_freezes (account_id, ended_at);
+
+CREATE TABLE IF NOT EXISTS screening_overrides (
+    id            UUID PRIMARY KEY,
+    decision_id   UUID NOT NULL REFERENCES screening_decisions(id),
+    overridden_by TEXT NOT NULL,
+    reason        TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
@@ -688,6 +756,16 @@ CREATE TRIGGER customer_limits_no_update
 DROP TRIGGER IF EXISTS customer_limits_no_delete ON customer_limits;
 CREATE TRIGGER customer_limits_no_delete
     BEFORE DELETE ON customer_limits
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS screening_overrides_no_update ON screening_overrides;
+CREATE TRIGGER screening_overrides_no_update
+    BEFORE UPDATE ON screening_overrides
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS screening_overrides_no_delete ON screening_overrides;
+CREATE TRIGGER screening_overrides_no_delete
+    BEFORE DELETE ON screening_overrides
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;

@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
 use crate::service::authority;
 use crate::service::deposits;
+use crate::service::fraud;
 use crate::service::limits;
 use crate::service::transfers;
 
@@ -281,6 +282,9 @@ pub struct PaymentSubmission {
     pub expected_value_date: NaiveDate,
     /// The capacity reservation created at acceptance (TR-22).
     pub reservation_movement_id: Uuid,
+    /// FR-805: fraud holds raised at submission — empty means the
+    /// payment was not held. Each hold explains itself (FR-304).
+    pub fraud_holds: Vec<Uuid>,
 }
 
 pub(crate) async fn require_account_open(pool: &PgPool, account_id: Uuid) -> Result<()> {
@@ -346,6 +350,8 @@ pub(crate) async fn check_screening(
         "SELECT reason_code, reason FROM screening_decisions \
          WHERE decision = 'block' AND origin = 'funding_partner' AND {SCOPE} \
            AND (currency IS NULL OR currency = $3) \
+           AND NOT EXISTS (SELECT 1 FROM screening_overrides o \
+                           WHERE o.decision_id = screening_decisions.id) \
          ORDER BY created_at LIMIT 1",
     ))
     .bind(account_id)
@@ -367,6 +373,8 @@ pub(crate) async fn check_screening(
             "SELECT reason_code, reason FROM screening_decisions \
              WHERE decision = 'block' AND origin = $4 AND {SCOPE} \
                AND (currency IS NULL OR currency = $3) \
+               AND NOT EXISTS (SELECT 1 FROM screening_overrides o \
+                               WHERE o.decision_id = screening_decisions.id) \
              ORDER BY created_at LIMIT 1",
         ))
         .bind(account_id)
@@ -486,6 +494,21 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     let payment_id = Uuid::now_v7();
     let reservation_id = Uuid::now_v7();
 
+    // FR-805: fraud controls — first-time beneficiary, velocity, unusual
+    // amount. Enabled by configuration; inert without settings rows (the
+    // A-17 precedent). A hold defers release, not acceptance: the
+    // payment is still submitted as pending. The checks run before the
+    // payment exists, so neither count ever includes this submission.
+    let fired = fraud::run_fraud_checks(
+        pool,
+        req.account_id,
+        req.beneficiary_id,
+        &req.currency,
+        req.amount,
+    )
+    .await?;
+    let expiry_hours = fraud::hold_expiry_hours(pool).await?;
+
     let mut tx = pool.begin().await?;
 
     // TR-19: the row is created as pending — a handle, not a settlement.
@@ -550,6 +573,30 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .execute(&mut *tx)
     .await?;
 
+    // FR-805 / FR-304: each fired control records its own hold — reason,
+    // amount, currency, expiry and authorising party — atomically with
+    // the payment itself.
+    let mut fraud_holds = Vec::new();
+    for check in &fired {
+        fraud_holds.push(
+            fraud::insert_hold_tx(
+                &mut tx,
+                &fraud::NewHold {
+                    payment_id: Some(payment_id),
+                    movement_id: None,
+                    account_id: req.account_id,
+                    kind: check.kind,
+                    reason: &check.reason,
+                    amount: req.amount,
+                    currency: &req.currency,
+                    authorising_party: "fraud-engine",
+                    expiry_hours,
+                },
+            )
+            .await?,
+        );
+    }
+
     tx.commit().await?;
 
     Ok(PaymentSubmission {
@@ -559,6 +606,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         effective_cut_off: cut_off,
         expected_value_date,
         reservation_movement_id: reservation_id,
+        fraud_holds,
     })
 }
 
@@ -653,26 +701,44 @@ pub async fn record_scheme_status(
 
     let mut tx = pool.begin().await?;
 
+    // FR-805: screening before release — an unexpired fraud hold defers a
+    // completed event; the payment stays pending until the hold is
+    // released (or lapses at its disclosed expiry). The event is still
+    // recorded, so the history stays complete.
+    let mut deferred: Option<(Uuid, String)> = None;
+
     match customer_state.as_str() {
         "completed" => {
-            sqlx::query(
-                "UPDATE payments SET status = 'completed', completed_at = $2 WHERE id = $1",
+            let hold: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, kind FROM hold_details \
+                 WHERE payment_id = $1 AND status = 'active' AND expires_at > now() \
+                 ORDER BY created_at LIMIT 1",
             )
             .bind(req.payment_id)
-            .bind(req.occurred_at)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-            // TR-22 → capture: the reservation taken at acceptance becomes
-            // the real debit. The money has genuinely left.
-            if let Some(reservation_id) = reservation_id {
+            if let Some(pair) = hold {
+                deferred = Some(pair);
+            } else {
                 sqlx::query(
-                    "UPDATE movements SET status = 'cleared', \
-                     reason = 'payment completed; capacity reservation captured' \
-                     WHERE id = $1 AND status = 'held'",
+                    "UPDATE payments SET status = 'completed', completed_at = $2 WHERE id = $1",
                 )
-                .bind(reservation_id)
+                .bind(req.payment_id)
+                .bind(req.occurred_at)
                 .execute(&mut *tx)
                 .await?;
+                // TR-22 → capture: the reservation taken at acceptance becomes
+                // the real debit. The money has genuinely left.
+                if let Some(reservation_id) = reservation_id {
+                    sqlx::query(
+                        "UPDATE movements SET status = 'cleared', \
+                         reason = 'payment completed; capacity reservation captured' \
+                         WHERE id = $1 AND status = 'held'",
+                    )
+                    .bind(reservation_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
         }
         "failed" => {
@@ -724,11 +790,31 @@ pub async fn record_scheme_status(
     .bind(serde_json::json!({
         "customer_state": customer_state,
         "reason": req.reason,
+        "completion_deferred_by_hold": deferred
+            .as_ref()
+            .map(|(id, kind)| {
+                serde_json::json!({"hold_id": id.to_string(), "kind": kind})
+            }),
     }))
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
+
+    if let Some((hold_id, kind)) = deferred {
+        sqlx::query(
+            "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+             VALUES ('scheme-interface', 'completion_deferred_by_hold', 'payment', $1, $2)",
+        )
+        .bind(req.payment_id.to_string())
+        .bind(serde_json::json!({
+            "hold_id": hold_id.to_string(),
+            "kind": kind,
+            "scheme_code": req.scheme_code,
+        }))
+        .execute(pool)
+        .await?;
+    }
 
     payment_status(pool, req.payment_id).await
 }
