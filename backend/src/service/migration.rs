@@ -39,6 +39,13 @@
 //!    payment of ours, never re-sent. Settlement records the outcome and
 //!    reconciles in the audit (FR-1106, DR-17); balance effects against
 //!    the source's control totals are US-804's reconciliation job.
+//!  * History and documents (US-803) carry over as issued — exact dates,
+//!    amounts, statuses and references, retained append-only and bound
+//!    to the committed openings. The ledger's movements still carry the
+//!    balances (FR-1110 model independence); the seam disclosure
+//!    (FR-1108) is generated at commit, retained as a document, and
+//!    states what the opening balances include and how pre-migration
+//!    interest was calculated.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -565,6 +572,8 @@ pub struct CommitResult {
     pub accounts_created: usize,
     pub openings_committed: usize,
     pub open_items_committed: usize,
+    pub history_committed: usize,
+    pub documents_committed: usize,
 }
 
 struct OpeningRow {
@@ -577,7 +586,7 @@ struct OpeningRow {
 
 pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<CommitResult> {
     let batch = sqlx::query(
-        "SELECT tenant, source_name, cutover_date, status \
+        "SELECT tenant, source_name, cutover_date, mapping_version, status \
          FROM migration_batches WHERE id = $1",
     )
     .bind(batch_id)
@@ -587,6 +596,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     let tenant: String = batch.try_get("tenant")?;
     let source_name: String = batch.try_get("source_name")?;
     let cutover: NaiveDate = batch.try_get("cutover_date")?;
+    let mapping_version: String = batch.try_get("mapping_version")?;
     let status: String = batch.try_get("status")?;
     if status != "staged" {
         return Err(Error::refused(format!(
@@ -896,6 +906,98 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         open_items_committed += 1;
     }
 
+    // FR-1104: history and documents carry over as issued — bound to the
+    // committed openings, they become retrievable through the mapped
+    // accounts. They are never re-posted as movements: the ledger's own
+    // model carries the balances forward (FR-1110).
+    let history_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM migration_history WHERE batch_id = $1",
+    )
+    .bind(batch_id)
+    .fetch_one(pool)
+    .await?;
+    let history_committed = history_rows as usize;
+    let document_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM migration_documents \
+         WHERE batch_id = $1 AND doc_type <> 'seam_disclosure'",
+    )
+    .bind(batch_id)
+    .fetch_one(pool)
+    .await?;
+    let documents_committed = document_rows as usize;
+
+    // FR-1108: the seam is disclosed — generated at commit, retained as
+    // a document, and retrievable through the same surface.
+    let opening_rows = sqlx::query(
+        "SELECT currency, opening_balance, opening_accrued, accrued_disclosure \
+         FROM migration_openings WHERE batch_id = $1 \
+         ORDER BY currency, source_account_id",
+    )
+    .bind(batch_id)
+    .fetch_all(pool)
+    .await?;
+    let mut per_currency = Vec::new();
+    for orow in opening_rows {
+        let currency: String = orow.try_get("currency")?;
+        let opening_balance: Decimal = orow.try_get("opening_balance")?;
+        let opening_accrued: Decimal = orow.try_get("opening_accrued")?;
+        let disclosure: Option<String> = orow.try_get("accrued_disclosure")?;
+        let accrued_basis = match disclosure {
+            Some(text) => format!("{opening_accrued} — {text}"),
+            None if opening_accrued == Decimal::ZERO => {
+                "zero — the source supplied no accrued interest (FR-1114, A-15)".to_string()
+            }
+            None => format!("{opening_accrued}"),
+        };
+        per_currency.push(serde_json::json!({
+            "currency": currency,
+            "opening_balance": opening_balance.to_string(),
+            "opening_accrued": opening_accrued.to_string(),
+            "accrued_basis": accrued_basis,
+        }));
+    }
+    let (min_d, max_d, hist_count): (Option<NaiveDate>, Option<NaiveDate>, i64) =
+        sqlx::query_as(
+            "SELECT min(value_date), max(value_date), count(*) FROM migration_history \
+             WHERE batch_id = $1",
+        )
+        .bind(batch_id)
+        .fetch_one(pool)
+        .await?;
+    let history_depth = match (min_d, max_d) {
+        (Some(from), Some(to)) => Some(serde_json::json!({
+            "from": from.to_string(),
+            "to": to.to_string(),
+            "count": hist_count,
+        })),
+        _ => None,
+    };
+    let disclosure_content = serde_json::json!({
+        "cutover_date": cutover.to_string(),
+        "source_name": source_name,
+        "mapping_version": mapping_version,
+        "per_currency": per_currency,
+        "history_depth": history_depth,
+        "documents_carried": documents_committed,
+        "what_openings_include": format!(
+            "opening balances are the declared balances at cutover {cutover}; \
+             pre-migration interest is the declared opening figure, never \
+             recomputed under the new convention (FR-1102)"
+        ),
+    });
+    sqlx::query(
+        "INSERT INTO migration_documents (id, batch_id, source_account_id, doc_type, \
+         title, issued_on, content) \
+         VALUES ($1, $2, NULL, 'seam_disclosure', $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(batch_id)
+    .bind(format!("seam disclosure — {source_name} cutover {cutover}"))
+    .bind(cutover)
+    .bind(&disclosure_content)
+    .execute(pool)
+    .await?;
+
     sqlx::query(
         "UPDATE migration_batches SET status = 'committed', committed_at = now() \
          WHERE id = $1 AND status = 'staged'",
@@ -916,6 +1018,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
             "accounts_created": accounts_created,
             "openings_committed": openings_committed,
             "open_items_committed": open_items_committed,
+            "history_committed": history_committed,
+            "documents_committed": documents_committed,
         }),
     )
     .await?;
@@ -924,6 +1028,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         accounts_created,
         openings_committed,
         open_items_committed,
+        history_committed,
+        documents_committed,
     })
 }
 
@@ -1032,4 +1138,286 @@ pub async fn record_shadow_settlement(
     )
     .await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// FR-1104: history and documents — carried as issued, retained
+// append-only, bound to the committed openings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct StageHistoryRequest {
+    pub batch_id: Uuid,
+    pub source_account_id: String,
+    pub currency: String,
+    pub direction: String,
+    pub amount: Decimal,
+    pub value_date: NaiveDate,
+    pub booking_date: Option<NaiveDate>,
+    pub status: Option<String>,
+    pub channel: Option<String>,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub reason: Option<String>,
+}
+
+pub async fn stage_history(pool: &PgPool, req: StageHistoryRequest) -> Result<()> {
+    let batch_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM migration_batches WHERE id = $1")
+            .bind(req.batch_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(batch_status) = batch_status else {
+        return Err(Error::NotFound(format!("migration batch {}", req.batch_id)));
+    };
+    if batch_status != "staged" {
+        return Err(Error::refused(format!(
+            "the book is already {batch_status}; history is staged only while \
+             staged (FR-1104)"
+        )));
+    }
+    if req.source_account_id.trim().is_empty() {
+        return Err(Error::validation(
+            "history names its source account (FR-1104)",
+        ));
+    }
+    // FR-1103/FR-1112: the record belongs to an account the book carries.
+    let carried: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM migration_openings WHERE batch_id = $1 AND source_account_id = $2",
+    )
+    .bind(req.batch_id)
+    .bind(req.source_account_id.trim())
+    .fetch_one(pool)
+    .await?;
+    if carried == 0 {
+        return Err(Error::refused(format!(
+            "the history names source account '{}' — the book does not carry \
+             it (FR-1103)",
+            req.source_account_id
+        )));
+    }
+    let ccy = Currency::parse(&req.currency).map_err(|_| {
+        Error::validation(format!(
+            "unknown currency '{}' in history (FR-1112)",
+            req.currency
+        ))
+    })?;
+    if req.amount <= Decimal::ZERO {
+        return Err(Error::validation(
+            "history amounts are positive — the direction carries the sign (FR-1104)",
+        ));
+    }
+    if !matches!(req.direction.as_str(), "credit" | "debit") {
+        return Err(Error::validation(
+            "a history direction is a 'credit' or a 'debit' (FR-1104)",
+        ));
+    }
+    if let Some(s) = req.status.as_deref()
+        && !matches!(
+            s,
+            "received" | "cleared" | "held" | "failed" | "reversed" | "cancelled"
+        )
+    {
+        return Err(Error::validation(format!(
+            "unknown history status '{s}' (FR-1112)"
+        )));
+    }
+    sqlx::query(
+        "INSERT INTO migration_history (id, batch_id, source_account_id, currency, \
+         direction, amount, value_date, booking_date, status, channel, counterparty, \
+         reference, reason) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, 'cleared'), $10, $11, $12, $13)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(req.batch_id)
+    .bind(req.source_account_id.trim())
+    .bind(ccy.code())
+    .bind(req.direction.trim())
+    .bind(req.amount)
+    .bind(req.value_date)
+    .bind(req.booking_date)
+    .bind(req.status.as_deref().map(str::trim))
+    .bind(req.channel.as_deref())
+    .bind(req.counterparty.as_deref())
+    .bind(req.reference.as_deref())
+    .bind(req.reason.as_deref())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct StageDocumentRequest {
+    pub batch_id: Uuid,
+    pub source_account_id: Option<String>,
+    pub doc_type: String,
+    pub title: String,
+    pub issued_on: Option<NaiveDate>,
+    pub content: serde_json::Value,
+}
+
+pub async fn stage_document(pool: &PgPool, req: StageDocumentRequest) -> Result<()> {
+    let batch_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM migration_batches WHERE id = $1")
+            .bind(req.batch_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(batch_status) = batch_status else {
+        return Err(Error::NotFound(format!("migration batch {}", req.batch_id)));
+    };
+    if batch_status != "staged" {
+        return Err(Error::refused(format!(
+            "the book is already {batch_status}; documents are staged only while \
+             staged (FR-1104)"
+        )));
+    }
+    if req.doc_type.trim().is_empty() {
+        return Err(Error::validation(
+            "a document names its type (FR-1104)",
+        ));
+    }
+    if req.title.trim().is_empty() {
+        return Err(Error::validation(
+            "a document names itself (FR-1104)",
+        ));
+    }
+    let source = req
+        .source_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(s) = source {
+        // FR-1103/FR-1112: the document belongs to an account the book carries.
+        let carried: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM migration_openings WHERE batch_id = $1 AND source_account_id = $2",
+        )
+        .bind(req.batch_id)
+        .bind(s)
+        .fetch_one(pool)
+        .await?;
+        if carried == 0 {
+            return Err(Error::refused(format!(
+                "the document names source account '{s}' — the book does not \
+                 carry it (FR-1103)"
+            )));
+        }
+    }
+    sqlx::query(
+        "INSERT INTO migration_documents (id, batch_id, source_account_id, doc_type, \
+         title, issued_on, content) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(req.batch_id)
+    .bind(source)
+    .bind(req.doc_type.trim())
+    .bind(req.title.trim())
+    .bind(req.issued_on)
+    .bind(&req.content)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The retrieval surfaces — FR-1104 (a stated depth), FR-907 (retrievable)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct HistoryRecord {
+    pub currency: Currency,
+    pub direction: String,
+    pub amount: Decimal,
+    pub value_date: NaiveDate,
+    pub booking_date: Option<NaiveDate>,
+    pub status: String,
+    pub channel: Option<String>,
+    pub counterparty: Option<String>,
+    pub reference: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// The carried history of a committed account, exactly as issued, in
+/// date order — the stated depth is whatever the book carried (the seam
+/// disclosure reports the range and count).
+pub async fn migration_history_for(pool: &PgPool, account_id: Uuid) -> Result<Vec<HistoryRecord>> {
+    let rows = sqlx::query(
+        "SELECT h.currency, h.direction, h.amount, h.value_date, h.booking_date, \
+         h.status, h.channel, h.counterparty, h.reference, h.reason \
+         FROM migration_history h \
+         WHERE EXISTS (SELECT 1 FROM migration_openings o \
+                       WHERE o.batch_id = h.batch_id \
+                         AND o.source_account_id = h.source_account_id \
+                         AND o.account_id = $1) \
+         ORDER BY h.value_date, h.id",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(HistoryRecord {
+                currency: row.try_get::<String, _>("currency")?.parse()?,
+                direction: row.try_get("direction")?,
+                amount: row.try_get("amount")?,
+                value_date: row.try_get("value_date")?,
+                booking_date: row.try_get("booking_date")?,
+                status: row.try_get("status")?,
+                channel: row.try_get("channel")?,
+                counterparty: row.try_get("counterparty")?,
+                reference: row.try_get("reference")?,
+                reason: row.try_get("reason")?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+pub struct DocumentRecord {
+    pub doc_type: String,
+    pub title: String,
+    pub issued_on: Option<NaiveDate>,
+    pub content: serde_json::Value,
+}
+
+/// The documents an account carries, as issued (FR-907: retained and
+/// retrievable — never edited, never purged here).
+pub async fn documents_for(pool: &PgPool, account_id: Uuid) -> Result<Vec<DocumentRecord>> {
+    let rows = sqlx::query(
+        "SELECT d.doc_type, d.title, d.issued_on, d.content \
+         FROM migration_documents d \
+         WHERE d.source_account_id IS NOT NULL AND d.doc_type <> 'seam_disclosure' \
+           AND EXISTS (SELECT 1 FROM migration_openings o \
+                       WHERE o.batch_id = d.batch_id \
+                         AND o.source_account_id = d.source_account_id \
+                         AND o.account_id = $1) \
+         ORDER BY d.issued_on NULLS LAST, d.title",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(DocumentRecord {
+                doc_type: row.try_get("doc_type")?,
+                title: row.try_get("title")?,
+                issued_on: row.try_get("issued_on")?,
+                content: row.try_get("content")?,
+            })
+        })
+        .collect()
+}
+
+/// FR-1108: the retained seam disclosure — what the opening balances
+/// include, how pre-migration interest was calculated, and the depth of
+/// the carried history.
+pub async fn seam_disclosure(pool: &PgPool, batch_id: Uuid) -> Result<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT content FROM migration_documents \
+         WHERE batch_id = $1 AND doc_type = 'seam_disclosure'",
+    )
+    .bind(batch_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("seam disclosure for batch {batch_id}")))
 }

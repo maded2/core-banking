@@ -821,6 +821,54 @@ CREATE INDEX IF NOT EXISTS migration_shadows_batch_idx
     ON migration_shadows (batch_id, state);
 
 -- ---------------------------------------------------------------------------
+-- History and documents across the seam (US-803, Epic 8).
+--
+-- FR-1104: history carries over to a stated depth, and documents carry
+-- as issued — not only transactions. FR-907: retention and
+-- retrievability extend to migrated documents — issued records are
+-- append-only, never edited, never purged here. FR-1108: the seam is
+-- disclosed — what the opening balance includes and how pre-migration
+-- interest was calculated — the disclosure is generated at commit and
+-- retained as a document. FR-1105: imported dates are exact.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS migration_history (
+    id                 UUID PRIMARY KEY,
+    batch_id           UUID NOT NULL REFERENCES migration_batches(id),
+    source_account_id  TEXT NOT NULL,
+    currency           TEXT NOT NULL,
+    direction          TEXT NOT NULL CHECK (direction IN ('credit', 'debit')),
+    amount             NUMERIC(20,6) NOT NULL CHECK (amount > 0),
+    value_date         DATE NOT NULL,
+    booking_date       DATE,
+    status             TEXT NOT NULL DEFAULT 'cleared'
+                       CHECK (status IN ('received', 'cleared', 'held', 'failed',
+                                         'reversed', 'cancelled')),
+    channel            TEXT,
+    counterparty       TEXT,
+    reference          TEXT,
+    reason             TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS migration_history_batch_idx
+    ON migration_history (batch_id, source_account_id);
+
+CREATE TABLE IF NOT EXISTS migration_documents (
+    id                 UUID PRIMARY KEY,
+    batch_id           UUID NOT NULL REFERENCES migration_batches(id),
+    source_account_id  TEXT,
+    doc_type           TEXT NOT NULL,
+    title              TEXT NOT NULL,
+    issued_on          DATE,
+    content            JSONB NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS migration_documents_batch_idx
+    ON migration_documents (batch_id);
+
+-- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
 -- affecting money or entitlement. Append-only.
 -- ---------------------------------------------------------------------------
@@ -1062,6 +1110,26 @@ CREATE TRIGGER fee_policies_no_update
 DROP TRIGGER IF EXISTS fee_policies_no_delete ON fee_policies;
 CREATE TRIGGER fee_policies_no_delete
     BEFORE DELETE ON fee_policies
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS migration_history_no_update ON migration_history;
+CREATE TRIGGER migration_history_no_update
+    BEFORE UPDATE ON migration_history
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS migration_history_no_delete ON migration_history;
+CREATE TRIGGER migration_history_no_delete
+    BEFORE DELETE ON migration_history
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS migration_documents_no_update ON migration_documents;
+CREATE TRIGGER migration_documents_no_update
+    BEFORE UPDATE ON migration_documents
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS migration_documents_no_delete ON migration_documents;
+CREATE TRIGGER migration_documents_no_delete
+    BEFORE DELETE ON migration_documents
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 
 DROP TRIGGER IF EXISTS interest_accruals_no_update ON interest_accruals;
