@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Money;
+use rust_decimal::Decimal;
 use crate::service::deposits::{self, DepositRequest};
 
 pub struct CreditRequest {
@@ -219,5 +220,129 @@ async fn suspend(
     Ok(CreditOutcome::Suspended {
         suspense_id,
         reason,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// FR-312: the defined path out of suspense — applied once the account is
+// open again, or returned.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ResolveSuspenseRequest {
+    pub suspense_id: Uuid,
+    pub actor: String,
+    /// true — apply to the balance once the account is open;
+    /// false — return it (the outbound leg is a documented boundary).
+    pub apply: bool,
+    pub on_date: chrono::NaiveDate,
+}
+
+#[derive(Debug)]
+pub struct SuspenseResolution {
+    pub suspense_id: Uuid,
+    /// 'resolved' | 'returned'
+    pub status: String,
+    pub movement_id: Option<Uuid>,
+}
+
+pub async fn resolve_suspense(
+    pool: &PgPool,
+    req: ResolveSuspenseRequest,
+) -> Result<SuspenseResolution> {
+    let row = sqlx::query(
+        "SELECT account_id, currency, amount, status, reason FROM suspense WHERE id = $1",
+    )
+    .bind(req.suspense_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("suspense entry {}", req.suspense_id)))?;
+    let account_id: Uuid = row.try_get("account_id")?;
+    let currency: String = row.try_get("currency")?;
+    let amount: Decimal = row.try_get("amount")?;
+    let status: String = row.try_get("status")?;
+    let reason: String = row.try_get("reason")?;
+    if status != "held" {
+        return Err(Error::refused(format!(
+            "this suspense entry is already {status} — resolution happens once (FR-312)"
+        )));
+    }
+
+    let movement_id;
+    if req.apply {
+        // FR-312: a suspended credit applies once the account is open again.
+        let acct_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+                .bind(account_id)
+                .fetch_optional(pool)
+                .await?;
+        if acct_status.as_deref() != Some("open") {
+            return Err(Error::refused(format!(
+                "the account is {}; a suspended credit applies only once the \
+                 account is open again (FR-312)",
+                acct_status.unwrap_or_else(|| "unknown".into())
+            )));
+        }
+        let mid = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO movements (id, account_id, currency, amount, direction, \
+             value_date, booking_date, status, channel, reason, reference, initiated_by) \
+             VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'suspense-resolution', \
+                     $6, $7, $8)",
+        )
+        .bind(mid)
+        .bind(account_id)
+        .bind(&currency)
+        .bind(amount)
+        .bind(req.on_date)
+        .bind(&reason)
+        .bind(format!("suspense {}", req.suspense_id))
+        .bind(&req.actor)
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE suspense SET status = 'resolved' WHERE id = $1 AND status = 'held'")
+            .bind(req.suspense_id)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+             VALUES ($1, 'suspense_resolved', 'suspense', $2, $3)",
+        )
+        .bind(&req.actor)
+        .bind(req.suspense_id.to_string())
+        .bind(serde_json::json!({
+            "decision": "applied",
+            "amount": amount.to_string(),
+            "currency": currency,
+            "movement_id": mid.to_string(),
+        }))
+        .execute(pool)
+        .await?;
+        movement_id = Some(mid);
+    } else {
+        sqlx::query("UPDATE suspense SET status = 'returned' WHERE id = $1 AND status = 'held'")
+            .bind(req.suspense_id)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+             VALUES ($1, 'suspense_returned', 'suspense', $2, $3)",
+        )
+        .bind(&req.actor)
+        .bind(req.suspense_id.to_string())
+        .bind(serde_json::json!({
+            "decision": "returned",
+            "amount": amount.to_string(),
+            "currency": currency,
+        }))
+        .execute(pool)
+        .await?;
+        movement_id = None;
+    }
+
+    Ok(SuspenseResolution {
+        suspense_id: req.suspense_id,
+        status: if req.apply { "resolved" } else { "returned" }.to_string(),
+        movement_id,
     })
 }

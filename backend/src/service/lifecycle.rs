@@ -29,7 +29,7 @@
 //!  * Settlement runs before the disposition transaction; the posting
 //!    rail makes a retried closure safe.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -48,6 +48,28 @@ const STATED_OUTCOMES: &[&str] = &[
     "schedules that are not cancelled are cancelled at closure (FR-1004)",
     "the account becomes closed: no further operation is permitted (FR-107)",
 ];
+
+async fn audit(
+    pool: &PgPool,
+    actor: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    detail: serde_json::Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(detail)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // The preview — what closure will do, stated in advance
@@ -481,4 +503,299 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         holds_released,
         schedules_cancelled,
     })
+}
+
+// ---------------------------------------------------------------------------
+// FR-1005: dormancy — disclosed policy, notice first, account-level,
+// reactivation defined, escheatment surfaced but never silent.
+// ---------------------------------------------------------------------------
+
+pub async fn set_dormancy_setting(
+    pool: &PgPool,
+    setting: &str,
+    value: serde_json::Value,
+    actor: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO dormancy_settings (setting, value, updated_at, actor) \
+         VALUES ($1, $2, now(), $3) \
+         ON CONFLICT (setting) DO UPDATE \
+         SET value = $2, updated_at = now(), actor = $3",
+    )
+    .bind(setting)
+    .bind(&value)
+    .bind(actor)
+    .execute(pool)
+    .await?;
+    audit(
+        pool,
+        actor,
+        "dormancy_setting_set",
+        "dormancy_policy",
+        setting,
+        serde_json::json!({ "setting": setting, "value": value }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn get_dormancy_int(pool: &PgPool, key: &str) -> Result<Option<i64>> {
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM dormancy_settings WHERE setting = $1")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?;
+    Ok(value.and_then(|v| v.as_i64()))
+}
+
+/// Whole calendar months from `from` to `to` — day-aware.
+fn whole_months(from: NaiveDate, to: NaiveDate) -> i64 {
+    let months =
+        i64::from(to.year() - from.year()) * 12 + i64::from(to.month()) - i64::from(from.month());
+    months - i64::from(to.day() < from.day())
+}
+
+#[derive(Debug)]
+pub struct DormancyScanResult {
+    /// Accounts a dormancy notice was issued for.
+    pub noticed: Vec<Uuid>,
+    /// Accounts that became dormant.
+    pub made_dormant: Vec<Uuid>,
+    /// Accounts surfaced as escheatment candidates — surfaced, never moved.
+    pub escheat_candidates: Vec<Uuid>,
+}
+
+pub async fn scan_dormancy(
+    pool: &PgPool,
+    as_of: NaiveDate,
+    actor: &str,
+) -> Result<DormancyScanResult> {
+    let mut result = DormancyScanResult {
+        noticed: Vec::new(),
+        made_dormant: Vec::new(),
+        escheat_candidates: Vec::new(),
+    };
+
+    // The policy must be disclosed and complete — inert otherwise
+    // (the A-17 precedent: never a silent platform default).
+    let (Some(trigger), Some(notice_days)) = (
+        get_dormancy_int(pool, "trigger_inactive_months").await?,
+        get_dormancy_int(pool, "notice_period_days").await?,
+    ) else {
+        return Ok(result);
+    };
+    let escheat_months = get_dormancy_int(pool, "escheat_after_months").await?;
+
+    let accounts = sqlx::query(
+        "SELECT id, status, opened_on, dormant_since FROM accounts \
+         WHERE status IN ('open', 'dormant') ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    for acct in accounts {
+        let id: Uuid = acct.try_get("id")?;
+        let status: String = acct.try_get("status")?;
+        let opened_on: NaiveDate = acct.try_get("opened_on")?;
+        let dormant_since: Option<NaiveDate> = acct.try_get("dormant_since")?;
+
+        // Account-level last activity: any currency, any movement
+        // (FR-1005 — dormancy is account-level even where activity
+        // exists in only one currency).
+        let last_activity: Option<NaiveDate> = sqlx::query_scalar(
+            "SELECT max(value_date) FROM movements WHERE account_id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        let last_activity = last_activity.unwrap_or(opened_on);
+
+        match status.as_str() {
+            "open" => {
+                // A notice issued before the latest activity is stale —
+                // the episode broke.
+                sqlx::query(
+                    "UPDATE dormancy_notices SET closed_on = $2, close_reason = $3 \
+                     WHERE account_id = $1 AND closed_on IS NULL AND issued_on <= $2",
+                )
+                .bind(id)
+                .bind(last_activity)
+                .bind("activity recorded after notice")
+                .execute(pool)
+                .await?;
+
+                if whole_months(last_activity, as_of) < trigger {
+                    continue;
+                }
+                // The notice covering this episode?
+                let covering: Option<(Uuid, NaiveDate)> = sqlx::query_as(
+                    "SELECT id, issued_on FROM dormancy_notices \
+                     WHERE account_id = $1 AND closed_on IS NULL AND issued_on > $2 \
+                     ORDER BY issued_on DESC LIMIT 1",
+                )
+                .bind(id)
+                .bind(last_activity)
+                .fetch_optional(pool)
+                .await?;
+                match covering {
+                    None => {
+                        let escheat_clause = escheat_months
+                            .map(|m| {
+                                format!(
+                                    " Escheatment consideration begins after {m} months \
+                                 of dormancy; it is surfaced with its cause, never silent."
+                                )
+                            })
+                            .unwrap_or_default();
+                        let notice_text = format!(
+                            "dormancy policy: no activity on this account since \
+                         {last_activity}. After {trigger} months of inactivity this \
+                         notice was issued; after {notice_days} more days the account \
+                         becomes dormant, with the FR-107 restrictions (inbound only). \
+                         Reactivation is a defined operation — contact us.\
+                         {escheat_clause}"
+                        );
+                        sqlx::query(
+                            "INSERT INTO dormancy_notices (id, account_id, issued_on, \
+                             issued_by, notice_text) \
+                             VALUES ($1, $2, $3, $4, $5)",
+                        )
+                        .bind(Uuid::now_v7())
+                        .bind(id)
+                        .bind(as_of)
+                        .bind(actor)
+                        .bind(&notice_text)
+                        .execute(pool)
+                        .await?;
+                        audit(
+                            pool,
+                            actor,
+                            "dormancy_notice_issued",
+                            "account",
+                            &id.to_string(),
+                            serde_json::json!({
+                                "last_activity": last_activity.to_string(),
+                                "trigger_inactive_months": trigger,
+                                "notice_period_days": notice_days,
+                                "issued_on": as_of.to_string(),
+                            }),
+                        )
+                        .await?;
+                        result.noticed.push(id);
+                    }
+                    Some((_notice_id, issued_on))
+                        if (as_of - issued_on).num_days() >= notice_days =>
+                    {
+                        sqlx::query(
+                            "UPDATE accounts SET status = 'dormant', dormant_since = $2 \
+                             WHERE id = $1 AND status = 'open'",
+                        )
+                        .bind(id)
+                        .bind(as_of)
+                        .execute(pool)
+                        .await?;
+                        audit(
+                            pool,
+                            actor,
+                            "account_dormant",
+                            "account",
+                            &id.to_string(),
+                            serde_json::json!({
+                                "last_activity": last_activity.to_string(),
+                                "dormant_since": as_of.to_string(),
+                            }),
+                        )
+                        .await?;
+                        result.made_dormant.push(id);
+                    }
+                    Some(_) => {}
+                }
+            }
+            "dormant" => {
+                // FR-1005: escheatment — surfaced with its cause, never
+                // silently moved. The transfer itself is a documented
+                // boundary (regulatory registry integration).
+                if let (Some(escheat), Some(since)) = (escheat_months, dormant_since)
+                    && whole_months(since, as_of) >= escheat
+                    && last_activity <= since
+                {
+                    audit(
+                        pool,
+                        actor,
+                        "escheatment_candidate",
+                        "account",
+                        &id.to_string(),
+                        serde_json::json!({
+                            "dormant_since": since.to_string(),
+                            "last_activity": last_activity.to_string(),
+                            "escheat_after_months": escheat,
+                        }),
+                    )
+                    .await?;
+                    result.escheat_candidates.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Debug)]
+pub struct ReactivateRequest {
+    pub account_id: Uuid,
+    pub actor: String,
+    pub reason: String,
+    pub on_date: NaiveDate,
+}
+
+/// FR-1005: reactivation is a defined operation — the account returns to
+/// open, the notice closes, and the episode clock restarts honestly.
+pub async fn reactivate_account(pool: &PgPool, req: ReactivateRequest) -> Result<()> {
+    if req.reason.trim().is_empty() {
+        return Err(Error::validation(
+            "a reactivation needs a reason (FR-1005)",
+        ));
+    }
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(req.account_id)
+        .fetch_optional(pool)
+        .await?;
+    match status.as_deref() {
+        Some("dormant") => {}
+        Some(other) => {
+            return Err(Error::refused(format!(
+                "the account is {other}; only a dormant account is reactivated (FR-1005)"
+            )));
+        }
+        None => return Err(Error::NotFound(format!("account {}", req.account_id))),
+    }
+    sqlx::query(
+        "UPDATE accounts SET status = 'open', dormant_since = NULL \
+         WHERE id = $1 AND status = 'dormant'",
+    )
+    .bind(req.account_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE dormancy_notices SET closed_on = $2, close_reason = $3 \
+         WHERE account_id = $1 AND closed_on IS NULL",
+    )
+    .bind(req.account_id)
+    .bind(req.on_date)
+    .bind(req.reason.trim())
+    .execute(pool)
+    .await?;
+    audit(
+        pool,
+        &req.actor,
+        "account_reactivated",
+        "account",
+        &req.account_id.to_string(),
+        serde_json::json!({
+            "reason": req.reason.trim(),
+            "on_date": req.on_date.to_string(),
+        }),
+    )
+    .await?;
+    Ok(())
 }

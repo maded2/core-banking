@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     -- through the approval rail (a second holder must approve).
     operating_instructions TEXT NOT NULL DEFAULT 'any'
                     CHECK (operating_instructions IN ('any', 'all')),
+    -- FR-1005: when dormancy took effect (US-702); NULL unless dormant.
+    dormant_since     DATE,
     opened_on       DATE NOT NULL,
     -- Terms snapshot in force at opening, reproducible later (FR-109).
     terms_snapshot  JSONB NOT NULL DEFAULT '{}'
@@ -656,6 +658,38 @@ CREATE TABLE IF NOT EXISTS reimbursement_claims (
 
 CREATE INDEX IF NOT EXISTS reimbursement_claims_market_idx
     ON reimbursement_claims (market, status, deadline);
+
+-- ---------------------------------------------------------------------------
+-- Dormancy (US-702, Epic 7).
+--
+-- FR-1005: trigger, notice, restrictions, fees, reactivation and
+-- escheatment are defined by a DISCLOSED policy — configuration, never a
+-- silent platform default (the A-17 precedent): inert until configured.
+-- The trigger is account-level: activity in one currency keeps the
+-- account out of dormancy. Escheatment candidates are surfaced with
+-- their cause, never silently moved. The dormant fee is a disclosed
+-- parameter; charging arrives with the US-703 fee engine.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS dormancy_settings (
+    setting    TEXT PRIMARY KEY,
+    value      JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dormancy_notices (
+    id          UUID PRIMARY KEY,
+    account_id  UUID NOT NULL REFERENCES accounts(id),
+    issued_on   DATE NOT NULL,
+    issued_by   TEXT NOT NULL,
+    notice_text TEXT NOT NULL,
+    closed_on   DATE,
+    close_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS dormancy_notices_account_idx
+    ON dormancy_notices (account_id, closed_on);
 
 -- ---------------------------------------------------------------------------
 -- Audit log (FR-901): who / what / when / why for every state change
