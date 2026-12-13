@@ -275,6 +275,11 @@ pub(crate) async fn transfer_inner(
         )));
     }
 
+    // WS 2.3: resolve the limit customer before the transaction opens —
+    // the owner lock and the authoritative re-check run inside it, on the
+    // transaction's own connection.
+    let outflow_customer = limits::legal_owner(pool, req.from_account).await?;
+
     let debit_id = Uuid::now_v7();
     let credit_id = Uuid::now_v7();
 
@@ -302,6 +307,24 @@ pub(crate) async fn transfer_inner(
             "insufficient available balance in {}: available {}, requested {}",
             req.money.currency, figs.available, req.money.amount
         )));
+    }
+
+    // WS 2.3 / FR-803: owner-scoped serialisation — concurrent outflows
+    // for the same customer re-read committed daily_out usage instead of
+    // racing on it; the pool-level check in transfer() is the fast path.
+    // Lock order is the balance row, then the owner rows — consistently
+    // ordered, so deadlocks stay impossible.
+    if let Some(customer) = outflow_customer {
+        limits::lock_owner_rows(&mut tx, customer).await?;
+        limits::recheck_transfer_outflow(
+            &mut tx,
+            req.from_account,
+            req.to_account,
+            req.money.currency,
+            req.money.amount,
+            req.value_date,
+        )
+        .await?;
     }
 
     // FR-505: one commercial intent is one atomic transaction — both legs

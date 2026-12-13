@@ -480,22 +480,32 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     // FR-803 / FR-804: customer-level limits — across channels and
     // accounts. The instructed amount is checked; fees reserve on top.
     // FR-1008: limits resolve within the account's product tenant.
-    if let Some(customer) = limits::legal_owner(pool, req.account_id).await? {
-        let tenant: String = sqlx::query_scalar(
-            "SELECT p.tenant_key FROM accounts a \
-             JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    // WS 2.3: this is the fast path — the authoritative re-check runs in
+    // the transaction below, under the customer's owner lock.
+    let customer = limits::legal_owner(pool, req.account_id).await?;
+    let limit_tenant: Option<String> = if customer.is_some() {
+        Some(
+            sqlx::query_scalar(
+                "SELECT p.tenant_key FROM accounts a \
+                 JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+            )
+            .bind(req.account_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_else(|| "platform".to_string()),
         )
-        .bind(req.account_id)
-        .fetch_optional(pool)
-        .await?
-        .unwrap_or_else(|| "platform".to_string());
+    } else {
+        None
+    };
+    let value_date = Utc::now().date_naive();
+    if let (Some(customer), Some(tenant)) = (customer, limit_tenant.as_deref()) {
         limits::check_outflow(
             pool,
             customer,
             req.currency.parse()?,
             req.amount,
-            Utc::now().date_naive(),
-            &tenant,
+            value_date,
+            tenant,
         )
         .await?;
     }
@@ -586,6 +596,24 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     let expiry_hours = fraud::hold_expiry_hours(pool).await?;
 
     let mut tx = pool.begin().await?;
+
+    // WS 2.3 / FR-803: owner-scoped serialisation — the daily_out
+    // aggregate is only as fresh as the last commit, so the authoritative
+    // check re-runs on this transaction's own connection while the
+    // customer's ownership rows are locked: a concurrent outflow re-reads
+    // committed usage instead of racing on it.
+    if let (Some(customer), Some(tenant)) = (customer, limit_tenant.as_deref()) {
+        limits::lock_owner_rows(&mut tx, customer).await?;
+        limits::recheck_outflow(
+            &mut tx,
+            customer,
+            tenant,
+            req.currency.parse()?,
+            req.amount,
+            value_date,
+        )
+        .await?;
+    }
 
     // TR-19: the row is created as pending — a handle, not a settlement.
     // FR-402b: Pending carries an expected-by (the effective cut-off).

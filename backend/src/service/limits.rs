@@ -249,48 +249,30 @@ pub async fn check_outflow(
 
         if scope == "per_transaction" {
             if converted > limit {
-                return Err(Error::refused(format!(
-                    "per-transaction limit exceeded: {amount} {currency} ≈ {converted} \
-                     {ref_ccy} exceeds the {limit} {ref_ccy} cap in force on {value_date} \
-                     (FR-803, FR-806)"
-                )));
+                return Err(per_transaction_refusal(
+                    amount,
+                    currency,
+                    converted,
+                    ref_ccy,
+                    limit,
+                    value_date,
+                ));
             }
             continue;
         }
 
         // daily_out: everything the customer moved out that day — across
-        // accounts and channels. Internal legs (same legal owner both
-        // sides) and correction channels consume nothing; the internal
-        // exclusion needs the counterpart leg on a *different* account, so
-        // a deposit reversal (same account) still counts.
-        let usage = sqlx::query(
-            "SELECT m.currency AS ccy, coalesce(sum(m.amount), 0) AS total \
-             FROM movements m \
-             WHERE m.direction = 'debit' \
-               AND m.value_date = $2 \
-               AND m.status IN ('received', 'cleared', 'held') \
-               AND (m.channel IS NULL OR m.channel NOT IN \
-                    ('transfer-reversal', 'interest-reversal')) \
-               AND EXISTS (SELECT 1 FROM account_owners o \
-                           WHERE o.account_id = m.account_id AND o.party_id = $1) \
-               AND (m.counterpart_movement_id IS NULL OR NOT EXISTS ( \
-                   SELECT 1 \
-                   FROM movements c \
-                   JOIN account_owners co ON co.account_id = c.account_id \
-                        AND co.role = 'legal_owner' \
-                   JOIN account_owners so ON so.account_id = m.account_id \
-                        AND so.role = 'legal_owner' \
-                   WHERE c.id = m.counterpart_movement_id \
-                     AND c.direction = 'credit' \
-                     AND c.account_id <> m.account_id \
-                     AND co.party_id = so.party_id \
-               )) \
-             GROUP BY m.currency",
-        )
-        .bind(customer_id)
-        .bind(value_date)
-        .fetch_all(pool)
-        .await?;
+        // accounts and channels within the tenant (FR-1008). Internal legs
+        // (same legal owner both sides) and correction channels consume
+        // nothing; the internal exclusion needs the counterpart leg on a
+        // *different* account, so a deposit reversal (same account) still
+        // counts.
+        let usage = sqlx::query(DAILY_OUT_USAGE_SQL)
+            .bind(customer_id)
+            .bind(value_date)
+            .bind(tenant_key)
+            .fetch_all(pool)
+            .await?;
 
         let mut used = Decimal::ZERO;
         for u in usage {
@@ -301,13 +283,259 @@ pub async fn check_outflow(
         let projected = used + converted;
         if projected > limit {
             // FR-806: the refusal carries what staff can act on.
-            return Err(Error::refused(format!(
-                "daily outflow limit exceeded: {used} {ref_ccy} already used on \
-                 {value_date} of the {limit} {ref_ccy} limit; attempted {amount} \
-                 {currency} ≈ {converted} {ref_ccy}, projected {projected} {ref_ccy} \
-                 (conversion basis: fx_rates, FR-208, FR-803, FR-806)"
-            )));
+            return Err(daily_out_refusal(
+                used,
+                ref_ccy,
+                value_date,
+                limit,
+                amount,
+                currency,
+                converted,
+                projected,
+            ));
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// WS 2.3: the transactional authoritative path — owner-scoped locking and
+// the tenant-scoped re-check, on the money transaction's own connection
+// ---------------------------------------------------------------------------
+
+/// WS 2.3 / FR-1008: the daily_out usage aggregation — one SQL shared by
+/// the pool-level fast path and the transactional re-check, so the two can
+/// never drift. Scoped to the tenant the limit operates in ($3): one
+/// tenant's outflow never counts against another's usage.
+const DAILY_OUT_USAGE_SQL: &str = "SELECT m.currency AS ccy, coalesce(sum(m.amount), 0) AS total \
+     FROM movements m \
+     WHERE m.direction = 'debit' \
+       AND m.value_date = $2 \
+       AND m.status IN ('received', 'cleared', 'held') \
+       AND (m.channel IS NULL OR m.channel NOT IN \
+            ('transfer-reversal', 'interest-reversal')) \
+       AND EXISTS (SELECT 1 FROM account_owners o \
+                   WHERE o.account_id = m.account_id AND o.party_id = $1) \
+       AND EXISTS (SELECT 1 FROM accounts a \
+                   JOIN products p ON p.id = a.product_id \
+                   WHERE a.id = m.account_id AND p.tenant_key = $3) \
+       AND (m.counterpart_movement_id IS NULL OR NOT EXISTS ( \
+           SELECT 1 \
+           FROM movements c \
+           JOIN account_owners co ON co.account_id = c.account_id \
+                AND co.role = 'legal_owner' \
+           JOIN account_owners so ON so.account_id = m.account_id \
+                AND so.role = 'legal_owner' \
+           WHERE c.id = m.counterpart_movement_id \
+             AND c.direction = 'credit' \
+             AND c.account_id <> m.account_id \
+             AND co.party_id = so.party_id \
+       )) \
+     GROUP BY m.currency";
+
+fn per_transaction_refusal(
+    amount: Decimal,
+    currency: Currency,
+    converted: Decimal,
+    ref_ccy: Currency,
+    limit: Decimal,
+    value_date: NaiveDate,
+) -> Error {
+    Error::refused(format!(
+        "per-transaction limit exceeded: {amount} {currency} ≈ {converted} \
+         {ref_ccy} exceeds the {limit} {ref_ccy} cap in force on {value_date} \
+         (FR-803, FR-806)"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)] // FR-806: the refusal carries the full acted-on picture.
+fn daily_out_refusal(
+    used: Decimal,
+    ref_ccy: Currency,
+    value_date: NaiveDate,
+    limit: Decimal,
+    amount: Decimal,
+    currency: Currency,
+    converted: Decimal,
+    projected: Decimal,
+) -> Error {
+    Error::refused(format!(
+        "daily outflow limit exceeded: {used} {ref_ccy} already used on \
+         {value_date} of the {limit} {ref_ccy} limit; attempted {amount} \
+         {currency} ≈ {converted} {ref_ccy}, projected {projected} {ref_ccy} \
+         (conversion basis: fx_rates, FR-208, FR-803, FR-806)"
+    ))
+}
+
+async fn to_reference_tx(
+    tx: &mut sqlx::postgres::PgConnection,
+    amount: Decimal,
+    from: Currency,
+    to: Currency,
+) -> Result<Decimal> {
+    if from.code() == to.code() {
+        return Ok(amount);
+    }
+    let rate: Option<Decimal> = sqlx::query_scalar(
+        "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+    )
+    .bind(from.code())
+    .bind(to.code())
+    .fetch_optional(&mut *tx)
+    .await?;
+    rate.map(|r| amount * r).ok_or_else(|| {
+        Error::refused(format!(
+            "cannot evaluate limits: no {from}→{to} conversion rate on the \
+             fx_rates basis (FR-208)"
+        ))
+    })
+}
+
+async fn legal_owner_tx(
+    tx: &mut sqlx::postgres::PgConnection,
+    account_id: Uuid,
+) -> Result<Option<Uuid>> {
+    Ok(
+        sqlx::query_scalar(
+            "SELECT party_id FROM account_owners \
+             WHERE account_id = $1 AND role = 'legal_owner'",
+        )
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?,
+    )
+}
+
+/// WS 2.3 / FR-803: the owner-scoped lock — every legal_owner row of the
+/// customer, locked in a deterministic order and held until the enclosing
+/// transaction commits. Concurrent outflows for one customer serialise on
+/// it, so the daily_out aggregate is re-read against committed state.
+pub async fn lock_owner_rows(
+    tx: &mut sqlx::postgres::PgConnection,
+    customer_id: Uuid,
+) -> Result<()> {
+    sqlx::query(
+        "SELECT 1 FROM account_owners \
+         WHERE party_id = $1 AND role = 'legal_owner' \
+         ORDER BY party_id, account_id \
+         FOR UPDATE",
+    )
+    .bind(customer_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// WS 2.3 / FR-803: the authoritative limit check, run inside the money
+/// transaction on its own connection while the customer's owner rows are
+/// locked. Mirrors `check_outflow` exactly — same limits query, same
+/// tenant-scoped usage aggregation, same refusals — so a concurrent
+/// outflow re-reads committed usage instead of racing on it.
+pub async fn recheck_outflow(
+    tx: &mut sqlx::postgres::PgConnection,
+    customer_id: Uuid,
+    tenant_key: &str,
+    currency: Currency,
+    amount: Decimal,
+    value_date: NaiveDate,
+) -> Result<()> {
+    let limits = sqlx::query(
+        "SELECT DISTINCT ON (scope) scope, reference_currency, limit_amount \
+         FROM customer_limits \
+         WHERE customer_id = $1 AND tenant_key = $3 \
+           AND effective_from <= $2 \
+           AND (effective_to IS NULL OR effective_to >= $2) \
+         ORDER BY scope, effective_from DESC",
+    )
+    .bind(customer_id)
+    .bind(value_date)
+    .bind(tenant_key)
+    .fetch_all(&mut *tx)
+    .await?;
+    if limits.is_empty() {
+        // Documented boundary: no configured limit policy → ungated.
+        return Ok(());
+    }
+
+    for row in limits {
+        let scope: String = row.try_get("scope")?;
+        let ref_ccy: Currency = row.try_get::<String, _>("reference_currency")?.parse()?;
+        let limit: Decimal = row.try_get("limit_amount")?;
+        let converted = to_reference_tx(&mut *tx, amount, currency, ref_ccy).await?;
+
+        if scope == "per_transaction" {
+            if converted > limit {
+                return Err(per_transaction_refusal(
+                    amount,
+                    currency,
+                    converted,
+                    ref_ccy,
+                    limit,
+                    value_date,
+                ));
+            }
+            continue;
+        }
+
+        let usage = sqlx::query(DAILY_OUT_USAGE_SQL)
+            .bind(customer_id)
+            .bind(value_date)
+            .bind(tenant_key)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut used = Decimal::ZERO;
+        for u in usage {
+            let ccy: Currency = u.try_get::<String, _>("ccy")?.parse()?;
+            let total: Decimal = u.try_get("total")?;
+            used += to_reference_tx(&mut *tx, total, ccy, ref_ccy).await?;
+        }
+        let projected = used + converted;
+        if projected > limit {
+            return Err(daily_out_refusal(
+                used,
+                ref_ccy,
+                value_date,
+                limit,
+                amount,
+                currency,
+                converted,
+                projected,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// WS 2.3 / FR-803: the authoritative transfer-path re-check — mirrors
+/// `check_transfer_outflow` on the transaction's own connection: internal
+/// legs (same legal owner both sides) consume nothing, everything else
+/// re-reads the tenant-scoped aggregate under the owner lock.
+pub async fn recheck_transfer_outflow(
+    tx: &mut sqlx::postgres::PgConnection,
+    from: Uuid,
+    to: Uuid,
+    currency: Currency,
+    amount: Decimal,
+    value_date: NaiveDate,
+) -> Result<()> {
+    let (from_owner, to_owner) = (
+        legal_owner_tx(&mut *tx, from).await?,
+        legal_owner_tx(&mut *tx, to).await?,
+    );
+    match (from_owner, to_owner) {
+        (Some(a), Some(b)) if a == b => Ok(()),
+        (Some(customer), _) => {
+            // FR-1008: limits resolve within the account's product tenant.
+            let tenant: String = sqlx::query_scalar(
+                "SELECT p.tenant_key FROM accounts a \
+                 JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+            )
+            .bind(from)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("account {from}")))?;
+            recheck_outflow(&mut *tx, customer, &tenant, currency, amount, value_date).await
+        }
+        (None, _) => Ok(()),
+    }
 }
