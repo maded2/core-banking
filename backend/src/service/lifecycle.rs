@@ -38,6 +38,7 @@ use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::balance;
 use crate::service::interest::{self, SettleRequest};
+use crate::service::outbox;
 
 /// FR-1004: every outcome, stated before anything is executed.
 const STATED_OUTCOMES: &[&str] = &[
@@ -543,6 +544,18 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .bind(&req.actor)
             .execute(&mut *tx)
             .await?;
+            // WS 2.6 (TR-08): the routed residual rides the stream —
+            // the event names the suspense entry it lands in.
+            outbox::record(
+                &mut *tx,
+                debit_id,
+                "account-closure",
+                serde_json::json!({
+                    "suspense_id": suspense_id,
+                    "receiving_account": receiving,
+                }),
+            )
+            .await?;
             per_currency.push(CurrencyDisposition {
                 currency: ccy,
                 residual,
@@ -584,6 +597,14 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .bind(counterpart)
             .bind(&req.actor)
             .execute(&mut *tx)
+            .await?;
+            // WS 2.6 (TR-08): both payout legs ride the stream.
+            outbox::record(
+                &mut *tx,
+                id,
+                "account-closure",
+                serde_json::json!({"counterpart_movement_id": counterpart}),
+            )
             .await?;
         }
         per_currency.push(CurrencyDisposition {

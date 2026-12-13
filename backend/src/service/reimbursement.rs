@@ -32,6 +32,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::service::outbox;
 
 async fn audit(
     pool: &PgPool,
@@ -475,6 +476,16 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     .bind(req.claim_id.to_string())
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): the reimbursement rides the stream — linked to
+    // the claim it pays out.
+    outbox::record(
+        &mut *tx,
+        movement_id,
+        "movement",
+        serde_json::json!({"claim_id": req.claim_id}),
+    )
     .await?;
 
     // FR-901: the payout is audited in the same transaction — the money and

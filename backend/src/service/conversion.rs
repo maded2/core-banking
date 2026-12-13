@@ -22,6 +22,7 @@ use crate::money::Currency;
 use crate::service::balance;
 use crate::service::deposits;
 use crate::service::limits;
+use crate::service::outbox;
 use crate::service::tenancy;
 
 pub struct QuoteRequest {
@@ -305,6 +306,15 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
         )));
     }
 
+    // WS 2.6 (TR-08): the quote's disclosed rate and spread ride with
+    // the legs — the GL derives its FX position from the event, not a join.
+    let (rate, spread): (Decimal, Decimal) = sqlx::query_as(
+        "SELECT rate, spread FROM fx_quotes WHERE id = $1",
+    )
+    .bind(req.quote_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
     // WS 2.3: the funds re-check is authoritative under the row lock — the
     // balance may have moved since the pool-level check above.
     sqlx::query_scalar::<_, i32>(
@@ -387,6 +397,33 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .bind(req.quote_id.to_string())
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): both legs ride the stream with the quote's
+    // disclosure — linked to each other for double-entry derivation.
+    outbox::record(
+        &mut *tx,
+        debit_id,
+        "conversion",
+        serde_json::json!({
+            "fx_quote_id": req.quote_id.to_string(),
+            "rate": rate.to_string(),
+            "spread": spread.to_string(),
+            "counterpart_movement_id": credit_id,
+        }),
+    )
+    .await?;
+    outbox::record(
+        &mut *tx,
+        credit_id,
+        "conversion",
+        serde_json::json!({
+            "fx_quote_id": req.quote_id.to_string(),
+            "rate": rate.to_string(),
+            "spread": spread.to_string(),
+            "counterpart_movement_id": debit_id,
+        }),
+    )
     .await?;
 
     // FR-901: who converted, what, when.
@@ -680,6 +717,15 @@ pub async fn execute_cross_currency_transfer(
         )));
     }
 
+    // WS 2.6 (TR-08): the quote's disclosed rate and spread ride with
+    // the legs — the GL derives its FX position from the event, not a join.
+    let (rate, spread): (Decimal, Decimal) = sqlx::query_as(
+        "SELECT rate, spread FROM fx_quotes WHERE id = $1",
+    )
+    .bind(quote_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
     // WS 2.3: the funds re-check is authoritative under the row lock — the
     // balance may have moved since the pool-level check above.
     sqlx::query_scalar::<_, i32>(
@@ -762,6 +808,33 @@ pub async fn execute_cross_currency_transfer(
     .bind(quote_id.to_string())
     .bind(actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): both legs ride the stream with the quote's
+    // disclosure — linked to each other for double-entry derivation.
+    outbox::record(
+        &mut *tx,
+        debit_id,
+        "cross-currency-transfer",
+        serde_json::json!({
+            "fx_quote_id": quote_id.to_string(),
+            "rate": rate.to_string(),
+            "spread": spread.to_string(),
+            "counterpart_movement_id": credit_id,
+        }),
+    )
+    .await?;
+    outbox::record(
+        &mut *tx,
+        credit_id,
+        "cross-currency-transfer",
+        serde_json::json!({
+            "fx_quote_id": quote_id.to_string(),
+            "rate": rate.to_string(),
+            "spread": spread.to_string(),
+            "counterpart_movement_id": debit_id,
+        }),
+    )
     .await?;
 
     // FR-901: who transferred, what, when.

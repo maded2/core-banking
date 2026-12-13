@@ -55,6 +55,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::accounts::{self, OpenAccountRequest};
+use crate::service::outbox;
 use crate::service::payments::{self, AddBeneficiaryRequest};
 
 async fn audit<'e, E>(
@@ -767,6 +768,18 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 .bind(actor)
                 .execute(&mut *tx)
                 .await?;
+                // WS 2.6 (TR-08): the carried opening rides the stream —
+                // its provenance goes with it.
+                outbox::record(
+                    &mut *tx,
+                    movement_id,
+                    "migration-opening",
+                    serde_json::json!({
+                        "source_account_id": source,
+                        "batch_id": batch_id.to_string(),
+                    }),
+                )
+                .await?;
             }
             sqlx::query("UPDATE migration_openings SET account_id = $2 WHERE id = $1")
                 .bind(row.id)
@@ -941,6 +954,17 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 ))
                 .bind(actor)
                 .execute(&mut *tx)
+                .await?;
+                // WS 2.6 (TR-08): the carried hold rides the stream.
+                outbox::record(
+                    &mut *tx,
+                    movement_id,
+                    "migration-hold",
+                    serde_json::json!({
+                        "source_account_id": source,
+                        "batch_id": batch_id.to_string(),
+                    }),
+                )
                 .await?;
                 sqlx::query(
                     "INSERT INTO hold_details (id, movement_id, account_id, kind, reason, \

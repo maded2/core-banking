@@ -24,6 +24,7 @@ use crate::service::authority;
 use crate::service::deposits;
 use crate::service::fraud;
 use crate::service::limits;
+use crate::service::outbox;
 use crate::service::tenancy;
 use crate::service::transfers;
 
@@ -726,6 +727,16 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .execute(&mut *tx)
     .await?;
 
+    // WS 2.6 (TR-08): the reservation rides the submitting transaction —
+    // linked to its payment.
+    outbox::record(
+        &mut *tx,
+        reservation_id,
+        "payment-reservation",
+        serde_json::json!({"payment_id": payment_id}),
+    )
+    .await?;
+
     // FR-901: who submitted, what, when — with the disclosed price.
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
@@ -1152,6 +1163,16 @@ pub async fn record_payment_return(
     .bind(&reference)
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): the return rides the stream — linked to the
+    // payment it comes back from.
+    outbox::record(
+        &mut *tx,
+        credit_id,
+        "payment-return",
+        serde_json::json!({"payment_id": req.payment_id}),
+    )
     .await?;
 
     // FR-402: the return is an event attached to the payment.

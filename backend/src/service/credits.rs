@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
 use rust_decimal::Decimal;
 use crate::service::deposits::{self, DepositRequest};
+use crate::service::outbox;
 use crate::service::tenancy;
 
 pub struct CreditRequest {
@@ -449,6 +450,16 @@ pub async fn resolve_suspense(
         .bind(format!("suspense {}", req.suspense_id))
         .bind(&req.actor)
         .execute(&mut *tx)
+        .await?;
+
+        // WS 2.6 (TR-08): the landing credit rides the stream — linked
+        // to the entry it resolves.
+        outbox::record(
+            &mut *tx,
+            mid,
+            "movement",
+            serde_json::json!({"suspense_id": req.suspense_id}),
+        )
         .await?;
         sqlx::query(
             "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \

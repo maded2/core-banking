@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::balance;
+use crate::service::outbox;
 
 // ---------------------------------------------------------------------------
 // FR-1006: the policies — effective-dated, append-only, disclosed
@@ -371,6 +372,10 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
     .bind(actor)
     .execute(&mut *tx)
     .await?;
+
+    // WS 2.6 (TR-08): the charge rides the stream in the same
+    // transaction as the movement.
+    outbox::record(&mut *tx, movement_id, "fee", serde_json::json!({})).await?;
     tx.commit().await?;
 
     Ok(ChargeOutcome::Charged(ChargedFee {
@@ -699,6 +704,16 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
     .bind(req.fee_movement_id)
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): the waiver rides the stream — linked to the fee
+    // it waives.
+    outbox::record(
+        &mut *tx,
+        waiver_id,
+        "fee-waiver",
+        serde_json::json!({"counterpart_movement_id": req.fee_movement_id}),
+    )
     .await?;
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \

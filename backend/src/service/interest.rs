@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::balance;
+use crate::service::outbox;
 
 pub struct AccrualRequest {
     pub account_id: Uuid,
@@ -646,6 +647,16 @@ async fn post_accrued(
         .bind(actor)
         .execute(&mut *tx)
         .await?;
+
+        // WS 2.6 (TR-08): the posting rides the stream — the withholding
+        // tax the GL books rides with it.
+        outbox::record(
+            &mut *tx,
+            mid,
+            "movement",
+            serde_json::json!({"withholding_tax": withholding.to_string()}),
+        )
+        .await?;
     }
 
     // The rail: one posting per (account, currency, period_end).
@@ -913,6 +924,16 @@ pub async fn reverse_posting(
     .bind(format!("reversal of posting {}", req.posting_id))
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): the reversal rides the stream — linked to the
+    // posting it pays back.
+    outbox::record(
+        &mut *tx,
+        movement_id,
+        "interest-reversal",
+        serde_json::json!({"reversed_posting_id": req.posting_id}),
+    )
     .await?;
 
     sqlx::query(

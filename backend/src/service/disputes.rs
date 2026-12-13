@@ -25,6 +25,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::service::outbox;
 
 // ---------------------------------------------------------------------------
 // Q-30: the clocks are configuration, never hard-coded
@@ -336,6 +337,16 @@ pub async fn issue_provisional_credit(pool: &PgPool, req: ProvisionalCreditReque
     .bind(format!("dispute {}", req.dispute_id))
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): the provisional credit rides the stream — linked
+    // to the dispute it answers.
+    outbox::record(
+        &mut *tx,
+        movement_id,
+        "movement",
+        serde_json::json!({"dispute_id": req.dispute_id}),
+    )
     .await?;
     sqlx::query(
         "INSERT INTO dispute_events (id, dispute_id, kind, actor, detail, movement_id) \
