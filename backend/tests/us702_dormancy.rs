@@ -92,6 +92,7 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str, on: &str)
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), ccy).unwrap(),
             channel: "opening".into(),
@@ -256,6 +257,7 @@ async fn dormancy_follows_the_disclosed_policy() {
     assert!(deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a,
             money: Money::new(d("25.00"), Currency::Gbp).unwrap(),
             channel: "branch".into(),
@@ -384,6 +386,7 @@ async fn credit_to_dormant_account_waits_in_suspense_and_resolves() {
     let outcome = credits::credit(
         &db.pool,
         CreditRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a,
             money: Money::new(d("75.00"), Currency::Gbp).unwrap(),
             channel: "scheme-credit".into(),
@@ -418,6 +421,7 @@ async fn credit_to_dormant_account_waits_in_suspense_and_resolves() {
     let outcome2 = credits::credit(
         &db.pool,
         CreditRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a,
             money: Money::new(d("40.00"), Currency::Gbp).unwrap(),
             channel: "scheme-credit".into(),

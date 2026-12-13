@@ -91,6 +91,7 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), ccy).unwrap(),
             channel: "opening".into(),
@@ -367,6 +368,7 @@ async fn limits_apply_across_channels() {
     let sub = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a,
             beneficiary_id: benef,
             currency: "GBP".into(),

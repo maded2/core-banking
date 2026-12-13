@@ -87,6 +87,7 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), ccy).unwrap(),
             channel: "opening".into(),
@@ -548,6 +549,7 @@ async fn movements_record_initiator_and_approver() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a,
             money: Money::new(d("1000.00"), Currency::Gbp).unwrap(),
             channel: "branch".into(),
@@ -621,6 +623,7 @@ async fn lifecycle_states_define_permitted_operations() {
     let dep = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: l,
             money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
             channel: "branch".into(),
@@ -659,6 +662,7 @@ async fn lifecycle_states_define_permitted_operations() {
     assert!(deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: l,
             money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
             channel: "branch".into(),
@@ -679,6 +683,7 @@ async fn lifecycle_states_define_permitted_operations() {
     assert!(deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: l,
             money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
             channel: "branch".into(),

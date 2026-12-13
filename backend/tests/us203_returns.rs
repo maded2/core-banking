@@ -69,6 +69,7 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d("1000.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),
@@ -126,6 +127,7 @@ async fn submitted_and_completed(db: &TestDb, account: Uuid, beneficiary: Uuid, 
     let sub = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),
@@ -269,6 +271,7 @@ async fn return_refunds_the_full_cost_and_balances_reconcile() {
         let sub = payments::submit_payment(
             &db.pool,
             SubmitPaymentRequest {
+                idempotency_key: Uuid::now_v7().to_string(),
                 account_id: account,
                 beneficiary_id: beneficiary,
                 currency: "GBP".into(),
@@ -398,6 +401,7 @@ async fn return_of_a_pending_payment_is_refused() {
     let sub = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),

@@ -131,6 +131,7 @@ async fn inbound_cny_credit_lands_in_the_one_cny_balance() {
     let outcome = credits::credit(
         &db.pool,
         CreditRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: cny("500.00"),
             channel: "scheme-credit".into(),
@@ -179,6 +180,7 @@ async fn statement_displays_cny_consistently() {
     deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: cny("250.00"),
             channel: "scheme-credit".into(),

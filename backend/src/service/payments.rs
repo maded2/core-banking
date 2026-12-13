@@ -24,6 +24,7 @@ use crate::service::authority;
 use crate::service::deposits;
 use crate::service::fraud;
 use crate::service::limits;
+use crate::service::tenancy;
 use crate::service::transfers;
 
 // ---------------------------------------------------------------------------
@@ -266,6 +267,9 @@ pub struct SubmitPaymentRequest {
     /// acceptance that turns refusal-before-submission into a
     /// post-funding payment that can still fail after submission.
     pub accept_post_funding: bool,
+    /// FR-411 / TR-14: the command's idempotency key, scoped to the
+    /// account's tenant — a replay returns the original submission.
+    pub idempotency_key: String,
     pub actor: String,
 }
 
@@ -285,6 +289,9 @@ pub struct PaymentSubmission {
     /// FR-805: fraud holds raised at submission — empty means the
     /// payment was not held. Each hold explains itself (FR-304).
     pub fraud_holds: Vec<Uuid>,
+    /// True when this call was a resubmission returning the original
+    /// submission (FR-411 / TR-14).
+    pub duplicated: bool,
 }
 
 pub(crate) async fn require_account_open(pool: &PgPool, account_id: Uuid) -> Result<()> {
@@ -399,7 +406,66 @@ pub(crate) async fn check_screening(
     Ok(())
 }
 
+/// FR-411 / TR-14: reconstruct the submission stored under an idempotency
+/// key — the replay returns the original record, marked as such.
+fn parse_submission(v: &serde_json::Value) -> Result<PaymentSubmission> {
+    let malformed = |field: &str| {
+        Error::validation(format!("stored payment result is malformed: {field}"))
+    };
+    let parse_uuid = |field: &str| {
+        v[field]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| malformed(field))
+    };
+    let fee_total: Decimal = v["fee_total"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| malformed("fee_total"))?;
+    let effective_cut_off: DateTime<Utc> = v["effective_cut_off"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .ok_or_else(|| malformed("effective_cut_off"))?;
+    let expected_value_date: NaiveDate = NaiveDate::parse_from_str(
+        v["expected_value_date"]
+            .as_str()
+            .ok_or_else(|| malformed("expected_value_date"))?,
+        "%Y-%m-%d",
+    )
+    .map_err(|_| malformed("expected_value_date"))?;
+    let mut fraud_holds = Vec::new();
+    if let Some(arr) = v["fraud_holds"].as_array() {
+        for h in arr {
+            fraud_holds.push(
+                h.as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or_else(|| malformed("fraud_holds"))?,
+            );
+        }
+    }
+    Ok(PaymentSubmission {
+        payment_id: parse_uuid("payment_id")?,
+        status: v["status"].as_str().unwrap_or("pending").to_string(),
+        fee_total,
+        effective_cut_off,
+        expected_value_date,
+        reservation_movement_id: parse_uuid("reservation_movement_id")?,
+        fraud_holds,
+        duplicated: true,
+    })
+}
+
 pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<PaymentSubmission> {
+    // FR-411 / TR-14: a replayed submission returns the original outcome —
+    // the reservation is made once, never twice, and the replay never
+    // re-asks authority, limits or screening.
+    let tenant = tenancy::tenant_of_account(pool, req.account_id).await?;
+    if let Some(stored) =
+        tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
+    {
+        return parse_submission(&stored);
+    }
     require_account_open(pool, req.account_id).await?;
     // FR-104 / FR-105: authority at the moment of action.
     authority::require_initiate(
@@ -607,6 +673,26 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         );
     }
 
+    // FR-411 / TR-14: record the outcome against the tenant-scoped
+    // idempotency key, in the same transaction as the payment and its
+    // reservation — a committed submission can never be replayed.
+    tenancy::record_operation(
+        &mut *tx,
+        &tenant,
+        &req.idempotency_key,
+        "payment",
+        serde_json::json!({
+            "payment_id": payment_id.to_string(),
+            "status": "pending",
+            "fee_total": fees.to_string(),
+            "effective_cut_off": cut_off.to_rfc3339(),
+            "expected_value_date": expected_value_date.to_string(),
+            "reservation_movement_id": reservation_id.to_string(),
+            "fraud_holds": fraud_holds.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
+        }),
+    )
+    .await?;
+
     tx.commit().await?;
 
     Ok(PaymentSubmission {
@@ -617,6 +703,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         expected_value_date,
         reservation_movement_id: reservation_id,
         fraud_holds,
+        duplicated: false,
     })
 }
 
@@ -1360,6 +1447,9 @@ pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<Schedu
                     reference: row.try_get("reference")?,
                     instant_requested: false,
                     accept_post_funding: false,
+                    // TR-14: the run date makes the key deterministic — a
+                    // schedule re-run for the same date never pays twice.
+                    idempotency_key: format!("schedule-payment-{schedule_id}-{run_date}"),
                     actor: "schedule-engine".into(),
                 },
             )

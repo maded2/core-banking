@@ -85,6 +85,7 @@ async fn trail_reproduces_the_complete_population_of_changes() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("100.00"),
             channel: "cash".into(),
@@ -187,6 +188,7 @@ async fn trail_filters_to_a_period() {
     deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("10.00"),
             channel: "cash".into(),
@@ -241,6 +243,7 @@ async fn the_database_refuses_edits_and_deletions_of_money_records() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("100.00"),
             channel: "cash".into(),
@@ -305,6 +308,7 @@ async fn a_correction_is_a_new_record_leaving_the_original_untouched() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("80.00"),
             channel: "cash".into(),
@@ -381,6 +385,7 @@ async fn every_refusal_carries_an_actionable_reason() {
     let err = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("10.00"),
             channel: "cash".into(),

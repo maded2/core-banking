@@ -66,6 +66,7 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d("1000.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),
@@ -389,6 +390,7 @@ async fn aged_pending_payments_are_visible_and_completed_ones_are_not() {
     let sub = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),

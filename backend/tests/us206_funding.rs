@@ -63,6 +63,7 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d("1000.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),
@@ -119,6 +120,7 @@ async fn submit(db: &TestDb, account: Uuid, beneficiary: Uuid, post_funding: boo
     payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),
@@ -146,6 +148,7 @@ async fn unconfirmed_funding_route_refuses_before_submission() {
     let err = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),
@@ -237,6 +240,7 @@ async fn confirmed_route_with_shortfall_refuses_before_submission() {
     let err = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),

@@ -64,6 +64,7 @@ async fn setup(db: &TestDb) -> Uuid {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: corebank_backend::money::Money::new(d("1000.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),
@@ -163,6 +164,7 @@ async fn executing_the_quote_moves_money_exactly_as_disclosed() {
     let result = conversion::execute_conversion(
         &db.pool,
         ExecuteRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             quote_id: quote.id,
             actor: "customer-app".into(),
         },
@@ -206,6 +208,7 @@ async fn expired_quote_is_refused_at_execution_with_a_reason() {
     let err = conversion::execute_conversion(
         &db.pool,
         ExecuteRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             quote_id: quote.id,
             actor: "customer-app".into(),
         },
@@ -256,6 +259,7 @@ async fn jpy_conversion_rounds_to_zero_decimals() {
     conversion::execute_conversion(
         &db.pool,
         ExecuteRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             quote_id: quote.id,
             actor: "customer-app".into(),
         },
@@ -351,6 +355,7 @@ async fn conversion_is_audited() {
     conversion::execute_conversion(
         &db.pool,
         ExecuteRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             quote_id: quote.id,
             actor: "customer-app-9".into(),
         },

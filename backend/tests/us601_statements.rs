@@ -97,6 +97,7 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) -> Uuid {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), ccy).unwrap(),
             channel: "opening".into(),
@@ -249,6 +250,7 @@ async fn statement_discloses_fees_and_tax_withheld() {
     payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: benef,
             currency: "GBP".into(),

@@ -77,6 +77,7 @@ async fn deposit_records_channel_counterparty_and_value_date() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("100.00"),
             channel: "branch-cash".into(),
@@ -114,6 +115,7 @@ async fn clearing_makes_the_deposit_available() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("250.50"),
             channel: "scheme-credit".into(),
@@ -157,6 +159,7 @@ async fn hold_reduces_availability_and_release_restores_it() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("500.00"),
             channel: "cheque".into(),
@@ -204,6 +207,7 @@ async fn reversal_is_a_linked_movement_not_an_edit() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("300.00"),
             channel: "scheme-credit".into(),
@@ -268,6 +272,7 @@ async fn reversal_beyond_available_balance_discloses_a_debt() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("100.00"),
             channel: "scheme-credit".into(),
@@ -322,6 +327,7 @@ async fn deposit_to_a_closed_account_is_refused_with_a_reason() {
     let err = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("50.00"),
             channel: "branch-cash".into(),
@@ -349,6 +355,7 @@ async fn source_of_funds_is_recorded_when_required() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp("9000.00"),
             channel: "branch-cash".into(),
@@ -386,6 +393,7 @@ async fn movements_reconcile_to_the_booked_balance() {
 
     // 100 received, not cleared.
     deposits::deposit(&db.pool, DepositRequest {
+        idempotency_key: Uuid::now_v7().to_string(),
         account_id: account, money: gbp("100.00"), channel: "cash".into(),
         counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
         source_of_funds: None, actor: "t".into(),
@@ -393,6 +401,7 @@ async fn movements_reconcile_to_the_booked_balance() {
 
     // 200 cleared then held.
     let m2 = deposits::deposit(&db.pool, DepositRequest {
+        idempotency_key: Uuid::now_v7().to_string(),
         account_id: account, money: gbp("200.00"), channel: "cheque".into(),
         counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
         source_of_funds: None, actor: "t".into(),
@@ -402,6 +411,7 @@ async fn movements_reconcile_to_the_booked_balance() {
 
     // 50 cleared, then fully reversed.
     let m3 = deposits::deposit(&db.pool, DepositRequest {
+        idempotency_key: Uuid::now_v7().to_string(),
         account_id: account, money: gbp("50.00"), channel: "cash".into(),
         counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
         source_of_funds: None, actor: "t".into(),
@@ -446,6 +456,7 @@ async fn deposits_are_audited_with_actor() {
     let account = open_current(&db, &["GBP"]).await;
 
     let m = deposits::deposit(&db.pool, DepositRequest {
+        idempotency_key: Uuid::now_v7().to_string(),
         account_id: account, money: gbp("10.00"), channel: "cash".into(),
         counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
         source_of_funds: None, actor: "teller-42".into(),

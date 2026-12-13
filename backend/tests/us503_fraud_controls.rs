@@ -94,6 +94,7 @@ async fn setup_account(db: &TestDb) -> Uuid {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d("10000.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),
@@ -114,6 +115,7 @@ async fn fund_more(db: &TestDb, account: Uuid, amount: &str) -> Uuid {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), Currency::Gbp).unwrap(),
             channel: "opening".into(),
@@ -150,6 +152,7 @@ async fn submit(db: &TestDb, account: Uuid, benef: Uuid, amount: &str) -> paymen
     payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: benef,
             currency: "GBP".into(),
@@ -256,6 +259,7 @@ async fn try_deposit(db: &TestDb, account: Uuid) -> Result<(), Error> {
     deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d("10.00"), Currency::Gbp).unwrap(),
             channel: "branch".into(),
@@ -404,6 +408,7 @@ async fn screening_override_leaves_the_hard_stop() {
     let err = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: benef,
             currency: "GBP".into(),
@@ -442,6 +447,7 @@ async fn screening_override_leaves_the_hard_stop() {
     let err = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: benef,
             currency: "GBP".into(),
@@ -472,6 +478,7 @@ async fn screening_override_leaves_the_hard_stop() {
     assert!(payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: benef,
             currency: "GBP".into(),

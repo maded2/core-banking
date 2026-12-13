@@ -70,6 +70,7 @@ async fn deposit_cleared(db: &TestDb, account: Uuid, m: Money, on: &str) -> Uuid
     let mv = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: m,
             channel: "scheme-credit".into(),
@@ -160,6 +161,7 @@ async fn deposit_in_a_currency_the_product_does_not_offer_is_refused() {
     let err = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: money(Currency::Eur, "10.00"),
             channel: "scheme-credit".into(),

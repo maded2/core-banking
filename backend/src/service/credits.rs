@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::money::Money;
 use rust_decimal::Decimal;
 use crate::service::deposits::{self, DepositRequest};
+use crate::service::tenancy;
 
 pub struct CreditRequest {
     pub account_id: Uuid,
@@ -29,6 +30,9 @@ pub struct CreditRequest {
     pub value_date: chrono::NaiveDate,
     pub booking_date: chrono::NaiveDate,
     pub reference: Option<String>,
+    /// FR-411 / TR-14: the command's idempotency key, scoped to the
+    /// account's tenant — a replay returns the original outcome.
+    pub idempotency_key: String,
     pub actor: String,
 }
 
@@ -54,7 +58,7 @@ pub enum CreditOutcome {
 pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> {
     // Account + product context.
     let row = sqlx::query(
-        "SELECT a.status, p.eligible_currencies, p.fee_schedule \
+        "SELECT a.status, p.eligible_currencies, p.fee_schedule, p.tenant_key \
          FROM accounts a JOIN products p ON p.id = a.product_id \
          WHERE a.id = $1",
     )
@@ -66,13 +70,23 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
     let status: String = row.try_get("status")?;
     let eligible: Vec<String> = row.try_get("eligible_currencies")?;
     let fee_schedule: serde_json::Value = row.try_get("fee_schedule")?;
+    let tenant: String = row.try_get("tenant_key")?;
+
+    // FR-411 / TR-14: a replayed credit returns the original outcome —
+    // the credit applied once, or the suspense entry exists once; the
+    // replay never re-parks value and never re-asks the lifecycle.
+    if let Some(stored) =
+        tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
+    {
+        return parse_outcome(&stored);
+    }
 
     let is_eligible = eligible.iter().any(|c| c == req.money.currency.code());
 
     // FR-312: a non-open account does not take credits — eligible money
     // waits in suspense with the reason stated, never forced in.
     if status != "open" {
-        return suspend(
+        let outcome = suspend(
             pool,
             &req,
             format!(
@@ -81,13 +95,15 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
             ),
             &req.actor,
         )
-        .await;
+        .await?;
+        store_outcome(pool, &tenant, &req.idempotency_key, &outcome).await?;
+        return Ok(outcome);
     }
 
     // FR-207b: a currency the product does not offer is never converted
     // and never defaulted — it waits in suspense in its own currency.
     if !is_eligible {
-        return suspend(
+        let outcome = suspend(
             pool,
             &req,
             format!(
@@ -98,7 +114,9 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
             ),
             &req.actor,
         )
-        .await;
+        .await?;
+        store_outcome(pool, &tenant, &req.idempotency_key, &outcome).await?;
+        return Ok(outcome);
     }
 
     // DR-04 / FR-207b: eligible credit — the balance exists or is created
@@ -154,6 +172,9 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
             value_date: req.value_date,
             booking_date: req.booking_date,
             source_of_funds: None,
+            // TR-14: the child key is derived from the credit's — the
+            // credit's own rail gates re-entry, so this never collides.
+            idempotency_key: format!("{}:deposit", req.idempotency_key),
             actor: req.actor.clone(),
         },
     )
@@ -169,11 +190,17 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
         format!("existing balance — fee treatment per product terms: {fee_schedule}")
     };
 
-    Ok(CreditOutcome::Applied {
+    let outcome = CreditOutcome::Applied {
         movement_id: movement.id,
         balance_created,
         fee_treatment,
-    })
+    };
+    // FR-411 / TR-14: record the outcome against the tenant-scoped
+    // idempotency key. The applied path spans the deposit transaction;
+    // the record follows it — a crash in between replays through the
+    // deposit's derived-key rail and re-records here.
+    store_outcome(pool, &tenant, &req.idempotency_key, &outcome).await?;
+    Ok(outcome)
 }
 
 /// Park value in suspense with a stated reason (FR-306, FR-312) and record
@@ -221,6 +248,70 @@ async fn suspend(
         suspense_id,
         reason,
     })
+}
+
+/// FR-411 / TR-14: reconstruct the stored outcome of a replayed credit.
+fn parse_outcome(v: &serde_json::Value) -> Result<CreditOutcome> {
+    let malformed = |field: &str| {
+        Error::validation(format!("stored credit result is malformed: {field}"))
+    };
+    match v["kind"].as_str() {
+        Some("applied") => Ok(CreditOutcome::Applied {
+            movement_id: v["movement_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| malformed("movement_id"))?,
+            balance_created: v["balance_created"]
+                .as_bool()
+                .ok_or_else(|| malformed("balance_created"))?,
+            fee_treatment: v["fee_treatment"]
+                .as_str()
+                .ok_or_else(|| malformed("fee_treatment"))?
+                .to_string(),
+        }),
+        Some("suspended") => Ok(CreditOutcome::Suspended {
+            suspense_id: v["suspense_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| malformed("suspense_id"))?,
+            reason: v["reason"]
+                .as_str()
+                .ok_or_else(|| malformed("reason"))?
+                .to_string(),
+        }),
+        _ => Err(malformed("kind")),
+    }
+}
+
+/// FR-411 / TR-14: record the credit's outcome against its tenant-scoped
+/// idempotency key.
+async fn store_outcome(
+    pool: &PgPool,
+    tenant: &str,
+    key: &str,
+    outcome: &CreditOutcome,
+) -> Result<()> {
+    let v = match outcome {
+        CreditOutcome::Applied {
+            movement_id,
+            balance_created,
+            fee_treatment,
+        } => serde_json::json!({
+            "kind": "applied",
+            "movement_id": movement_id.to_string(),
+            "balance_created": balance_created,
+            "fee_treatment": fee_treatment,
+        }),
+        CreditOutcome::Suspended {
+            suspense_id,
+            reason,
+        } => serde_json::json!({
+            "kind": "suspended",
+            "suspense_id": suspense_id.to_string(),
+            "reason": reason,
+        }),
+    };
+    tenancy::record_operation(pool, tenant, key, "credit", v).await
 }
 
 // ---------------------------------------------------------------------------

@@ -72,6 +72,7 @@ async fn setup_funded_account(db: &TestDb) -> (Uuid, Uuid) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d("1000.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),
@@ -262,6 +263,7 @@ async fn screening_refusals_distinguish_their_origins() {
         payments::submit_payment(
             &db.pool,
             SubmitPaymentRequest {
+                idempotency_key: Uuid::now_v7().to_string(),
                 account_id: account,
                 beneficiary_id: beneficiary,
                 currency: "GBP".into(),
@@ -348,6 +350,7 @@ async fn submission_reserves_capacity_and_returns_a_pending_handle() {
     let sub = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),
@@ -408,6 +411,7 @@ async fn submission_beyond_available_balance_is_refused_and_reserves_nothing() {
     let err = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),
@@ -449,6 +453,7 @@ async fn submission_is_audited() {
     let sub = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             beneficiary_id: beneficiary,
             currency: "GBP".into(),

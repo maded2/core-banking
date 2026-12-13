@@ -24,6 +24,7 @@ use crate::service::balance;
 use crate::service::deposits;
 use crate::service::limits;
 use crate::service::payments;
+use crate::service::tenancy;
 
 /// FR-509: the reversal condition, stated with the transfer itself —
 /// before the customer relies on it, not after something goes wrong.
@@ -56,12 +57,20 @@ pub struct TransferResult {
     pub reversal_policy: String,
 }
 
-/// FR-411: look up a previously executed command by its idempotency key.
-async fn find_original(pool: &PgPool, key: &str) -> Result<Option<TransferResult>> {
-    let row = sqlx::query("SELECT result FROM operations WHERE idempotency_key = $1")
-        .bind(key)
-        .fetch_optional(pool)
-        .await?;
+/// FR-411 / TR-14: look up a previously executed command by its
+/// tenant-scoped idempotency key.
+async fn find_original(
+    pool: &PgPool,
+    tenant_key: &str,
+    key: &str,
+) -> Result<Option<TransferResult>> {
+    let row = sqlx::query(
+        "SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2",
+    )
+    .bind(tenant_key)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -170,10 +179,11 @@ async fn classify_ownership(
 }
 
 pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferResult> {
-    // FR-411: a duplicate resubmission returns the original outcome — a
-    // committed command is past the point of irrevocability (FR-105), so
-    // the replay never re-asks authority.
-    if let Some(original) = find_original(pool, &req.idempotency_key).await? {
+    // FR-411 / TR-14: a duplicate resubmission within the tenant returns
+    // the original outcome — a committed command is past the point of
+    // irrevocability (FR-105), so the replay never re-asks authority.
+    let tenant = tenancy::tenant_of_account(pool, req.from_account).await?;
+    if let Some(original) = find_original(pool, &tenant, &req.idempotency_key).await? {
         return Ok(original);
     }
 
@@ -231,8 +241,11 @@ pub(crate) async fn transfer_inner(
     req: TransferRequest,
     approved_by: Option<&str>,
 ) -> Result<TransferResult> {
-    // FR-411: duplicate resubmission returns the original outcome.
-    if let Some(original) = find_original(pool, &req.idempotency_key).await? {
+    // FR-411 / TR-14: a duplicate resubmission within the tenant returns
+    // the original outcome — the approval rail's replay takes the same
+    // rail as the direct path.
+    let tenant = tenancy::tenant_of_account(pool, req.from_account).await?;
+    if let Some(original) = find_original(pool, &tenant, &req.idempotency_key).await? {
         return Ok(original);
     }
 
@@ -332,18 +345,19 @@ pub(crate) async fn transfer_inner(
     .execute(&mut *tx)
     .await?;
 
-    // FR-411: record the outcome against the idempotency key, in the same
-    // transaction — a committed transfer can never be replayed.
-    sqlx::query(
-        "INSERT INTO operations (idempotency_key, kind, result) \
-         VALUES ($1, 'transfer', $2)",
+    // FR-411 / TR-14: record the outcome against the tenant-scoped
+    // idempotency key, in the same transaction — a committed transfer can
+    // never be replayed.
+    tenancy::record_operation(
+        &mut *tx,
+        &tenant,
+        &req.idempotency_key,
+        "transfer",
+        serde_json::json!({
+            "debit_movement_id": debit_id.to_string(),
+            "credit_movement_id": credit_id.to_string(),
+        }),
     )
-    .bind(&req.idempotency_key)
-    .bind(serde_json::json!({
-        "debit_movement_id": debit_id.to_string(),
-        "credit_movement_id": credit_id.to_string(),
-    }))
-    .execute(&mut *tx)
     .await?;
 
     // FR-901: who moved money, what, when.

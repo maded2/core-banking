@@ -394,6 +394,7 @@ async fn no_change_is_retroactive() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d("36500.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),

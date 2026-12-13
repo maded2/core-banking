@@ -22,6 +22,70 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
+// ---------------------------------------------------------------------------
+// TR-14: the tenant-scoped idempotency rail — where a command's stored
+// outcome lives, and how it gets there
+// ---------------------------------------------------------------------------
+
+/// FR-1008 / TR-14: the tenant an account's commands are scoped to — the
+/// tenant its idempotency keys live in.
+pub async fn tenant_of_account(pool: &PgPool, account_id: Uuid) -> Result<String> {
+    sqlx::query_scalar(
+        "SELECT p.tenant_key FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("account {account_id}")))
+}
+
+/// FR-411: read back the stored outcome of a previously executed command,
+/// scoped to the tenant the key lives in.
+pub async fn operation_result(
+    pool: &PgPool,
+    tenant_key: &str,
+    idempotency_key: &str,
+) -> Result<Option<serde_json::Value>> {
+    let row = sqlx::query(
+        "SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2",
+    )
+    .bind(tenant_key)
+    .bind(idempotency_key)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some(r) => Ok(Some(r.try_get("result")?)),
+        None => Ok(None),
+    }
+}
+
+/// FR-411: record a command's outcome against its tenant-scoped idempotency
+/// key — inside the same transaction as the money wherever the command has
+/// one, so a committed command can never be replayed.
+pub async fn record_operation<'e, E>(
+    exec: E,
+    tenant_key: &str,
+    idempotency_key: &str,
+    kind: &str,
+    result: serde_json::Value,
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query(
+        "INSERT INTO operations (tenant_key, idempotency_key, kind, result) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(tenant_key)
+    .bind(idempotency_key)
+    .bind(kind)
+    .bind(result)
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
 async fn audit(
     pool: &PgPool,
     actor: &str,

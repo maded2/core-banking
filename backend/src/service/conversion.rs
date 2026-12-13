@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::balance;
 use crate::service::deposits;
+use crate::service::tenancy;
 
 pub struct QuoteRequest {
     pub account_id: Uuid,
@@ -51,6 +52,9 @@ pub struct Quote {
 
 pub struct ExecuteRequest {
     pub quote_id: Uuid,
+    /// FR-411 / TR-14: the command's idempotency key, scoped to the
+    /// quote account's tenant — a replay returns the original outcome.
+    pub idempotency_key: String,
     pub actor: String,
 }
 
@@ -60,6 +64,9 @@ pub struct ConversionResult {
     pub credit_movement_id: Uuid,
     pub amount_from: Decimal,
     pub amount_to: Decimal,
+    /// True when this call was a resubmission returning the original
+    /// outcome (FR-411 / TR-14).
+    pub duplicated: bool,
 }
 
 /// Quote a conversion: disclose everything (FR-205), commit nothing.
@@ -159,6 +166,36 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     let amount_to: Decimal = row.try_get("amount_to")?;
     let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
     let status: String = row.try_get("status")?;
+
+    // FR-411 / TR-14: a replayed execution returns the original outcome —
+    // the quote is executed once; the replay never re-claims it.
+    let tenant = tenancy::tenant_of_account(pool, account_id).await?;
+    if let Some(stored) =
+        tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
+    {
+        let malformed = |field: &str| {
+            Error::validation(format!("stored conversion result is malformed: {field}"))
+        };
+        let parse_uuid = |field: &str| {
+            stored[field]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| malformed(field))
+        };
+        let parse_amount = |field: &str| {
+            stored[field]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| malformed(field))
+        };
+        return Ok(ConversionResult {
+            debit_movement_id: parse_uuid("debit_movement_id")?,
+            credit_movement_id: parse_uuid("credit_movement_id")?,
+            amount_from: parse_amount("amount_from")?,
+            amount_to: parse_amount("amount_to")?,
+            duplicated: true,
+        });
+    }
 
     if status != "open" {
         return Err(Error::refused(format!(
@@ -287,6 +324,23 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .execute(&mut *tx)
     .await?;
 
+    // FR-411 / TR-14: record the outcome against the tenant-scoped
+    // idempotency key, in the same transaction as the claim, the legs and
+    // the record — a committed conversion can never be replayed.
+    tenancy::record_operation(
+        &mut *tx,
+        &tenant,
+        &req.idempotency_key,
+        "conversion",
+        serde_json::json!({
+            "debit_movement_id": debit_id.to_string(),
+            "credit_movement_id": credit_id.to_string(),
+            "amount_from": amount_from.to_string(),
+            "amount_to": amount_to.to_string(),
+        }),
+    )
+    .await?;
+
     tx.commit().await?;
 
     Ok(ConversionResult {
@@ -294,6 +348,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
         credit_movement_id: credit_id,
         amount_from,
         amount_to,
+        duplicated: false,
     })
 }
 

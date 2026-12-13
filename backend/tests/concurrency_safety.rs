@@ -98,6 +98,7 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), ccy).unwrap(),
             channel: "opening".into(),
@@ -231,7 +232,7 @@ async fn parallel_fx_quote_executions_convert_once() {
             }
             conversion::execute_conversion(
                 &pool,
-                ExecuteRequest { quote_id: quote.id, actor: actor.into() },
+                ExecuteRequest { idempotency_key: Uuid::now_v7().to_string(), quote_id: quote.id, actor: actor.into() },
             )
             .await
         })
@@ -341,6 +342,7 @@ async fn parallel_claim_payouts_pay_once() {
     let payment = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a,
             beneficiary_id: benef,
             currency: "GBP".into(),

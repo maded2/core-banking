@@ -66,6 +66,7 @@ async fn deposit(db: &TestDb, account: Uuid, amount: &str, value: &str, booking:
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: gbp(amount),
             channel: "cash".into(),

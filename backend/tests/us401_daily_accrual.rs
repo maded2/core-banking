@@ -76,6 +76,7 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str, value: &s
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), ccy).unwrap(),
             channel: "opening".into(),

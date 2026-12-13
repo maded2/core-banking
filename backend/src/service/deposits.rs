@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::service::authority;
 use crate::service::balance;
 use crate::service::fraud;
+use crate::service::tenancy;
 use crate::model::{Direction, Movement, MovementStatus};
 use crate::money::{Currency, Money};
 
@@ -31,6 +32,9 @@ pub struct DepositRequest {
     pub value_date: NaiveDate,
     pub booking_date: NaiveDate,
     pub source_of_funds: Option<String>,
+    /// FR-411 / TR-14: the command's idempotency key, scoped to the
+    /// account's tenant — a replay returns the original movement.
+    pub idempotency_key: String,
     pub actor: String,
 }
 
@@ -92,7 +96,7 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     // FR-307: refusals carry a plain-language reason. A closed (or
     // non-open) account accepts nothing.
     let row = sqlx::query(
-        "SELECT a.status, p.eligible_currencies \
+        "SELECT a.status, p.eligible_currencies, p.tenant_key \
          FROM accounts a JOIN products p ON p.id = a.product_id \
          WHERE a.id = $1",
     )
@@ -102,6 +106,25 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
     let status: String = row.try_get("status")?;
     let eligible: Vec<String> = row.try_get("eligible_currencies")?;
+    let tenant: String = row.try_get("tenant_key")?;
+
+    // FR-411 / TR-14: a replayed deposit returns the original movement —
+    // money that has moved never moves twice, and the replay never
+    // re-asks the lifecycle (the command is past irrevocability).
+    if let Some(stored) =
+        tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
+    {
+        let movement_id: Uuid = stored["movement_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| Error::validation("stored deposit result is malformed"))?;
+        let row = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
+            .bind(movement_id)
+            .fetch_one(pool)
+            .await?;
+        return fetch_movement(&row);
+    }
+
     // FR-107: the lifecycle matrix decides — a dormant account still
     // accepts inbound value; frozen and closed accept nothing.
     authority::check_lifecycle(&status, authority::Operation::Inbound, "account")?;
@@ -154,6 +177,18 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
         "value_date": req.value_date.to_string(),
     }))
     .execute(&mut *tx)
+    .await?;
+
+    // FR-411 / TR-14: record the outcome against the tenant-scoped
+    // idempotency key, in the same transaction as the movement — a
+    // committed deposit can never be replayed.
+    tenancy::record_operation(
+        &mut *tx,
+        &tenant,
+        &req.idempotency_key,
+        "deposit",
+        serde_json::json!({ "movement_id": movement_id.to_string() }),
+    )
     .await?;
 
     tx.commit().await?;

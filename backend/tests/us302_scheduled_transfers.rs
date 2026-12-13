@@ -72,6 +72,7 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid, Uuid) {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: accounts[0],
             money: Money::new(d("1000.00"), Currency::Gbp).unwrap(),
             channel: "opening".into(),

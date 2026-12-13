@@ -242,12 +242,15 @@ CREATE TABLE IF NOT EXISTS movements (
 );
 
 CREATE TABLE IF NOT EXISTS operations (
-    -- FR-411: every command carries an idempotency key; a duplicate returns
-    -- the original outcome and moves no money.
-    idempotency_key TEXT PRIMARY KEY,
+    -- FR-411 / TR-14: every command carries a tenant-scoped idempotency
+    -- key; a duplicate within the tenant returns the original outcome and
+    -- moves no money. The same key under two tenants is two commands.
+    tenant_key      TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
     kind            TEXT NOT NULL,
     result          JSONB NOT NULL,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_key, idempotency_key)
 );
 
 -- ---------------------------------------------------------------------------

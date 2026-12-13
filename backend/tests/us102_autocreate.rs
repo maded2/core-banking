@@ -86,6 +86,7 @@ async fn widen_eligibility(db: &TestDb, currency: &str) {
 
 fn credit_req(account: Uuid, m: Money) -> CreditRequest {
     CreditRequest {
+        idempotency_key: Uuid::now_v7().to_string(),
         account_id: account,
         money: m,
         channel: "scheme-credit".into(),

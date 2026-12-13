@@ -118,6 +118,7 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str, on: &str)
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: account,
             money: Money::new(d(amount), ccy).unwrap(),
             channel: "opening".into(),
@@ -230,6 +231,7 @@ async fn currency_eligibility_is_per_tenant_product() {
     let err = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a1,
             money: Money::new(d("50.00"), Currency::Eur).unwrap(),
             channel: "branch".into(),
@@ -249,6 +251,7 @@ async fn currency_eligibility_is_per_tenant_product() {
     let m = deposits::deposit(
         &db.pool,
         DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
             account_id: a2,
             money: Money::new(d("50.00"), Currency::Eur).unwrap(),
             channel: "branch".into(),
