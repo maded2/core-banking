@@ -15,7 +15,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::money::Money;
+use crate::money::{Currency, Money};
 use rust_decimal::Decimal;
 use crate::service::deposits::{self, DepositRequest};
 use crate::service::tenancy;
@@ -402,6 +402,37 @@ pub async fn resolve_suspense(
     }
     let movement_id;
     if req.apply {
+        // WS 2.4 / FR-204: re-verify eligibility at application — the
+        // product may have changed since the credit was suspended, and
+        // money never lands where it is not offered (FR-312).
+        let eligible: Vec<String> = sqlx::query_scalar(
+            "SELECT p.eligible_currencies FROM accounts a \
+             JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+        )
+        .bind(account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !eligible.iter().any(|c| c == currency.as_str()) {
+            return Err(Error::refused(format!(
+                "{} is not offered by this account's product; the suspended credit \
+                 cannot be applied (FR-204, FR-312)",
+                currency
+            )));
+        }
+        // WS 2.4 / DR-04: ensure the landing balance exists before the
+        // credit lands — auto-created when eligible but the row is missing.
+        let ccy = Currency::parse(&currency)?;
+        sqlx::query(
+            "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+             VALUES ($1, $2, 'auto_created', $3, $4) \
+             ON CONFLICT (account_id, currency) DO NOTHING",
+        )
+        .bind(account_id)
+        .bind(&currency)
+        .bind(req.on_date)
+        .bind(crate::service::accounts::market_marker(ccy))
+        .execute(&mut *tx)
+        .await?;
         let mid = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO movements (id, account_id, currency, amount, direction, \

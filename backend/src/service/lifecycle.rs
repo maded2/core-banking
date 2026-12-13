@@ -598,11 +598,18 @@ pub async fn scan_dormancy(
         let opened_on: NaiveDate = acct.try_get("opened_on")?;
         let dormant_since: Option<NaiveDate> = acct.try_get("dormant_since")?;
 
-        // Account-level last activity: any currency, any movement
-        // (FR-1005 — dormancy is account-level even where activity
-        // exists in only one currency).
+        // Account-level last activity: customer-initiated, non-failed
+        // movements only (FR-1005 — dormancy is account-level even where
+        // activity exists in only one currency). System postings (fees,
+        // interest) and failed/cancelled movements are not customer
+        // activity — they never hold an account open (WS 2.4).
         let last_activity: Option<NaiveDate> = sqlx::query_scalar(
-            "SELECT max(value_date) FROM movements WHERE account_id = $1",
+            "SELECT max(value_date) FROM movements \
+             WHERE account_id = $1 \
+               AND (channel IS NULL OR channel NOT IN \
+                    ('fee', 'fee-waiver', 'interest-capitalisation', \
+                     'interest-settlement', 'interest-reversal')) \
+               AND status NOT IN ('failed', 'cancelled')",
         )
         .bind(id)
         .fetch_one(pool)
