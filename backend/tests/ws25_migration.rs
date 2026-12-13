@@ -333,3 +333,97 @@ async fn staging_refuses_products_the_batch_tenant_does_not_offer() {
     .to_string();
     assert!(err.contains("tenant"), "the refusal names the scoping: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// DR-14 (WS 2.5 item 3): a zero opening carries no movement — the balance
+// row opened at account opening IS the zero, matching open_account.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn zero_opening_carries_the_balance_row_and_no_movement() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    let owner = Uuid::now_v7();
+    let batch = receive(&db, "platform", "Legacy Bank", "2026-01-31").await;
+    stage_opening(&db, batch, "src-1", "CURRENT", owner, "GBP", "0.00").await;
+    migration::declare_migration_exception(
+        &db.pool,
+        batch,
+        "control_totals",
+        "the source supplied no control totals",
+        "migration-lead",
+    )
+    .await
+    .unwrap();
+
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
+    assert_eq!(result.openings_committed, 1, "the zero opening is still committed");
+    let account_id = committed_account(&db, batch, "src-1").await;
+    let movements: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM movements \
+         WHERE account_id = $1 AND channel = 'migration-opening'",
+    )
+    .bind(account_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(movements, 0, "a zero opening creates no movement");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM balances \
+         WHERE account_id = $1 AND currency = 'GBP'",
+    )
+    .bind(account_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "the balance row stands, as at any opening");
+}
+
+// ---------------------------------------------------------------------------
+// DR-14 (WS 2.5 item 3): a negative opening is representable — a debit of
+// the absolute figure, so the debt stays on the ledger's own terms.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn negative_opening_is_a_debit_of_the_absolute_figure() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    let owner = Uuid::now_v7();
+    let batch = receive(&db, "platform", "Legacy Bank", "2026-01-31").await;
+    stage_opening(&db, batch, "src-1", "CURRENT", owner, "GBP", "-100.00").await;
+    migration::declare_migration_exception(
+        &db.pool,
+        batch,
+        "control_totals",
+        "the source supplied no control totals",
+        "migration-lead",
+    )
+    .await
+    .unwrap();
+
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
+    let account_id = committed_account(&db, batch, "src-1").await;
+    let (direction, amount): (String, Decimal) = sqlx::query_as(
+        "SELECT direction, amount FROM movements \
+         WHERE account_id = $1 AND channel = 'migration-opening'",
+    )
+    .bind(account_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(direction, "debit", "DR-14: a negative opening is a debit");
+    assert_eq!(amount, d("100.00"), "the absolute figure");
+    let booked: Decimal = sqlx::query_scalar(
+        "SELECT coalesce(sum(CASE WHEN direction = 'credit' THEN amount \
+         ELSE -amount END), 0) \
+         FROM movements WHERE account_id = $1 AND currency = 'GBP' \
+           AND status NOT IN ('failed', 'cancelled')",
+    )
+    .bind(account_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(booked, d("-100.00"), "the negative balance is representable");
+}

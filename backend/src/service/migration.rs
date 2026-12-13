@@ -723,28 +723,40 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         for row in rows {
             // FR-1102 / FR-1105: the balance carried separately, on the
             // exact imported date, in the ledger's own movements.
-            let movement_id = Uuid::now_v7();
-            sqlx::query(
-                "INSERT INTO movements (id, account_id, currency, amount, direction, \
-                 value_date, booking_date, status, channel, reason, reference, initiated_by) \
-                 VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'migration-opening', \
-                         $6, $7, $8)",
-            )
-            .bind(movement_id)
-            .bind(account_id)
-            .bind(&row.currency)
-            .bind(row.balance)
-            .bind(cutover)
-            .bind(format!(
-                "opening balance carried from {source_name} (cutover {cutover})"
-            ))
-            .bind(format!(
-                "migration book {batch_id} source {source} {}",
-                row.currency
-            ))
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
+            // DR-14: a zero opening carries no movement — the balance row
+            // opened at account opening IS the zero, matching open_account;
+            // a negative opening is a debit of the absolute figure, so the
+            // debt stays representable.
+            if !row.balance.is_zero() {
+                let (direction, amount) = if row.balance < Decimal::ZERO {
+                    ("debit", row.balance.abs())
+                } else {
+                    ("credit", row.balance)
+                };
+                let movement_id = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO movements (id, account_id, currency, amount, direction, \
+                     value_date, booking_date, status, channel, reason, reference, initiated_by) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $6, 'cleared', 'migration-opening', \
+                             $7, $8, $9)",
+                )
+                .bind(movement_id)
+                .bind(account_id)
+                .bind(&row.currency)
+                .bind(amount)
+                .bind(direction)
+                .bind(cutover)
+                .bind(format!(
+                    "opening balance carried from {source_name} (cutover {cutover})"
+                ))
+                .bind(format!(
+                    "migration book {batch_id} source {source} {}",
+                    row.currency
+                ))
+                .bind(actor)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query("UPDATE migration_openings SET account_id = $2 WHERE id = $1")
                 .bind(row.id)
                 .bind(account_id)
