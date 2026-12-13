@@ -582,3 +582,163 @@ async fn jurisdiction_scope_is_configurable_per_tenant() {
     .is_err());
     assert!(audit_count(&db, "tenant_jurisdiction_scope_set").await >= 2);
 }
+
+// ---------------------------------------------------------------------------
+// Q-31/FR-901: a rejection is a decision on the record — who rejected,
+// why, and what the request was. A rejected change applies nothing, and
+// the guards keep the maker, the reason and the decision itself honest.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn rejection_is_a_recorded_decision_that_applies_nothing() {
+    let db = TestDb::new().await;
+    register(&db, "eta").await;
+    authority(
+        &db,
+        "eta",
+        "single",
+        serde_json::json!({"approvers": ["carol"]}),
+    )
+    .await;
+    seed_tenant_product(&db, "eta", "SAVINGS", "GBP", true).await;
+
+    let req = submit(
+        &db,
+        "eta",
+        "interest_terms",
+        terms_payload("SAVINGS", "GBP", "0.09", "2026-04-01"),
+        "alice",
+        "aggressive repricing proposal",
+    )
+    .await
+    .unwrap();
+    assert_eq!(request_status(&db, req).await, "pending");
+
+    change_authority::reject_change(
+        &db.pool,
+        req,
+        "carol",
+        "the rate exceeds the board mandate",
+    )
+    .await
+    .unwrap();
+    assert_eq!(request_status(&db, req).await, "rejected");
+
+    // A rejected change applies nothing — no configuration row exists.
+    let terms: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM interest_terms WHERE tenant_key = 'eta'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(terms, 0);
+
+    // Who/what/when/why of the rejection (FR-901).
+    let detail: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE action = 'change_rejected' \
+         AND entity_id = $1",
+    )
+    .bind(req.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(detail["rejector"], serde_json::json!("carol"));
+    assert_eq!(
+        detail["reason"],
+        serde_json::json!("the rate exceeds the board mandate")
+    );
+    assert_eq!(detail["maker"], serde_json::json!("alice"));
+    assert_eq!(
+        detail["why"],
+        serde_json::json!("aggressive repricing proposal")
+    );
+
+    // The request row carries the decision.
+    let decided_by: Option<String> = sqlx::query_scalar(
+        "SELECT decided_by FROM tenant_change_requests WHERE id = $1",
+    )
+    .bind(req)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(decided_by.as_deref(), Some("carol"));
+    let reject_reason: Option<String> = sqlx::query_scalar(
+        "SELECT reject_reason FROM tenant_change_requests WHERE id = $1",
+    )
+    .bind(req)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        reject_reason.as_deref(),
+        Some("the rate exceeds the board mandate")
+    );
+}
+
+#[tokio::test]
+async fn rejection_guards_the_maker_the_reason_and_the_decision() {
+    let db = TestDb::new().await;
+    register(&db, "theta").await;
+    authority(
+        &db,
+        "theta",
+        "single",
+        serde_json::json!({"approvers": ["carol"]}),
+    )
+    .await;
+    seed_tenant_product(&db, "theta", "SAVINGS", "GBP", true).await;
+
+    let req = submit(
+        &db,
+        "theta",
+        "interest_terms",
+        terms_payload("SAVINGS", "GBP", "0.05", "2026-01-01"),
+        "alice",
+        "repricing per the board",
+    )
+    .await
+    .unwrap();
+
+    // The maker cannot reject their own request.
+    let err = change_authority::reject_change(&db.pool, req, "alice", "changed my mind")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").to_lowercase().contains("maker"),
+        "names the maker rule: {err}"
+    );
+
+    // A rejection carries its reason (FR-901).
+    let err = change_authority::reject_change(&db.pool, req, "carol", "   ")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").to_lowercase().contains("reason"),
+        "names the reason rule: {err}"
+    );
+
+    // Neither guard decided anything — the request is still pending.
+    assert_eq!(request_status(&db, req).await, "pending");
+
+    // An approver decides it.
+    change_authority::reject_change(&db.pool, req, "carol", "not in the customer's interest")
+        .await
+        .unwrap();
+    assert_eq!(request_status(&db, req).await, "rejected");
+
+    // A decided request is not decided again.
+    let err = change_authority::reject_change(&db.pool, req, "carol", "once more")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").to_lowercase().contains("already"),
+        "refuses a second decision: {err}"
+    );
+
+    // An unknown request is not found.
+    let err = change_authority::reject_change(&db.pool, Uuid::now_v7(), "carol", "why")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(_)),
+        "unknown request is NotFound: {err}"
+    );
+}

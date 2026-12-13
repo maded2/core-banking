@@ -692,3 +692,55 @@ async fn lifecycle_states_define_permitted_operations() {
     .await
     .is_err());
 }
+
+// ---------------------------------------------------------------------------
+// FR-104: the mandate register as staff see it — who holds what, with
+// which limits, granted by whom and when. Revocation stamps the row;
+// the register is history and never loses a grant.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn list_mandates_shows_the_register_and_revocation_stamps() {
+    let db = TestDb::new().await;
+    seed_product(&db, "SAVINGS").await;
+    let a = open_savings(&db, "SAVINGS").await;
+    let b = open_savings(&db, "SAVINGS").await;
+
+    // An account without mandates lists empty — not an error.
+    assert!(authority::list_mandates(&db.pool, b)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Activation grant, then carol grants two more on different days.
+    grant(&db, a, "carol", MandateRole::Administer, serde_json::json!({}), "2026-01-01", "ops").await;
+    grant(&db, a, "bob", MandateRole::View, serde_json::json!({}), "2026-01-03", "carol").await;
+    grant(&db, a, "alice", MandateRole::Initiate, serde_json::json!({"per_transaction": "500.00"}), "2026-01-05", "carol").await;
+
+    let mandates = authority::list_mandates(&db.pool, a).await.unwrap();
+    // Ordered by granted_on, then principal.
+    assert_eq!(mandates.len(), 3);
+    assert_eq!(mandates[0].principal, "carol");
+    assert_eq!(mandates[0].role, MandateRole::Administer.as_str());
+    assert_eq!(mandates[0].granted_on, date("2026-01-01"));
+    assert_eq!(mandates[0].granted_by.as_deref(), Some("ops"));
+    assert_eq!(mandates[1].principal, "bob");
+    assert_eq!(mandates[1].role, MandateRole::View.as_str());
+    assert_eq!(mandates[2].principal, "alice");
+    assert_eq!(mandates[2].role, MandateRole::Initiate.as_str());
+    // Limits round-trip exactly as granted.
+    assert_eq!(
+        mandates[2].limits,
+        serde_json::json!({"per_transaction": "500.00"})
+    );
+    assert!(mandates.iter().all(|m| m.revoked_on.is_none()));
+
+    // Revocation stamps the row — the grant is never deleted or edited.
+    authority::revoke_mandate(&db.pool, a, "bob", date("2026-01-10"), "carol")
+        .await
+        .unwrap();
+    let mandates = authority::list_mandates(&db.pool, a).await.unwrap();
+    assert_eq!(mandates.len(), 3);
+    let bob = mandates.iter().find(|m| m.principal == "bob").unwrap();
+    assert_eq!(bob.revoked_on, Some(date("2026-01-10")));
+    assert_eq!(bob.granted_on, date("2026-01-03"));
+}

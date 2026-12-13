@@ -32,6 +32,14 @@ impl TestDb {
         let schema = format!("acct_{:x}_{}", std::process::id(), n);
 
         let mut conn = PgConnection::connect(&url).await.expect("connect to ledger db");
+        // The schema name is pid+counter, so it can only collide with a
+        // remnant of a *dead* process whose pid was reused (a killed run
+        // never reaches Drop). Dropping first makes the harness
+        // self-healing; it can never touch a live test's schema, because
+        // pids are unique among live processes.
+        conn.execute(format!("DROP SCHEMA IF EXISTS {schema} CASCADE").as_str())
+            .await
+            .expect("drop leaked test schema");
         conn.execute(format!("CREATE SCHEMA {schema}").as_str())
             .await
             .expect("create test schema");
@@ -62,8 +70,9 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        // Best-effort cleanup; the schema name is unique per test so a
-        // leaked schema never corrupts another test.
+        // Best-effort cleanup. A killed process never reaches Drop, so
+        // its schemas can leak; TestDb::new drops-if-exists before
+        // creating, which makes any such leak harmless.
         let schema = self.schema.clone();
         let url = self.url();
         std::thread::spawn(move || {
