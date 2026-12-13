@@ -2,7 +2,7 @@
 
 **An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 319 acceptance tests.**
 
-This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-21), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 43 commits: 37 story commits — one per story — plus baseline, scaffold, harness and documentation.
+This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-22), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 65 commits: 37 story commits — one per story — plus baseline, scaffold, harness, documentation, and the 22-commit Part 2 remediation (WS 2.1–2.6).
 
 **Appendix A** carries the functional deep-dive: the enforced behaviour of every domain — the rules the system applies, the refusals it emits, and the state machines the schema enforces.
 
@@ -21,7 +21,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 | Mode | What the platform gives you |
 |---|---|
 | **New bank launch** | Complete day-one domain: accounts, deposits, payments, transfers, interest, fees, statements — with the governance (mandates, limits, fraud controls) that regulators expect from launch day. |
-| **Core replacement** | A migration engine with a **parity gate**: when source control totals are supplied, the incoming book must reconcile (or record explained exceptions) before cut-over commits (R-08). History and documents carry over *as issued*; open items continue across the seam. |
+| **Core replacement** | A migration engine with a **parity gate**: the incoming book must reconcile — or carry a declared A-14 exception — before cut-over commits (R-08/FR-1111), and the cut-over commits as **one transaction** (TR-14). History and documents carry over *as issued*; open items continue across the seam. |
 | **BaaS / embedded finance** | Product and configuration tenancy: each tenant gets isolated products, interest terms (enforced by a composite `(tenant_key, product_code)` foreign key), fee policies, customer limits, disclosures, and its own **change-authority governance** — shaped for shard-per-tenant partitioning (DR-20). |
 
 ---
@@ -35,7 +35,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 
 ### Payments out (via clearing partner)
 - Full lifecycle: beneficiary management → FX-quoted submission → scheme status (accepted / settled / rejected) → **returns and recalls** → funding gates.
-- A payment that cannot be funded **fails for funding** — with a reason — never silently, never partially.
+- A payment that cannot be funded **fails for funding** — with a reason — never silently, never partially. Acceptance claims the confirmed funding position atomically; a funding failure restores it.
 - Recurring schedules (daily/weekly/monthly) with an idempotency rail: a retry or second pass can never double-pay. Batches, aged-pending reporting, and scheduled internal transfers included.
 
 ### Transfers & FX
@@ -65,7 +65,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 ### Migration without fear (the replacement-mode headline)
 - Book intake from an **unknown source**: staged openings, open items carried across the seam (a carried hold is a held debit — `balance_view` booked balance unchanged, availability reduced), shadow settlements, history and documents as issued.
 - A generated **seam disclosure** documents what crossed and how.
-- The cut-over commits through a **parity gate**: when control totals are supplied (without an A-14 declared exception), declared tolerances, dry runs, and recorded difference explanations gate commitment (R-08); books without control totals record the A-14 scoping disclosure on the seam.
+- The cut-over commits through a **parity gate**: declared tolerances, dry runs, and recorded difference explanations gate commitment (R-08) — and a book with **neither** control totals **nor** a declared A-14 exception is refused: parity or an explicit exception scopes the cut-over (FR-1111). The cut-over commits as **one transaction**: a mid-book failure moves nothing, and the book stays staged and retryable (TR-14).
 
 ### One platform, many tenants
 - Tenant registry with status control; **jurisdiction scope per tenant** (configurable, composition semantics gated on the open question — documented, not guessed).
@@ -80,7 +80,10 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 |---|---|
 | **Append-only customer sub-ledger** (DB-enforced triggers) | Silent edits, backdated corrections, "temporary" tweaks that become history-forging. Corrections are new rows, always. |
 | **Attribution on every mutation** (FR-901: who/what/when/why) | The "we don't know who approved that" conversation. Every service mutation records its actor in the audit trail. |
-| **Idempotency rails** (transfers, batches, schedules, interest, fees) | Double-transfers, duplicate batch runs, or repeated schedule/accrual/capitalisation/fee passes. Replays return the existing record, marked as such. |
+| **Idempotency rails** (transfers, batches, schedules, interest, fees, payments, deposits, conversions) | Double-transfers, duplicate batch runs, or repeated passes anywhere money moves. Replays return the existing record, marked as such; interrupted batches resume per item. |
+| **In-transaction event recording** (TR-08, DR-22) | The reconciliation gap between ledger and event stream: a committed movement missing from the stream, or an event for money that never moved. Every movements write and state flip records its event in the same transaction; `detect_divergence` is the check. |
+| **Row-level serialisation on the money paths** (NFR-02) | The lost-update race: two concurrent outflows both reading a stale position. Owner rows lock; the authoritative re-check reads committed state. |
+| **Atomic cut-over** (TR-14) | The half-migrated book: accounts opened without their movements, or movements without accounts, after a mid-cut-over failure. The migration commits as one transaction or not at all. |
 | **Fail-closed FX and ownership** | Money appearing from a missing rate, or a third-party payment slipping through without evidence. |
 | **Effective-dated configuration** | Retroactive interest-rate, limit, fee-policy, or disclosure changes corrupting already-calculated figures. |
 | **Segregation of duties** (structural) | One person both initiating and approving on the transfer approval or change-authority rails. The role model makes self-approval impossible. |
@@ -137,10 +140,10 @@ Honesty is a feature, especially with technical due diligence:
 ## Why buyers choose this
 
 1. **You can hand it to a regulator.** Append-only customer sub-ledger, full attribution, effective-dated configuration, requirement traceability — the evidence is the repo.
-2. **You can hand it to an acquirer.** 43 clean commits, strict ATDD, zero mocks, clippy-zero, test-to-code above 1:1, 93.9% measured line coverage. Due diligence is a reading exercise, not an archaeology dig.
+2. **You can hand it to an acquirer.** 65 clean commits, strict ATDD, zero mocks, clippy-zero, test-to-code above 1.5:1, 93.7% measured line coverage. Due diligence is a reading exercise, not an archaeology dig.
 3. **You can migrate onto it without fear.** When control totals are supplied, the parity gate (R-08) blocks cut-over until the numbers reconcile or every difference beyond tolerance is explained on the record.
 4. **You can run many brands on it.** Tenant-scoped product and configuration governance — products, interest terms, fees, limits, disclosures, change authority — shaped for shard-per-tenant scale (DR-20).
-5. **You inherit the thinking, not just the code.** The decision record (DR-01…DR-21), the options analysis, and the open-questions register come with the system — every negotiable question has a documented choice and rationale.
+5. **You inherit the thinking, not just the code.** The decision record (DR-01…DR-22), the options analysis, and the open-questions register come with the system — every negotiable question has a documented choice and rationale.
 
 ---
 
@@ -154,14 +157,14 @@ Honesty is a feature, especially with technical due diligence:
 
 ## Appendix A — Functional deep-dive: enforced behaviour
 
-*What follows is the functional surface as **enforced behaviour** — the rules the system applies and the refusals it emits. Every line corresponds to a test in the acceptance suite (236 integration tests pin these contracts), a verbatim refusal message in the code, or a schema CHECK constraint. Refusals carry plain-language reasons (FR-806); a selection is quoted throughout.*
+*What follows is the functional surface as **enforced behaviour** — the rules the system applies and the refusals it emits. Every line corresponds to a test in the acceptance suite (316 integration tests pin these contracts), a verbatim refusal message in the code, or a schema CHECK constraint. Refusals carry plain-language reasons (FR-806); a selection is quoted throughout.*
 
 ### A.1 Accounts, products & tenancy
 - Opening grants an identifier counterparties can use (FR-1003), zero balances per eligible currency, and is recorded in the audit trail; initial funding records the money.
 - **Terms snapshot at opening** — fees, minimum balance and rates are captured when the account opens, so past behaviour is reproducible from the record alone.
 - Eligibility is per **tenant × product**; an unknown product or currency is refused, never defaulted (`no product '{}' is offered`, `unknown currency '{currency}' (FR-1112)`).
 - Receiving details state accepted currencies and the payment-currency rule.
-- Joint accounts record legal and beneficial ownership separately; `any`/`all` operating instructions are enforced on internal transfers via the second-holder approval rail (`authority.rs`), with outbound payment, batch, and conversion surfaces staged next.
+- Joint accounts record legal and beneficial ownership separately; `any`/`all` operating instructions are enforced via the second-holder approval rail (`authority.rs`) — on internal transfers **and** on payments, batches, conversions and cross-currency transfers.
 - Tenant status gates openings — a suspended tenant cannot onboard.
 
 ### A.2 Money, balances & currencies
@@ -174,7 +177,7 @@ Honesty is a feature, especially with technical due diligence:
 ### A.3 Deposits & credits
 - Lifecycle `received → cleared | held | failed`; clearing makes the deposit available.
 - Holds carry kind, reason, amount, currency and expiry; releasing a non-active fraud hold refuses (`this hold is already {status}`), and resolving a settled suspense item refuses (`this suspense entry is already {status} — resolution happens once (FR-312)`).
-- **Reversal is a linked movement, never an edit**; a reversal beyond available balance discloses a debt; zero-residual reversals follow a stated rule at closure (once-only guards are enforced on payment returns, fee waivers, and interest posting reversals; single-reversal locking for deposits and transfers is staged).
+- **Reversal is a linked movement, never an edit**; a reversal beyond available balance discloses a debt; zero-residual reversals follow a stated rule at closure (once-only guards are enforced on payment returns, fee waivers, and interest posting reversals; deposit and transfer reversals are locked to a single reversal — a second refuses).
 - Inbound credits (`credits::credit`) on non-open or dormant accounts route to suspense and resolve once the account is open again (`held → resolved | returned`); direct deposits remain permitted on dormant accounts per the FR-107 lifecycle matrix.
 - Source of funds is recorded when required.
 
@@ -182,7 +185,7 @@ Honesty is a feature, especially with technical due diligence:
 - Beneficiaries distinguish **first-time from used** — the distinction feeds fraud holds.
 - Quotes disclose price, effective window, cut-off and value date **before commitment**; an expired quote refuses.
 - Submission reserves capacity and returns a pending handle with an expected-by time; a beyond-available submission refuses **and reserves nothing**.
-- Funding gates: an unconfirmed route or a confirmed shortfall against the currency's declared `funding_positions.available` threshold refuses before submission; a post-acceptance funding failure is a distinct state that releases the reservation; a currency without a funding record is ungated.
+- Funding gates: an unconfirmed route or a confirmed shortfall against the currency's declared `funding_positions.available` threshold refuses before submission; acceptance **claims the confirmed position atomically** (a concurrent submission cannot overcommit it), a post-acceptance funding failure is a distinct state that **restores** the position, and post-funding acceptance reserves nothing; a currency without a funding record is ungated.
 - Scheme status mappings are declared per scheme (`scheme_status_mappings`), while migration mapping versions are retained and attributed on each batch; an **unmapped scheme code raises an audited alarm and never defaults**.
 - Returns post a **new linked credit** (the original status never changes), refund the full cost with reconciling balances, require a plain reason, and cannot happen twice; the reference is preserved end-to-end. Recalls are events, never status changes. A completed payment is final.
 
@@ -191,12 +194,12 @@ Honesty is a feature, especially with technical due diligence:
 - Ownership classification is evidence-based: a shared owner takes the fast path; corroborated current evidence classifies related parties; **stale evidence degrades to third-party**; no evidence **fails closed**.
 - Third-party transfers are screened like external payments, and their refusals never disclose counterparty data.
 - Internal transfers consume no customer limit.
-- Reversal conditions are stated up front: a recoverable reversal restores both balances; a non-recoverable one refuses.
+- Reversal conditions are stated up front: a recoverable reversal restores both balances; a non-recoverable one refuses. A transfer reverses **once** — a second reversal refuses.
 
 ### A.6 Interest engine
 - Daily accrual per currency, never netted; same-day accrual is idempotent; zero balances accrue and post nothing.
 - Day-count discipline: a leap year still divides by 365; month-end capitalisation lands on Feb 29 in leap years; an unsupported day-count basis refuses.
-- Capitalisation is month-end only and pays post-cutover accrued interest as principal; a mid-period opening capitalises only what accrued; closure before capitalisation pays the accrued (migrated `opening_accrued` is reported on `accrued_interest` from cut-over; payout at first capitalisation is a documented product boundary).
+- Capitalisation is month-end only and pays post-cutover accrued interest as principal; a mid-period opening capitalises only what accrued; closure before capitalisation pays the accrued. The migrated `opening_accrued` is reported on `accrued_interest` from cut-over and **paid exactly once, at the first posting** (capitalisation or closure).
 - Promotional rate windows revert automatically; a mid-period rate change applies pro-rata; a last-day change takes effect that day; missing terms refuse with a reason.
 - **Both tier regimes are tested**: marginal (each band applies to its portion) and whole-balance (the matched band applies to everything). Malformed configuration refuses loudly — `tiered rates require a non-empty list of bands`, `the last tier band must be unbounded (up_to null)`, `tier band 'rate' must be a non-negative amount`. Min-balance suppression is per currency.
 - Advertised APY is computed — it exceeds the nominal rate and compounds monthly — never hand-entered.
@@ -206,7 +209,7 @@ Honesty is a feature, especially with technical due diligence:
 - Mandate roles gate who can act; once mandates exist, approval requires the approve role; **self-approval is refused**; single-approver mode needs a second pair of eyes.
 - Revocation binds at the moment of action: before movement creation it voids pending approvals; committed movements stand.
 - The FR-107 lifecycle matrix is the single source — open: everything; dormant: inbound only; frozen/closed: nothing. Refusals cite the state (`{label} account is {status}; ... is not permitted in this state (FR-107)`).
-- Joint `all` instructions on internal transfers require a second holder; transfer movements record initiator and approver.
+- Joint `all` instructions require a second holder — on internal transfers, payments, batches, conversions and cross-currency transfers alike; transfer movements record initiator and approver.
 
 ### A.8 Limits
 - Layered per-transaction and daily scopes; they apply across channels; the customer daily limit spans currencies; totals aggregate by legal owner.
@@ -214,7 +217,7 @@ Honesty is a feature, especially with technical due diligence:
 - Limits are effective-dated, append-only, audited and tenant-scoped; mandate-layer refusals are actionable.
 
 ### A.9 Fraud & screening
-- Velocity and unusual-amount holds are configuration-gated — inert with no settings; holds expire per the configured horizon (Q-12), and releasing or lapsing a hold allows subsequent scheme completion events through.
+- Velocity and unusual-amount holds are configuration-gated — inert with no settings; holds expire per the configured horizon (Q-12). Releasing a hold **finalises any completion the scheme already reported while it stood** — the payment completes at the scheme's own timestamp, reservation captured; a lapsed hold blocks nothing.
 - Screening refusals distinguish their origins; the FR-418 contrast is pinned: staff-clearable blocks versus funding-partner hard stops that **refuse their own override** (`funding partner blocks are hard stops and cannot be overridden (FR-418, DR-17)`, `only block decisions can be overridden`, `an override needs a reason`).
 - Freeze/unfreeze carries reason, scope and duration; a double freeze refuses (`the account is already frozen (FR-807)`); freezes are audited.
 
@@ -230,20 +233,20 @@ Honesty is a feature, especially with technical due diligence:
 - Reconciliation surfaces breaks with context (FR-906).
 
 ### A.12 Schedules & batches
-- Schedule creation discloses behaviour and deadlines; runs advance deterministically; skip/amend/cancel work within the window but refuse once the run day arrives; insufficient funds on a run is a **recorded skip**, not a silent miss.
+- Schedule creation discloses behaviour and deadlines; runs advance deterministically **under the schedule's stored authorising principal** (never a hardcoded engine); skip/amend/cancel work within the window but refuse once the run day arrives; insufficient funds on a run is a **recorded skip**, not a silent miss.
 - Batches report per-item results with reasons and a reconciling total; a batch must be non-empty with positive amounts; a beyond-available batch refuses and reserves nothing; a same-key resubmission duplicates nothing; submission is audited.
 
 ### A.13 Fees
 - Periodic fees are configurable per currency; conditional and dormant fees have validated parameters (`the dormant_fee parameter needs a currency`); amounts must be positive (FR-1006); event fees and waivers exist — a waiver needs a reason and is an auditable operation (FR-1007); monthly sweep with FX settlement.
 
 ### A.14 Lifecycle: dormancy & closure
-- Closure preview states what closure will do; closure resolves holds, payments and schedules, settles interest and pays residuals; guards refuse unsafe closures.
+- Closure preview states what closure will do; closure resolves holds, payments and schedules, settles interest and pays residuals. Guards refuse unsafe closures before anything moves — a frozen account, a negative balance, movements dated after the cut-over date, or unresolved suspense — and a residual to a **dormant** receiver routes through suspense, landing on reactivation (FR-312).
 - Dormancy is policy, not discovery: scan → notices → reactivation restores the account; inbound-only while dormant.
 
 ### A.15 Migration
-- A book arrives from an unknown source and just works; openings get identifiers, zero balances per eligible currency, and a declared-or-zero opening accrual.
-- **Unmapped open items fail; unmapped history and documents fail** — no silent defaults; open items continue across the seam; the seam is disclosed.
-- Control totals reconcile within declared tolerances; when control totals are supplied (without an A-14 declared exception), the **commit gate blocks unexplained differences and passes once explained** (R-08); declared exceptions or omitted totals are explicitly disclosed on the seam (A-14).
+- A book arrives from an unknown source and just works; openings get identifiers, zero balances per eligible currency, and a declared-or-zero opening accrual. Zero openings carry no movement (the balance row stands, matching any opening); negative openings carry as a debit of the absolute figure (DR-14). Books are **tenant-isolated**: products resolve within the batch tenant, and accounts open under it (FR-1109).
+- **Unmapped open items fail; unmapped history and documents fail** — no silent defaults; open items continue across the seam; the seam is disclosed. A beneficiary reference resolves against **its own source account** — two sources may carry the same source-side id without crossing.
+- Control totals reconcile within declared tolerances; the **commit gate blocks unexplained differences and passes once explained** (R-08); a book with **neither** control totals **nor** a declared A-14 exception is refused — parity or an explicit exception scopes the cut-over (FR-1111).
 
 ### A.16 Change authority & configuration governance
 - Per-tenant modes: automatic / single / maker-checker / committee; automatic passthrough applies and records why; approvers must be named (`approvers must be named (Q-31)`); a committee applies at quorum.
@@ -251,7 +254,8 @@ Honesty is a feature, especially with technical due diligence:
 - Jurisdiction scope is configurable per tenant; tenants register and isolate rates, terms and disclosures.
 
 ### A.17 Cross-cutting guarantees
-- **Idempotency rails on transfers, batches, schedules, interest and fees**: a same-key resubmission of a completed transfer or batch (including batches with per-item rejections) moves no money twice and returns the stored record marked `duplicated`; an interrupted `in_progress` batch key refuses duplicate execution.
+- **Idempotency rails on transfers, batches, schedules, interest, fees, payments, deposits and conversions**: a same-key resubmission moves no money twice and returns the stored record marked `duplicated`; an interrupted `in_progress` batch **resumes per item** through its stored key.
+- **Every movement speaks** (TR-08, DR-22): each `movements` write and state flip records its event in the same transaction — the downstream GL stream cannot diverge from the ledger, ordering per account is carried by `seq` and the `(tenant_key, account_id)` key, and `detect_divergence` is the reconciliation check.
 - **Append-only is DB-enforced** — triggers, not code discipline: PostgreSQL refuses `DELETE` across 15 append-only tables and freezes money-bearing fields on `movements` (allowing only lifecycle `status` and `reason` transitions).
 - **Plain-language refusals (FR-806)** with a systematic FR-1112 validation family — `must be a date / an amount / an identifier / a whole number / positive / out of range` — plus stored-value validation, so corrupt configuration fails loudly at read time (`stored rate is malformed (FR-1112)`).
 - **Attribution on every mutation**: submission, transfer, conversion, opening, waiver, late payment, batch submission — all audited with actor.
