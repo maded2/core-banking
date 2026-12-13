@@ -427,3 +427,90 @@ async fn negative_opening_is_a_debit_of_the_absolute_figure() {
     .unwrap();
     assert_eq!(booked, d("-100.00"), "the negative balance is representable");
 }
+
+// ---------------------------------------------------------------------------
+// FR-1112 (WS 2.5 item 4): beneficiary references are scoped per source
+// account — two sources may carry the same source-side id, and a schedule
+// resolves against its own source's beneficiary, never another's.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn beneficiary_references_never_cross_source_accounts() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    let batch = receive(&db, "platform", "Legacy Bank", "2026-01-31").await;
+    stage_opening(&db, batch, "src-A", "CURRENT", Uuid::now_v7(), "GBP", "500.00").await;
+    stage_opening(&db, batch, "src-B", "CURRENT", Uuid::now_v7(), "GBP", "500.00").await;
+    // Both sources carry the SAME source-side beneficiary id — legal on the
+    // source system, and the book must keep them apart.
+    stage_item(
+        &db,
+        batch,
+        OpenItemKind::Beneficiary,
+        "src-A",
+        serde_json::json!({
+            "source_beneficiary_id": "sb-1",
+            "name": "A Supplies Ltd",
+            "currency": "GBP",
+            "scheme_details": {"sort_code": "40-01-20", "account": "11111111"},
+        }),
+    )
+    .await;
+    stage_item(
+        &db,
+        batch,
+        OpenItemKind::Beneficiary,
+        "src-B",
+        serde_json::json!({
+            "source_beneficiary_id": "sb-1",
+            "name": "B Supplies Ltd",
+            "currency": "GBP",
+            "scheme_details": {"sort_code": "40-01-20", "account": "22222222"},
+        }),
+    )
+    .await;
+    stage_item(
+        &db,
+        batch,
+        OpenItemKind::Schedule,
+        "src-A",
+        serde_json::json!({
+            "schedule_kind": "payment",
+            "beneficiary_ref": "sb-1",
+            "currency": "GBP",
+            "amount": "50.00",
+            "frequency": "monthly",
+            "next_run_date": "2026-02-15",
+        }),
+    )
+    .await;
+    migration::declare_migration_exception(
+        &db.pool,
+        batch,
+        "control_totals",
+        "the source supplied no control totals",
+        "migration-lead",
+    )
+    .await
+    .unwrap();
+
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
+
+    let acct_a = committed_account(&db, batch, "src-A").await;
+    let acct_b = committed_account(&db, batch, "src-B").await;
+    assert_ne!(acct_a, acct_b);
+    let ben_account: Uuid = sqlx::query_scalar(
+        "SELECT b.account_id FROM payment_schedules s \
+         JOIN beneficiaries b ON b.id = s.beneficiary_id \
+         WHERE s.account_id = $1",
+    )
+    .bind(acct_a)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ben_account, acct_a,
+        "the schedule resolved its own source's beneficiary"
+    );
+}

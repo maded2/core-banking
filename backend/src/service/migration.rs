@@ -776,7 +776,10 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut beneficiary_map: std::collections::HashMap<String, Uuid> =
+    // FR-1112 (WS 2.5 item 4): keyed by (source account, source-side id) —
+    // two sources may carry the same source-side beneficiary id, and a
+    // schedule resolves against its own source's beneficiary.
+    let mut beneficiary_map: std::collections::HashMap<(String, String), Uuid> =
         std::collections::HashMap::new();
     let mut open_items_committed = 0usize;
     for irow in &items {
@@ -809,7 +812,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     },
                 )
                 .await?;
-                beneficiary_map.insert(sb_id, view.id);
+                beneficiary_map.insert((source.clone(), sb_id), view.id);
             }
             "schedule" => {
                 let schedule_kind = payload_str(&payload, "schedule_kind")?;
@@ -829,7 +832,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     .map(str::to_string);
                 let (beneficiary_id, to_account) = if schedule_kind == "payment" {
                     let sb_ref = payload_str(&payload, "beneficiary_ref")?;
-                    let Some(bid) = beneficiary_map.get(&sb_ref).copied() else {
+                    let key = (source.clone(), sb_ref.clone());
+                    let Some(bid) = beneficiary_map.get(&key).copied() else {
                         return Err(Error::refused(format!(
                             "the schedule references beneficiary '{sb_ref}' — not \
                              carried by the book (FR-1112)"
