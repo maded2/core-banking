@@ -26,28 +26,6 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
-async fn audit(
-    pool: &PgPool,
-    actor: &str,
-    action: &str,
-    entity_type: &str,
-    entity_id: &str,
-    detail: serde_json::Value,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(actor)
-    .bind(action)
-    .bind(entity_type)
-    .bind(entity_id)
-    .bind(detail)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Q-30: the clocks are configuration, never hard-coded
 // ---------------------------------------------------------------------------
@@ -58,6 +36,8 @@ pub async fn set_dispute_clock(pool: &PgPool, clock: &str, days: i32, actor: &st
             "a dispute clock must be a positive number of days (FR-911, Q-30)",
         ));
     }
+    // WS 2.3: the configuration change and its record commit together.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO dispute_clock_settings (clock, days, updated_at, actor) \
          VALUES ($1, $2, now(), $3) \
@@ -67,17 +47,20 @@ pub async fn set_dispute_clock(pool: &PgPool, clock: &str, days: i32, actor: &st
     .bind(clock)
     .bind(days)
     .bind(actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        actor,
-        "dispute_clock_set",
-        "dispute_clock",
-        clock,
-        serde_json::json!({ "clock": clock, "days": days }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(actor)
+    .bind("dispute_clock_set")
+    .bind("dispute_clock")
+    .bind(clock)
+    .bind(serde_json::json!({ "clock": clock, "days": days }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -113,7 +96,16 @@ pub async fn raise_dispute(pool: &PgPool, req: RaiseDisputeRequest) -> Result<Uu
     let currency: String = row.try_get("currency")?;
     let amount: Decimal = row.try_get("amount")?;
 
+    // FR-911 / Q-30: deadlines are materialised at raise time from the
+    // configured clocks — never hard-coded, never moved afterwards.
+    let clocks = sqlx::query("SELECT clock, days FROM dispute_clock_settings ORDER BY clock")
+        .fetch_all(pool)
+        .await?;
+
+    // WS 2.3: the dispute, its materialised deadlines and the record
+    // commit together — a dispute never exists without its clocks.
     let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO disputes (id, account_id, movement_id, currency, amount, \
          raised_by, reason) \
@@ -126,14 +118,9 @@ pub async fn raise_dispute(pool: &PgPool, req: RaiseDisputeRequest) -> Result<Uu
     .bind(amount)
     .bind(&req.raised_by)
     .bind(req.reason.trim())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    // FR-911 / Q-30: deadlines are materialised at raise time from the
-    // configured clocks — never hard-coded, never moved afterwards.
-    let clocks = sqlx::query("SELECT clock, days FROM dispute_clock_settings ORDER BY clock")
-        .fetch_all(pool)
-        .await?;
     let mut due = Vec::new();
     for clock_row in clocks {
         let kind: String = clock_row.try_get("clock")?;
@@ -147,27 +134,30 @@ pub async fn raise_dispute(pool: &PgPool, req: RaiseDisputeRequest) -> Result<Uu
         .bind(id)
         .bind(&kind)
         .bind(due_on)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         due.push(format!("{kind} due {due_on}"));
     }
 
-    audit(
-        pool,
-        &req.raised_by,
-        "dispute_raised",
-        "dispute",
-        &id.to_string(),
-        serde_json::json!({
-            "movement_id": req.movement_id.to_string(),
-            "currency": currency,
-            "amount": amount.to_string(),
-            "reason": req.reason.trim(),
-            "on_date": req.on_date.to_string(),
-            "deadlines": due,
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.raised_by)
+    .bind("dispute_raised")
+    .bind("dispute")
+    .bind(id.to_string())
+    .bind(serde_json::json!({
+        "movement_id": req.movement_id.to_string(),
+        "currency": currency,
+        "amount": amount.to_string(),
+        "reason": req.reason.trim(),
+        "on_date": req.on_date.to_string(),
+        "deadlines": due,
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -193,19 +183,34 @@ pub async fn add_investigation_note(pool: &PgPool, req: InvestigationNoteRequest
         .fetch_optional(pool)
         .await?;
     match status.as_deref() {
-        Some("open") => {
-            sqlx::query("UPDATE disputes SET status = 'investigating' WHERE id = $1 AND status = 'open'")
-                .bind(req.dispute_id)
-                .execute(pool)
-                .await?;
-        }
-        Some("investigating") => {}
+        Some("open") | Some("investigating") => {}
         Some(other) => {
             return Err(Error::refused(format!(
                 "the dispute is {other}; no further investigation is recorded (FR-905)"
             )));
         }
         None => return Err(Error::NotFound(format!("dispute {}", req.dispute_id))),
+    }
+    // WS 2.3: the transition, the note and the record commit together —
+    // and the guarded transition's row count is checked, so a dispute
+    // decided concurrently is never annotated afterwards.
+    let mut tx = pool.begin().await?;
+    if status.as_deref() == Some("open") {
+        let updated = sqlx::query(
+            "UPDATE disputes SET status = 'investigating' WHERE id = $1 AND status = 'open'",
+        )
+        .bind(req.dispute_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            let current: String = sqlx::query_scalar("SELECT status FROM disputes WHERE id = $1")
+                .bind(req.dispute_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            return Err(Error::refused(format!(
+                "the dispute is {current}; no further investigation is recorded (FR-905)"
+            )));
+        }
     }
     sqlx::query(
         "INSERT INTO dispute_events (id, dispute_id, kind, actor, detail) \
@@ -215,17 +220,20 @@ pub async fn add_investigation_note(pool: &PgPool, req: InvestigationNoteRequest
     .bind(req.dispute_id)
     .bind(&req.actor)
     .bind(serde_json::json!({ "note": req.note.trim() }))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.actor,
-        "dispute_investigation_note",
-        "dispute",
-        &req.dispute_id.to_string(),
-        serde_json::json!({ "note": req.note.trim() }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.actor)
+    .bind("dispute_investigation_note")
+    .bind("dispute")
+    .bind(req.dispute_id.to_string())
+    .bind(serde_json::json!({ "note": req.note.trim() }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -281,7 +289,38 @@ pub async fn issue_provisional_credit(pool: &PgPool, req: ProvisionalCreditReque
         )));
     }
 
+    // WS 2.3: the dispute row is the serialisation point — concurrent
+    // provisional credits re-read the cumulative cap against committed
+    // state instead of racing on it (FR-905). The pool-level checks above
+    // stay the fast path.
     let movement_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query("SELECT status, amount FROM disputes WHERE id = $1 FOR UPDATE")
+        .bind(req.dispute_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let current_status: String = row.try_get("status")?;
+    let current_amount: Decimal = row.try_get("amount")?;
+    if current_status.starts_with("resolved") {
+        return Err(Error::refused(format!(
+            "the dispute is {current_status}; no further provisional credit is issued (FR-905)"
+        )));
+    }
+    let credited: Decimal = sqlx::query_scalar(
+        "SELECT coalesce(sum(m.amount), 0) FROM dispute_events e \
+         JOIN movements m ON m.id = e.movement_id \
+         WHERE e.dispute_id = $1 AND e.kind = 'provisional_credit'",
+    )
+    .bind(req.dispute_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if credited + req.amount > current_amount {
+        return Err(Error::refused(format!(
+            "a provisional credit would exceed the disputed amount: {credited} already \
+             credited of {current_amount} {currency}, requested {} (FR-905)",
+            req.amount
+        )));
+    }
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, initiated_by) \
@@ -296,7 +335,7 @@ pub async fn issue_provisional_credit(pool: &PgPool, req: ProvisionalCreditReque
     .bind("provisional credit while the dispute is open")
     .bind(format!("dispute {}", req.dispute_id))
     .bind(&req.actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO dispute_events (id, dispute_id, kind, actor, detail, movement_id) \
@@ -311,21 +350,24 @@ pub async fn issue_provisional_credit(pool: &PgPool, req: ProvisionalCreditReque
         "on_date": req.on_date.to_string(),
     }))
     .bind(movement_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.actor,
-        "dispute_provisional_credit",
-        "dispute",
-        &req.dispute_id.to_string(),
-        serde_json::json!({
-            "amount": req.amount.to_string(),
-            "currency": currency,
-            "movement_id": movement_id.to_string(),
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.actor)
+    .bind("dispute_provisional_credit")
+    .bind("dispute")
+    .bind(req.dispute_id.to_string())
+    .bind(serde_json::json!({
+        "amount": req.amount.to_string(),
+        "currency": currency,
+        "movement_id": movement_id.to_string(),
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(movement_id)
 }
 
@@ -382,21 +424,34 @@ pub async fn resolve_dispute(pool: &PgPool, req: ResolveDisputeRequest) -> Resul
         }
         None => return Err(Error::NotFound(format!("dispute {}", req.dispute_id))),
     }
-    sqlx::query(
+    // WS 2.3: the guarded transition is the gate — a concurrent resolver
+    // sees zero rows, re-reads the decided status and is refused, so the
+    // outcome, the settled deadlines and the record commit exactly once.
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
         "UPDATE disputes SET status = $2, resolved_at = now() \
          WHERE id = $1 AND status IN ('open', 'investigating')",
     )
     .bind(req.dispute_id)
     .bind(req.outcome.status_str())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        let current: String = sqlx::query_scalar("SELECT status FROM disputes WHERE id = $1")
+            .bind(req.dispute_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        return Err(Error::refused(format!(
+            "the dispute is already {current} — outcomes are never rewritten (FR-905)"
+        )));
+    }
     // FR-911: resolving settles the tracked deadlines — even the late ones.
     sqlx::query(
         "UPDATE dispute_deadlines SET status = 'met', settled_at = now() \
          WHERE dispute_id = $1 AND status = 'open'",
     )
     .bind(req.dispute_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO dispute_events (id, dispute_id, kind, actor, detail) \
@@ -409,20 +464,23 @@ pub async fn resolve_dispute(pool: &PgPool, req: ResolveDisputeRequest) -> Resul
         "outcome": req.outcome.as_str(),
         "reason": req.reason.trim(),
     }))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.actor,
-        "dispute_resolved",
-        "dispute",
-        &req.dispute_id.to_string(),
-        serde_json::json!({
-            "outcome": req.outcome.as_str(),
-            "reason": req.reason.trim(),
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.actor)
+    .bind("dispute_resolved")
+    .bind("dispute")
+    .bind(req.dispute_id.to_string())
+    .bind(serde_json::json!({
+        "outcome": req.outcome.as_str(),
+        "reason": req.reason.trim(),
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

@@ -131,6 +131,8 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
 
     let balance_created = existing.is_none();
     if balance_created {
+        // WS 2.3: the balance and its creation record commit together.
+        let mut tx = pool.begin().await?;
         // FR-214 / DR-11: an auto-created CNY balance carries the CNH
         // market marker internally; display remains CNY.
         sqlx::query(
@@ -141,7 +143,7 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
         .bind(req.money.currency.code())
         .bind(req.value_date)
         .bind(crate::service::accounts::market_marker(req.money.currency))
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
         // FR-201c: a recorded, notified creation event.
@@ -156,8 +158,9 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
             "created_by_credit": true,
         }))
         .bind(Option::<&str>::None)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
     }
 
     // Apply the credit as a movement through the deposit path — one rule,
@@ -359,7 +362,6 @@ pub async fn resolve_suspense(
         )));
     }
 
-    let movement_id;
     if req.apply {
         // FR-312: a suspended credit applies once the account is open again.
         let acct_status: Option<String> =
@@ -374,6 +376,32 @@ pub async fn resolve_suspense(
                 acct_status.unwrap_or_else(|| "unknown".into())
             )));
         }
+    }
+
+    // WS 2.3: the status transition is the gate, and it happens before any
+    // movement exists — a concurrent resolver sees zero rows and is refused
+    // instead of applying the credit twice (FR-312). Gate, movement and
+    // record commit together or not at all.
+    let mut tx = pool.begin().await?;
+    let new_status = if req.apply { "resolved" } else { "returned" };
+    let claimed = sqlx::query(
+        "UPDATE suspense SET status = $2 WHERE id = $1 AND status = 'held'",
+    )
+    .bind(req.suspense_id)
+    .bind(new_status)
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        let current: String = sqlx::query_scalar("SELECT status FROM suspense WHERE id = $1")
+            .bind(req.suspense_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        return Err(Error::refused(format!(
+            "this suspense entry is already {current} — resolution happens once (FR-312)"
+        )));
+    }
+    let movement_id;
+    if req.apply {
         let mid = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO movements (id, account_id, currency, amount, direction, \
@@ -389,12 +417,8 @@ pub async fn resolve_suspense(
         .bind(&reason)
         .bind(format!("suspense {}", req.suspense_id))
         .bind(&req.actor)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE suspense SET status = 'resolved' WHERE id = $1 AND status = 'held'")
-            .bind(req.suspense_id)
-            .execute(pool)
-            .await?;
         sqlx::query(
             "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
              VALUES ($1, 'suspense_resolved', 'suspense', $2, $3)",
@@ -407,14 +431,10 @@ pub async fn resolve_suspense(
             "currency": currency,
             "movement_id": mid.to_string(),
         }))
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         movement_id = Some(mid);
     } else {
-        sqlx::query("UPDATE suspense SET status = 'returned' WHERE id = $1 AND status = 'held'")
-            .bind(req.suspense_id)
-            .execute(pool)
-            .await?;
         sqlx::query(
             "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
              VALUES ($1, 'suspense_returned', 'suspense', $2, $3)",
@@ -426,14 +446,15 @@ pub async fn resolve_suspense(
             "amount": amount.to_string(),
             "currency": currency,
         }))
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         movement_id = None;
     }
+    tx.commit().await?;
 
     Ok(SuspenseResolution {
         suspense_id: req.suspense_id,
-        status: if req.apply { "resolved" } else { "returned" }.to_string(),
+        status: new_status.to_string(),
         movement_id,
     })
 }
