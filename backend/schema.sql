@@ -366,6 +366,11 @@ CREATE TABLE IF NOT EXISTS payments (
     -- TR-22: submission reserves capacity at acceptance (a held debit
     -- movement), not only at processing.
     reservation_movement_id UUID,
+    -- WS 2.4 / DR-18: the confirmed-funding position reserved at
+    -- acceptance (amount + fees). Restored when the payment fails
+    -- before settlement; NULL = nothing was reserved (post-funding
+    -- acceptance, or no funding record for the currency).
+    funding_reserved       NUMERIC(20,6),
     submitted_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

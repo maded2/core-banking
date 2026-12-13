@@ -554,6 +554,11 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     };
 
     let mut post_funding_accepted = false;
+    // WS 2.4 / DR-18: confirmed funding is reserved at acceptance. The
+    // gate SELECT above is only the fast refusal — the reservation is
+    // claimed atomically inside the submit transaction, so concurrent
+    // submissions cannot overcommit the position.
+    let mut funding_reserved: Option<Decimal> = None;
     if let Some((route_confirmed, funded)) = funding {
         let shortfall = !route_confirmed || funded < total_cost;
         if shortfall && !req.accept_post_funding {
@@ -575,6 +580,9 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
             return Err(Error::refused(reason));
         }
         post_funding_accepted = shortfall && req.accept_post_funding;
+        if !shortfall {
+            funding_reserved = Some(total_cost);
+        }
     }
 
     // Refused before commitment when funds cannot cover amount + fee.
@@ -629,14 +637,46 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         .await?;
     }
 
+    // WS 2.4 / DR-18: the funding reservation is claimed atomically —
+    // the conditional decrement takes the confirmed position; zero rows
+    // means a concurrent submission consumed it, and this payment is
+    // refused before commitment (the transaction rolls the claim
+    // back). Lock order stays owner rows → funding row, as everywhere.
+    if let Some(cost) = funding_reserved {
+        let claimed = sqlx::query(
+            "UPDATE funding_positions SET available = available - $1, updated_at = now() \
+             WHERE currency = $2 AND available >= $1",
+        )
+        .bind(cost)
+        .bind(&req.currency)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            let funded: Option<Decimal> = sqlx::query_scalar(
+                "SELECT available FROM funding_positions WHERE currency = $1",
+            )
+            .bind(&req.currency)
+            .fetch_optional(&mut *tx)
+            .await?;
+            return Err(Error::refused(format!(
+                "funding for {} is short: confirmed position {}, required {} \
+                 — the payment was not submitted; accept post-funding \
+                 explicitly to submit anyway",
+                req.currency,
+                funded.unwrap_or_default(),
+                cost
+            )));
+        }
+    }
+
     // TR-19: the row is created as pending — a handle, not a settlement.
     // FR-402b: Pending carries an expected-by (the effective cut-off).
     // FR-422: post_funding_accepted records the explicit acceptance.
     sqlx::query(
         "INSERT INTO payments (id, account_id, beneficiary_id, currency, amount, \
          fee_total, status, expected_by, expected_value_date, effective_cut_off, instant, \
-         post_funding_accepted, reference, reservation_movement_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $7, $9, $10, $11, $12)",
+         post_funding_accepted, reference, reservation_movement_id, funding_reserved) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $7, $9, $10, $11, $12, $13)",
     )
     .bind(payment_id)
     .bind(req.account_id)
@@ -650,6 +690,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .bind(post_funding_accepted)
     .bind(&req.reference)
     .bind(reservation_id)
+    .bind(funding_reserved)
     .execute(&mut *tx)
     .await?;
 
@@ -784,7 +825,8 @@ pub async fn record_scheme_status(
 ) -> Result<PaymentStatusView> {
     // The payment must exist.
     let row = sqlx::query(
-        "SELECT status, reservation_movement_id FROM payments WHERE id = $1",
+        "SELECT status, reservation_movement_id, funding_reserved, currency \
+         FROM payments WHERE id = $1",
     )
     .bind(req.payment_id)
     .fetch_optional(pool)
@@ -792,6 +834,8 @@ pub async fn record_scheme_status(
     .ok_or_else(|| Error::NotFound(format!("payment {}", req.payment_id)))?;
     let current: String = row.try_get("status")?;
     let reservation_id: Option<Uuid> = row.try_get("reservation_movement_id")?;
+    let funding_reserved: Option<Decimal> = row.try_get("funding_reserved")?;
+    let currency: String = row.try_get("currency")?;
 
     // FR-416: every customer state is traceable to a scheme status through
     // a declared mapping. An unmapped code raises an alarm and never
@@ -906,6 +950,19 @@ pub async fn record_scheme_status(
                      WHERE id = $1 AND status = 'held'",
                 )
                 .bind(reservation_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            // WS 2.4 / DR-18: scheme failure before settlement restores
+            // the confirmed-funding reservation (TR-22 release, funding
+            // side). Settlement consumes it; nothing here touches that.
+            if let Some(reserved) = funding_reserved {
+                sqlx::query(
+                    "UPDATE funding_positions SET available = available + $1, updated_at = now() \
+                     WHERE currency = $2",
+                )
+                .bind(reserved)
+                .bind(&currency)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -1145,8 +1202,11 @@ pub async fn fail_payment_for_funding(
         ));
     }
 
-    let row = sqlx::query("SELECT status, reservation_movement_id FROM payments WHERE id = $1")
-        .bind(payment_id)
+    let row = sqlx::query(
+        "SELECT status, reservation_movement_id, funding_reserved, currency \
+         FROM payments WHERE id = $1",
+    )
+    .bind(payment_id)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| Error::NotFound(format!("payment {payment_id}")))?;
@@ -1159,6 +1219,8 @@ pub async fn fail_payment_for_funding(
         )));
     }
     let reservation_id: Option<Uuid> = row.try_get("reservation_movement_id")?;
+    let funding_reserved: Option<Decimal> = row.try_get("funding_reserved")?;
+    let currency: String = row.try_get("currency")?;
 
     let mut tx = pool.begin().await?;
 
@@ -1180,6 +1242,21 @@ pub async fn fail_payment_for_funding(
              WHERE id = $1 AND status = 'held'",
         )
         .bind(reservation_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // WS 2.4 / DR-18: the confirmed-funding reservation is restored —
+    // the position never left, so it comes back. Post-funding
+    // acceptance reserved nothing (funding_reserved is NULL), so
+    // nothing returns.
+    if let Some(reserved) = funding_reserved {
+        sqlx::query(
+            "UPDATE funding_positions SET available = available + $1, updated_at = now() \
+             WHERE currency = $2",
+        )
+        .bind(reserved)
+        .bind(&currency)
         .execute(&mut *tx)
         .await?;
     }
