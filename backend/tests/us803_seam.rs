@@ -68,7 +68,7 @@ async fn book(db: &TestDb, source: &str, cutover: &str, mapping: &str) -> Uuid {
     migration::receive_book(
         &db.pool,
         ReceiveBookRequest {
-            tenant: "tenant-a".into(),
+            tenant: "platform".into(),
             source_name: source.into(),
             cutover_date: date(cutover),
             mapping_version: mapping.into(),

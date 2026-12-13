@@ -163,12 +163,12 @@ pub struct StageOpeningRequest {
 }
 
 pub async fn stage_account_opening(pool: &PgPool, req: StageOpeningRequest) -> Result<()> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM migration_batches WHERE id = $1")
+    let batch_row: Option<(String, String)> =
+        sqlx::query_as("SELECT status, tenant FROM migration_batches WHERE id = $1")
             .bind(req.batch_id)
             .fetch_optional(pool)
             .await?;
-    let Some(status) = status else {
+    let Some((status, tenant)) = batch_row else {
         return Err(Error::NotFound(format!(
             "migration batch {}",
             req.batch_id
@@ -185,18 +185,22 @@ pub async fn stage_account_opening(pool: &PgPool, req: StageOpeningRequest) -> R
         ));
     }
 
-    // FR-1112: an unmapped field fails the migration — no default currency.
-    let prod = sqlx::query("SELECT eligible_currencies FROM products WHERE code = $1")
-        .bind(&req.product_code)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| {
-            Error::refused(format!(
-                "the mapped product '{}' does not exist — an unmapped field fails \
-                 the migration rather than being defaulted (FR-1112)",
-                req.product_code
-            ))
-        })?;
+    // FR-1112 / FR-1109: the product is the batch tenant's — an unmapped
+    // field fails the migration, and another tenant's product never leaks in.
+    let prod = sqlx::query(
+        "SELECT eligible_currencies FROM products WHERE code = $1 AND tenant_key = $2",
+    )
+    .bind(&req.product_code)
+    .bind(&tenant)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        Error::refused(format!(
+            "the mapped product '{}' is not offered to tenant '{}' — an unmapped \
+             field fails the migration rather than being defaulted (FR-1112)",
+            req.product_code, tenant
+        ))
+    })?;
     let eligible: Vec<String> = prod.try_get("eligible_currencies")?;
     let ccy = Currency::parse(&req.currency).map_err(|_| {
         Error::refused(format!(
@@ -359,12 +363,12 @@ fn payload_i64(payload: &serde_json::Value, field: &str) -> Result<i64> {
 }
 
 pub async fn stage_open_item(pool: &PgPool, req: StageOpenItemRequest) -> Result<()> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM migration_batches WHERE id = $1")
+    let batch_row: Option<(String, String)> =
+        sqlx::query_as("SELECT status, tenant FROM migration_batches WHERE id = $1")
             .bind(req.batch_id)
             .fetch_optional(pool)
             .await?;
-    let Some(status) = status else {
+    let Some((status, tenant)) = batch_row else {
         return Err(Error::NotFound(format!(
             "migration batch {}",
             req.batch_id
@@ -416,12 +420,20 @@ pub async fn stage_open_item(pool: &PgPool, req: StageOpenItemRequest) -> Result
             .bind(req.source_account_id.trim())
             .fetch_one(pool)
             .await?;
-            let eligible: Vec<String> = sqlx::query_scalar(
-                "SELECT eligible_currencies FROM products WHERE code = $1",
+            let eligible: Option<Vec<String>> = sqlx::query_scalar(
+                "SELECT eligible_currencies FROM products WHERE code = $1 AND tenant_key = $2",
             )
             .bind(&product)
-            .fetch_one(pool)
+            .bind(&tenant)
+            .fetch_optional(pool)
             .await?;
+            let Some(eligible) = eligible else {
+                return Err(Error::refused(format!(
+                    "the carried product '{}' is not offered to tenant '{}' — the \
+                     field is unmapped (FR-1112)",
+                    product, tenant
+                )));
+            };
             if !eligible.iter().any(|c| c == ccy.code()) {
                 return Err(Error::refused(format!(
                     "the carried product does not offer {ccy} — the field is \
@@ -693,7 +705,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         // FR-1110 / DR-08: the ledger's own model — opened as any account.
         let opened = accounts::open_account_as(
             &mut tx,
-            "platform",
+            &tenant,
             OpenAccountRequest {
                 product_code: rows[0].product_code.clone(),
                 legal_owner: rows[0].legal_owner,

@@ -377,7 +377,7 @@ async fn migrated_opening_accrual_is_paid_once() {
     seed_product(&db, "SAVINGS").await;
     seed_terms_wh(&db, "SAVINGS", "GBP", "0.0365", "0").await;
 
-    let batch = receive_batch(&db, "tenant-a", "legacy-bank", "2026-03-01").await;
+    let batch = receive_batch(&db, "platform", "legacy-bank", "2026-03-01").await;
     stage_opening(
         &db,
         batch,

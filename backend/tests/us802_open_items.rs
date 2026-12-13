@@ -139,7 +139,7 @@ async fn open_items_continue_across_the_seam() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
     let x = Uuid::now_v7();
-    let batch = book(&db, "tenant-a").await;
+    let batch = book(&db, "platform").await;
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
 
     item(
@@ -267,7 +267,7 @@ async fn inflight_shadow_settles_then_reconciles() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
     let x = Uuid::now_v7();
-    let batch = book(&db, "tenant-a").await;
+    let batch = book(&db, "platform").await;
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
     item(
         &db, batch, OpenItemKind::InflightPayment, "SRC-1",
@@ -369,7 +369,7 @@ async fn imported_dates_reconstructible() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
     let x = Uuid::now_v7();
-    let batch = book(&db, "tenant-a").await;
+    let batch = book(&db, "platform").await;
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
     item(
         &db, batch, OpenItemKind::Beneficiary, "SRC-1",
@@ -450,7 +450,7 @@ async fn unmapped_open_items_fail() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
     let x = Uuid::now_v7();
-    let batch = book(&db, "tenant-a").await;
+    let batch = book(&db, "platform").await;
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
 
     // An item for an account the book does not carry fails.
@@ -570,7 +570,7 @@ async fn transfer_schedule_and_ordering() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
     let x = Uuid::now_v7();
-    let batch = book(&db, "tenant-a").await;
+    let batch = book(&db, "platform").await;
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
     opening(&db, batch, "SRC-2", x, "GBP", "500.00").await;
 

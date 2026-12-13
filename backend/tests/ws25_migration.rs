@@ -17,6 +17,7 @@ use uuid::Uuid;
 use corebank_backend::service::migration::{
     self, OpenItemKind, ReceiveBookRequest, StageOpenItemRequest, StageOpeningRequest,
 };
+use corebank_backend::service::tenancy;
 
 fn d(s: &str) -> Decimal {
     Decimal::from_str_exact(s).unwrap()
@@ -216,4 +217,119 @@ async fn a_mid_book_refusal_rolls_the_whole_book_back() {
         2,
         "the retry created exactly two accounts"
     );
+}
+async fn seed_tenant_product(
+    db: &TestDb,
+    tenant: &str,
+    code: &str,
+    currencies: &[&str],
+    pays_interest: bool,
+) {
+    let eligible: Vec<String> = currencies.iter().map(|s| s.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO products (id, tenant_key, code, name, pays_interest, \
+         eligible_currencies, fee_schedule, min_balance) \
+         VALUES ($1, $2, $3, $3, $4, $5, '{}', '{}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tenant)
+    .bind(code)
+    .bind(pays_interest)
+    .bind(&eligible)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+async fn committed_account(db: &TestDb, batch: Uuid, source: &str) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT account_id FROM migration_openings \
+         WHERE batch_id = $1 AND source_account_id = $2 AND account_id IS NOT NULL \
+         LIMIT 1",
+    )
+    .bind(batch)
+    .bind(source)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// FR-1109: a book is the batch tenant's — the product resolves within that
+// tenant, and the account opens under the tenant's own terms. A same-coded
+// platform product is a decoy, never the basis.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn a_tenant_book_opens_under_its_own_product_and_terms() {
+    let db = TestDb::new().await;
+    tenancy::register_tenant(&db.pool, "alpha", "Alpha Bank", "ops").await.unwrap();
+    // The decoy: the same product code in platform, on different terms.
+    seed_product(&db, "TENANT_CUR", &["GBP"]).await;
+    seed_tenant_product(&db, "alpha", "TENANT_CUR", &["GBP"], false).await;
+    let owner = Uuid::now_v7();
+    let batch = receive(&db, "alpha", "Legacy Alpha", "2026-01-31").await;
+    stage_opening(&db, batch, "src-1", "TENANT_CUR", owner, "GBP", "1000.00").await;
+    migration::declare_migration_exception(
+        &db.pool,
+        batch,
+        "control_totals",
+        "the source supplied no control totals",
+        "migration-lead",
+    )
+    .await
+    .unwrap();
+
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
+
+    let account_id = committed_account(&db, batch, "src-1").await;
+    let snapshot: serde_json::Value = sqlx::query_scalar(
+        "SELECT terms_snapshot FROM accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot["tenant_key"].as_str(),
+        Some("alpha"),
+        "the account opened under the batch's tenant, not the platform decoy"
+    );
+    assert_eq!(
+        snapshot["pays_interest"].as_bool(),
+        Some(false),
+        "the tenant's own product terms govern"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FR-1109: staging resolves the product within the batch tenant — a product
+// another tenant carries is not offered here, and the book says so.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn staging_refuses_products_the_batch_tenant_does_not_offer() {
+    let db = TestDb::new().await;
+    tenancy::register_tenant(&db.pool, "beta", "Beta Bank", "ops").await.unwrap();
+    seed_product(&db, "PLATFORM_ONLY", &["GBP"]).await;
+    let owner = Uuid::now_v7();
+    let batch = receive(&db, "beta", "Legacy Beta", "2026-01-31").await;
+
+    let err = migration::stage_account_opening(
+        &db.pool,
+        StageOpeningRequest {
+            batch_id: batch,
+            source_account_id: "src-1".into(),
+            product_code: "PLATFORM_ONLY".into(),
+            legal_owner: owner,
+            currency: "GBP".into(),
+            opening_balance: d("100.00"),
+            opening_accrued: None,
+            accrued_disclosure: None,
+        },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("tenant"), "the refusal names the scoping: {err}");
 }

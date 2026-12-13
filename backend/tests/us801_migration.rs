@@ -41,6 +41,7 @@ use corebank_backend::error::Error;
 use corebank_backend::money::Currency;
 use corebank_backend::service::interest;
 use corebank_backend::service::migration::{self, ReceiveBookRequest, StageOpeningRequest};
+use corebank_backend::service::tenancy;
 use corebank_backend::service::statements::{self, StatementRequest};
 use rust_decimal::Decimal;
 use sqlx::Row;
@@ -62,6 +63,27 @@ async fn seed_product(db: &TestDb, code: &str, currencies: &[&str]) {
          VALUES ($1, $2, $2, true, $3, '{}', '{}')",
     )
     .bind(Uuid::now_v7())
+    .bind(code)
+    .bind(&eligible)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_tenant_product(
+    db: &TestDb,
+    tenant: &str,
+    code: &str,
+    currencies: &[&str],
+) {
+    let eligible: Vec<String> = currencies.iter().map(|s| s.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO products (id, tenant_key, code, name, pays_interest, \
+         eligible_currencies, fee_schedule, min_balance) \
+         VALUES ($1, $2, $3, $3, true, $4, '{}', '{}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tenant)
     .bind(code)
     .bind(&eligible)
     .execute(&db.pool)
@@ -154,7 +176,7 @@ async fn a_book_arrives_and_just_works() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR", "USD"]).await;
     let x = Uuid::now_v7();
-    let batch = receive(&db, "tenant-a", "legacy-bank", "2026-03-01", "v1").await;
+    let batch = receive(&db, "platform", "legacy-bank", "2026-03-01", "v1").await;
 
     stage(
         &db, batch, "SRC-1", "SAVINGS", x, "GBP", "1000.50",
@@ -228,7 +250,7 @@ async fn each_currency_is_carried_separately() {
     let db = TestDb::new().await;
     seed_product(&db, "MULTI", &["GBP", "EUR", "USD"]).await;
     let x = Uuid::now_v7();
-    let batch = receive(&db, "tenant-a", "legacy-bank", "2026-03-01", "v1").await;
+    let batch = receive(&db, "platform", "legacy-bank", "2026-03-01", "v1").await;
 
     stage(&db, batch, "SRC-1", "MULTI", x, "GBP", "1000.00", None, None).await.unwrap();
     stage(&db, batch, "SRC-1", "MULTI", x, "EUR", "500.00", None, None).await.unwrap();
@@ -254,7 +276,7 @@ async fn opening_accrual_declared_or_zero() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR", "USD"]).await;
     let x = Uuid::now_v7();
-    let batch = receive(&db, "tenant-a", "legacy-bank", "2026-03-01", "v1").await;
+    let batch = receive(&db, "platform", "legacy-bank", "2026-03-01", "v1").await;
 
     // Declared but not disclosed: refused.
     let err = stage(
@@ -315,7 +337,14 @@ async fn opening_accrual_declared_or_zero() {
 #[tokio::test]
 async fn repeatable_per_tenant_and_isolated() {
     let db = TestDb::new().await;
-    seed_product(&db, "SAVINGS", &["GBP", "EUR", "USD"]).await;
+    tenancy::register_tenant(&db.pool, "tenant-a", "Tenant A", "ops")
+        .await
+        .unwrap();
+    tenancy::register_tenant(&db.pool, "tenant-b", "Tenant B", "ops")
+        .await
+        .unwrap();
+    seed_tenant_product(&db, "tenant-a", "SAVINGS", &["GBP", "EUR", "USD"]).await;
+    seed_tenant_product(&db, "tenant-b", "SAVINGS", &["GBP", "EUR", "USD"]).await;
     let x = Uuid::now_v7();
     let y = Uuid::now_v7();
 
@@ -378,7 +407,7 @@ async fn commit_rules_and_validation() {
     .await
     .is_err());
 
-    let batch = receive(&db, "tenant-a", "legacy", "2026-03-01", "v1").await;
+    let batch = receive(&db, "platform", "legacy", "2026-03-01", "v1").await;
 
     // An unknown product fails the stage.
     assert!(stage(&db, batch, "SRC-1", "NOPE", x, "GBP", "10.00", None, None).await.is_err());
@@ -404,6 +433,6 @@ async fn commit_rules_and_validation() {
     assert!(stage(&db, batch, "SRC-2", "SAVINGS", x, "GBP", "10.00", None, None).await.is_err());
 
     // An empty book does not commit.
-    let empty = receive(&db, "tenant-a", "legacy-empty", "2026-03-01", "v1").await;
+    let empty = receive(&db, "platform", "legacy-empty", "2026-03-01", "v1").await;
     assert!(migration::commit_batch(&db.pool, empty, "migration-lead").await.is_err());
 }

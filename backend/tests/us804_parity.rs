@@ -76,7 +76,7 @@ async fn book(db: &TestDb, mapping: &str) -> Uuid {
     migration::receive_book(
         &db.pool,
         ReceiveBookRequest {
-            tenant: "tenant-a".into(),
+            tenant: "platform".into(),
             source_name: "legacy-bank".into(),
             cutover_date: date("2026-03-01"),
             mapping_version: mapping.into(),
@@ -167,7 +167,7 @@ async fn dry_run_reports_differences_before_commitment() {
         .unwrap();
 
     let report = dry(&db, batch).await.unwrap();
-    assert_eq!(report.tenant, "tenant-a");
+    assert_eq!(report.tenant, "platform");
     assert_eq!(report.source_name, "legacy-bank");
     assert_eq!(report.mapping_version, "v7");
     assert_eq!(report.cutover_date, date("2026-03-01"));
@@ -474,7 +474,7 @@ async fn mapping_is_versioned_retained_attributable() {
     assert!(migration::receive_book(
         &db.pool,
         ReceiveBookRequest {
-            tenant: "tenant-a".into(),
+            tenant: "platform".into(),
             source_name: "legacy-bank".into(),
             cutover_date: date("2026-03-01"),
             mapping_version: "   ".into(),
