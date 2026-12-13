@@ -16,7 +16,8 @@
 //! hard-coded. Deadlines are materialised at raise time from the
 //! configured clocks; an open deadline past its due date is surfaced as
 //! breached at read time (no sweeper in the skeleton); resolving a
-//! dispute settles its open deadlines.
+//! dispute settles its open deadlines — a late one records its breach on
+//! the way out (FR-911 / WS 2.4), never rewritten into on-time.
 //!
 //! Documented boundaries:
 //!  * A provisional credit is a real cleared credit movement, linked to
@@ -387,10 +388,12 @@ async fn multiple_deadlines_are_tracked_separately() {
     let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-25")).await.unwrap();
     assert!(view.deadlines.iter().all(|x| x.status == "breached"));
 
-    // Resolving settles the open deadlines — even the late ones.
+    // Resolving settles the open deadlines — and tells the truth: both
+    // due dates (2026-01-15/20) lie before any real resolution date, so
+    // both record their breach (FR-911 / WS 2.4).
     resolve(&db, dispute_id, Outcome::Upheld, "ops", "refund agreed").await;
     let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-26")).await.unwrap();
-    assert!(view.deadlines.iter().all(|x| x.status == "met"));
+    assert!(view.deadlines.iter().all(|x| x.status == "breached"));
     assert!(view.deadlines.iter().all(|x| x.settled_at.is_some()));
 }
 

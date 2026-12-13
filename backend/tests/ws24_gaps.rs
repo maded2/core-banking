@@ -22,6 +22,9 @@ use corebank_backend::service::accounts::{self, OpenAccountRequest};
 use corebank_backend::service::credits::{
     self, CreditOutcome, CreditRequest, ResolveSuspenseRequest,
 };
+use corebank_backend::service::disputes::{
+    self, Outcome, RaiseDisputeRequest, ResolveDisputeRequest,
+};
 use corebank_backend::service::lifecycle;
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -268,4 +271,91 @@ async fn suspended_credit_landing_balance_is_created_when_missing() {
 
 fn gbp_eur(s: &str) -> Money {
     Money::new(d(s), Currency::Eur).unwrap()
+}
+
+fn today() -> NaiveDate {
+    chrono::Utc::now().date_naive()
+}
+
+// ---------------------------------------------------------------------------
+// FR-911 (decision: follow the plan): resolving records the truth — a
+// deadline already past its due date at resolution stamps 'breached', an
+// on-time one stamps 'met'. The history is never rewritten into on-time.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn resolving_a_dispute_records_late_deadlines_as_breached() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    disputes::set_dispute_clock(&db.pool, "investigation_days", 5, "policy-team")
+        .await
+        .unwrap();
+    disputes::set_dispute_clock(&db.pool, "reimbursement_days", 30, "policy-team")
+        .await
+        .unwrap();
+    let a = open_acct(&db, "CURRENT").await;
+
+    // Raised ten days ago: the investigation deadline (due +5) fell five
+    // days ago; the reimbursement deadline (due +30) is still ahead.
+    let on = today() - chrono::Duration::days(10);
+    insert_movement(
+        &db,
+        a,
+        Some("opening"),
+        "cleared",
+        &on.format("%Y-%m-%d").to_string(),
+    )
+    .await;
+    let movement: Uuid = sqlx::query_scalar(
+        "SELECT id FROM movements WHERE account_id = $1 AND channel = 'opening'",
+    )
+    .bind(a)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let dispute = disputes::raise_dispute(
+        &db.pool,
+        RaiseDisputeRequest {
+            account_id: a,
+            movement_id: movement,
+            raised_by: "customer".into(),
+            reason: "duplicate payment".into(),
+            on_date: on,
+        },
+    )
+    .await
+    .unwrap();
+
+    disputes::resolve_dispute(
+        &db.pool,
+        ResolveDisputeRequest {
+            dispute_id: dispute,
+            outcome: Outcome::Upheld,
+            actor: "dispute-ops".into(),
+            reason: "claim verified".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let inv: String = sqlx::query_scalar(
+        "SELECT status FROM dispute_deadlines \
+         WHERE dispute_id = $1 AND kind = 'investigation_days'",
+    )
+    .bind(dispute)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        inv, "breached",
+        "a deadline already past its due date records its breach at resolution"
+    );
+    let reb: String = sqlx::query_scalar(
+        "SELECT status FROM dispute_deadlines \
+         WHERE dispute_id = $1 AND kind = 'reimbursement_days'",
+    )
+    .bind(dispute)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(reb, "met", "an on-time deadline settles as met");
 }

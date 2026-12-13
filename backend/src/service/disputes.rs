@@ -445,9 +445,14 @@ pub async fn resolve_dispute(pool: &PgPool, req: ResolveDisputeRequest) -> Resul
             "the dispute is already {current} — outcomes are never rewritten (FR-905)"
         )));
     }
-    // FR-911: resolving settles the tracked deadlines — even the late ones.
+    // FR-911: resolving settles the tracked deadlines — and the record
+    // tells the truth: a deadline already past its due date at resolution
+    // stamps 'breached', an on-time one stamps 'met' (WS 2.4 decision:
+    // breach history persists; it is never rewritten into on-time).
     sqlx::query(
-        "UPDATE dispute_deadlines SET status = 'met', settled_at = now() \
+        "UPDATE dispute_deadlines \
+         SET status = CASE WHEN current_date > due_on THEN 'breached' ELSE 'met' END, \
+             settled_at = now() \
          WHERE dispute_id = $1 AND status = 'open'",
     )
     .bind(req.dispute_id)
@@ -492,8 +497,10 @@ pub async fn resolve_dispute(pool: &PgPool, req: ResolveDisputeRequest) -> Resul
 pub struct DeadlineView {
     pub kind: String,
     pub due_on: NaiveDate,
-    /// The stored status — except 'open' past its due date, which is
-    /// surfaced as 'breached' at read time (no sweeper in the skeleton).
+    /// The stored status — resolution stamps 'breached' on a deadline
+    /// already past its due date (FR-911); an 'open' deadline past its
+    /// due date is additionally surfaced as 'breached' at read time (no
+    /// sweeper in the skeleton).
     pub status: String,
     pub settled_at: Option<DateTime<Utc>>,
     pub note: Option<String>,
