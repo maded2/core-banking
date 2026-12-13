@@ -7,7 +7,7 @@ and multi-currency balances inside a single account — with current and savings
 
 | File | What it is |
 |---|---|
-| [`SALES.md`](./SALES.md) | **Sales overview** — capability tour, differentiators, measured quality evidence, platform shape |
+| [`SALES.md`](./SALES.md) | **Sales overview** — capability tour, differentiators, measured quality evidence, platform shape, plus Appendix A: functional deep-dive of enforced behaviour |
 | [`CHECKPOINT.md`](./CHECKPOINT.md) | **Status snapshot** — what is decided, what is open, what to verify |
 | [`problem-analysis.md`](./problem-analysis.md) | **v0.3** — requirements baseline, reassessed against decisions DR-01…DR-19 |
 | [`technical-requirements.md`](./technical-requirements.md) | **v0.1** — cloud, API-first, 99.99%, ACID + events; and the tensions they create |
