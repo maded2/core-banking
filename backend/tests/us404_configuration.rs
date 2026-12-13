@@ -396,3 +396,78 @@ async fn malformed_tier_configuration_is_refused() {
     .await
     .is_err());
 }
+
+// ---------------------------------------------------------------------------
+// WS 2.2 item 1 — the ascending-band rail was dead code: `prev` was
+// assigned only inside the branch that required it to already be set, so
+// it never was, and "tier bands must ascend by threshold" never fired.
+// Descending bands, a second unbounded band, and any bounded band after
+// the unbounded one are all refused loudly (FR-616).
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn tier_bands_must_ascend_and_unbounded_must_be_last() {
+    let db = TestDb::new().await;
+
+    // Descending thresholds.
+    seed_product(&db, "TIER_DESC").await;
+    seed_terms(
+        &db, "TIER_DESC", "GBP", "0.0365", "2026-01-01", None, "marginal",
+        bands(r#"[{"up_to": "10000.00", "rate": "0.05000000"}, {"up_to": "5000.00", "rate": "0.03000000"}, {"up_to": null, "rate": "0.01000000"}]"#),
+        None,
+    )
+    .await;
+    let a = open_savings(&db, "TIER_DESC").await;
+    fund(&db, a, Currency::Gbp, "17300.00").await;
+    let err = interest::accrue_day(
+        &db.pool,
+        AccrualRequest { account_id: a, currency: Currency::Gbp, on_date: date("2026-01-31") },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err}").to_lowercase().contains("ascend"),
+        "names the ascending rail: {err}"
+    );
+
+    // Two unbounded bands — only the last band may be unbounded.
+    seed_product(&db, "TIER_DBL").await;
+    seed_terms(
+        &db, "TIER_DBL", "GBP", "0.0365", "2026-01-01", None, "marginal",
+        bands(r#"[{"up_to": null, "rate": "0.05000000"}, {"up_to": null, "rate": "0.03000000"}, {"up_to": null, "rate": "0.01000000"}]"#),
+        None,
+    )
+    .await;
+    let b = open_savings(&db, "TIER_DBL").await;
+    fund(&db, b, Currency::Gbp, "17300.00").await;
+    let err = interest::accrue_day(
+        &db.pool,
+        AccrualRequest { account_id: b, currency: Currency::Gbp, on_date: date("2026-01-31") },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err}").to_lowercase().contains("unbounded"),
+        "names the unbounded rail: {err}"
+    );
+
+    // A bounded band after the unbounded one can never be reached.
+    seed_product(&db, "TIER_THEN").await;
+    seed_terms(
+        &db, "TIER_THEN", "GBP", "0.0365", "2026-01-01", None, "marginal",
+        bands(r#"[{"up_to": null, "rate": "0.05000000"}, {"up_to": "5000.00", "rate": "0.03000000"}, {"up_to": null, "rate": "0.01000000"}]"#),
+        None,
+    )
+    .await;
+    let c = open_savings(&db, "TIER_THEN").await;
+    fund(&db, c, Currency::Gbp, "17300.00").await;
+    let err = interest::accrue_day(
+        &db.pool,
+        AccrualRequest { account_id: c, currency: Currency::Gbp, on_date: date("2026-01-31") },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err}").to_lowercase().contains("unbounded"),
+        "names the unreachable band: {err}"
+    );
+}

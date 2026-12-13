@@ -234,6 +234,7 @@ fn parse_tiers(tiers: &serde_json::Value) -> Result<Vec<(Option<Decimal>, Decima
         .ok_or_else(|| Error::validation("tiered rates require a non-empty list of bands"))?;
     let mut bands: Vec<(Option<Decimal>, Decimal)> = Vec::new();
     let mut prev: Option<Decimal> = None;
+    let mut unbounded_seen = false;
     for band in arr {
         let up_to = match band.get("up_to") {
             None | Some(serde_json::Value::Null) => None,
@@ -253,11 +254,24 @@ fn parse_tiers(tiers: &serde_json::Value) -> Result<Vec<(Option<Decimal>, Decima
             .and_then(|s| Decimal::from_str_exact(s).ok())
             .filter(|r| *r >= Decimal::ZERO)
             .ok_or_else(|| Error::validation("tier band 'rate' must be a non-negative amount"))?;
-        if let (Some(u), Some(p)) = (up_to, prev) {
-            if u <= p {
-                return Err(Error::validation("tier bands must ascend by threshold"));
+        // WS 2.2: the ascending rail is live — `prev` is assigned on every
+        // bounded band (the old assignment sat inside the branch that
+        // required it to already be set, so it never fired), and an
+        // unbounded band must be the only and last one: nothing after it
+        // can ever be reached.
+        if unbounded_seen {
+            return Err(Error::validation(
+                "an unbounded tier band must be the last band",
+            ));
+        }
+        match up_to {
+            None => unbounded_seen = true,
+            Some(u) => {
+                if let Some(p) = prev && u <= p {
+                    return Err(Error::validation("tier bands must ascend by threshold"));
+                }
+                prev = Some(u);
             }
-            prev = Some(u);
         }
         bands.push((up_to, rate));
     }
@@ -321,25 +335,38 @@ fn tier_base(
 /// adjustments (FR-603) are part of the figure — one truth everywhere.
 /// Migration opening figures (FR-1102) are part of it from the seam —
 /// declared by the source, never recomputed under the new convention.
+/// Accruals covered by a posted period are principal: the figure resets
+/// cleanly after capitalisation (WS 2.2), while a back-dated view still
+/// shows them — as of that date the capitalisation had not happened.
 pub async fn accrued_interest(
     pool: &PgPool,
     account_id: Uuid,
     currency: Currency,
     as_of: NaiveDate,
 ) -> Result<Decimal> {
+    // WS 2.2: the watermark — the latest posted period_end at or before the
+    // view date. Accruals up to the watermark are principal already.
     let total: Decimal = sqlx::query_scalar(
-        "SELECT coalesce(sum(amt), 0) FROM ( \
+        "WITH watermark AS ( \
+           SELECT coalesce(max(period_end), date '1900-01-01') AS covered \
+           FROM interest_postings \
+           WHERE account_id = $1 AND currency = $2 AND period_end <= $3 \
+         ) \
+         SELECT coalesce(sum(amt), 0) FROM ( \
            SELECT accrued_amount AS amt FROM interest_accruals \
            WHERE account_id = $1 AND currency = $2 AND accrual_date <= $3 \
+             AND accrual_date > (SELECT covered FROM watermark) \
            UNION ALL \
            SELECT delta AS amt FROM interest_adjustments \
            WHERE account_id = $1 AND currency = $2 \
              AND kind = 'accrual_restatement' AND effective_date <= $3 \
+             AND effective_date > (SELECT covered FROM watermark) \
            UNION ALL \
            SELECT mo.opening_accrued AS amt FROM migration_openings mo \
            JOIN migration_batches b ON b.id = mo.batch_id \
            WHERE mo.account_id = $1 AND mo.currency = $2 \
              AND b.status = 'committed' AND b.cutover_date <= $3 \
+             AND b.cutover_date > (SELECT covered FROM watermark) \
          ) windowed",
     )
     .bind(account_id)
@@ -526,7 +553,9 @@ async fn post_accrued(
 
     // The unposted accruals in the window — plus any restatement
     // adjustments attributed to them (FR-603): the period pays the
-    // corrected figure, never the original one.
+    // corrected figure, never the original one. The first posting also
+    // pays a declared migration opening accrual exactly once (WS 2.2);
+    // any later posting is barred by the covered watermark.
     let row = sqlx::query(
         "SELECT coalesce(sum(amt), 0) AS total, count(*) AS n FROM ( \
            SELECT accrued_amount AS amt FROM interest_accruals \
@@ -537,6 +566,12 @@ async fn post_accrued(
            WHERE account_id = $1 AND currency = $2 \
              AND kind = 'accrual_restatement' AND effective_date <= $3 \
              AND ($4::date IS NULL OR effective_date > $4) \
+           UNION ALL \
+           SELECT mo.opening_accrued AS amt FROM migration_openings mo \
+             JOIN migration_batches b ON b.id = mo.batch_id \
+             WHERE mo.account_id = $1 AND mo.currency = $2 \
+               AND b.status = 'committed' AND b.cutover_date <= $3 \
+               AND $4::date IS NULL \
          ) windowed",
     )
     .bind(account_id)
@@ -836,6 +871,14 @@ pub async fn reverse_posting(
     let account_id: Uuid = posting.try_get("account_id")?;
     let currency = Currency::parse(&posting.try_get::<String, _>("currency")?)?;
     let net: Decimal = posting.try_get("net")?;
+
+    // WS 2.2: a posting that paid nothing net has nothing to reverse — a
+    // clean refusal, never a CHECK (amount > 0) constraint violation.
+    if net <= Decimal::ZERO {
+        return Err(Error::refused(format!(
+            "this posting paid nothing net ({net}) — there is nothing to reverse"
+        )));
+    }
 
     let already: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM interest_adjustments \

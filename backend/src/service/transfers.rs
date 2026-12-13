@@ -412,20 +412,43 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
     let dest_account: Uuid = dest_row.try_get("account_id")?;
 
     // FR-509: reversal only where the funds are recoverable — the
-    // destination must still hold them.
+    // destination must still hold them. The lens that matters is
+    // availability: booked money that is reserved (e.g. by a payment
+    // hold) cannot be reversed without taking availability below zero
+    // (WS 2.2).
     let view = deposits::balance_view(pool, dest_account, currency).await?;
-    if view.booked < amount {
+    if view.available < amount {
         return Err(Error::refused(format!(
             "the transfer is no longer recoverable: the destination account holds \
-             {} {}, less than the {} {} transferred — reversing would take it \
-             below zero",
-            view.booked, currency, amount, currency
+             {} {} available, less than the {} {} transferred — reversing would take \
+             availability below zero",
+            view.available, currency, amount, currency
         )));
     }
 
     let rev_debit = Uuid::now_v7();
     let rev_credit = Uuid::now_v7();
     let mut tx = pool.begin().await?;
+
+    // WS 2.2: lock the original leg — concurrent reversals serialise on the
+    // row lock — then read the state off the reversal record: the audit row
+    // (entity = the original debit leg) is what "was reversed" means. The
+    // legs link to each other by design (FR-505/FR-510), so the record,
+    // not the link graph, is the guard — and the original is never edited.
+    sqlx::query("SELECT id FROM movements WHERE id = $1 FOR UPDATE")
+        .bind(req.original_debit_movement_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let reversed_before: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM audit_log \
+         WHERE action = 'transfer_reversed' AND entity_id = $1",
+    )
+    .bind(req.original_debit_movement_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    if reversed_before > 0 {
+        return Err(Error::refused("this transfer has already been reversed"));
+    }
 
     // The mirror of the original: debit the destination, credit the source.
     sqlx::query(

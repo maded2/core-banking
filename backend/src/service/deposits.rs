@@ -292,9 +292,6 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
             original.id, original.direction.as_str()
         )));
     }
-    if original.status == MovementStatus::Reversed {
-        return Err(Error::refused("this movement has already been reversed"));
-    }
     if req.amount.currency != original.currency {
         return Err(Error::refused(format!(
             "reversal currency {} does not match the original {}",
@@ -305,11 +302,31 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     let reversal_id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
 
+    // WS 2.2: lock the original — concurrent reversals serialise on the row
+    // lock — then read the state off the reversal record itself: the audit
+    // row is what "was reversed" means. The original's frozen content is
+    // never edited; the linked leg and the record are the trace (FR-402a).
+    sqlx::query("SELECT id FROM movements WHERE id = $1 FOR UPDATE")
+        .bind(req.movement_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let reversed_before: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM audit_log \
+         WHERE action = 'deposit_reversed' \
+           AND detail->>'original_movement' = $1",
+    )
+    .bind(req.movement_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    if reversed_before > 0 {
+        return Err(Error::refused("this movement has already been reversed"));
+    }
+
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, reason, counterpart_movement_id, \
+         value_date, booking_date, status, channel, reason, counterpart_movement_id, \
          initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7, $8)",
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'deposit-reversal', $6, $7, $8)",
     )
     .bind(reversal_id)
     .bind(original.account_id)
