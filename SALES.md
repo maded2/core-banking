@@ -2,7 +2,7 @@
 
 **An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 239 acceptance tests.**
 
-This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-19), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 43 commits: 37 story commits — one per story — plus baseline, scaffold, harness and documentation.
+This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-21), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 43 commits: 37 story commits — one per story — plus baseline, scaffold, harness and documentation.
 
 **Appendix A** carries the functional deep-dive: the enforced behaviour of every domain — the rules the system applies, the refusals it emits, and the state machines the schema enforces.
 
@@ -10,7 +10,7 @@ This document is a capability tour for decision-makers. Every claim traces to th
 
 ## The elevator pitch
 
-Most core banking projects fail in the same places: money that can be silently edited, migrations that "mostly work," one bank's rules leaking into another's, and an audit trail assembled after the fact. This platform is built the opposite way — **an append-only ledger where every mutation is attributed, every rate and limit is effective-dated and never retroactive, every currency conversion fails closed rather than guessing, and every feature traces to a numbered requirement and a recorded decision.** The result is a core you can explain to a regulator, a board, and an acquirer's technical due diligence — with the evidence in the repo.
+Most core banking projects fail in the same places: money that can be silently edited, migrations that "mostly work," one bank's rules leaking into another's, and an audit trail assembled after the fact. This platform is built the opposite way — **an append-only customer sub-ledger where every mutation is attributed, interest rates, fee policies, customer limits and disclosures are effective-dated and never retroactive, every currency conversion fails closed rather than guessing, and every feature traces to a numbered requirement and a recorded decision.** The result is a core you can explain to a regulator, a board, and an acquirer's technical due diligence — with the evidence in the repo.
 
 ---
 
@@ -21,8 +21,8 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 | Mode | What the platform gives you |
 |---|---|
 | **New bank launch** | Complete day-one domain: accounts, deposits, payments, transfers, interest, fees, statements — with the governance (mandates, limits, fraud controls) that regulators expect from launch day. |
-| **Core replacement** | A migration engine with a **parity gate**: the incoming book must reconcile to declared control totals before cut-over commits (R-08). History and documents carry over *as issued*; open items continue across the seam. |
-| **BaaS / embedded finance** | True multi-tenancy: each tenant gets isolated products, rates, fees, limits, disclosures, and its own **change-authority governance** — with platform-level guarantees, not convention. |
+| **Core replacement** | A migration engine with a **parity gate**: when source control totals are supplied, the incoming book must reconcile (or record explained exceptions) before cut-over commits (R-08). History and documents carry over *as issued*; open items continue across the seam. |
+| **BaaS / embedded finance** | Product and configuration tenancy: each tenant gets isolated products, interest terms (enforced by a composite `(tenant_key, product_code)` foreign key), fee policies, customer limits, disclosures, and its own **change-authority governance** — shaped for shard-per-tenant partitioning (DR-20). |
 
 ---
 
@@ -45,7 +45,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 ### Interest that survives audit
 - Daily accrual, monthly capitalisation, postings with reversals, adjustments, and accrual restatements.
 - Configurable terms: fixed rates, marginal vs whole-balance tiering, min-balance suppression — all effective-dated, all append-only.
-- Savings interest settles on closure; accrued interest includes migrated opening figures.
+- Savings interest settles on closure; reported accrued interest includes migrated opening figures from the cut-over date (post-cutover accruals capitalise automatically; payout of pre-migration opening accrual is held open as a documented product boundary).
 
 ### Authority, limits & fraud controls
 - **Mandate roles** with structural segregation (one role per principal per account), operating instructions (any/all), and an approval workflow with a single source-of-truth lifecycle matrix.
@@ -53,7 +53,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 - **Fraud controls that explain themselves**: first-time-beneficiary holds, velocity checks, unusual-amount thresholds — each hold carries reason, amount, currency, expiry and authorising party; release is audited. Account freeze/unfreeze with reason, scope and duration. Screening-block overrides are contrast-tested: staff-clearable vs funding-partner hard stops that refuse their own override.
 
 ### Evidence & disputes
-- Statements per currency, **time-travel balances as of any past date** (FR-706 — reproducing what the customer saw), consolidated statements on a declared FX basis, search, and export.
+- Statements per currency, **value-dated temporal balance snapshots as of any date from cut-over onward** (FR-706 — computed over movements by value date), consolidated statements on a declared FX basis, search, and export.
 - Disputes with **tracked clocks** (raise → investigate → provisional credit → resolve), deadline configuration, and reconciliation breaks reported with context.
 - Reimbursement machinery (markets, claims, decisions, payouts, overdue detection) ships configuration-driven and **inert until the policy question is answered** — no silent defaults on a regulated topic.
 
@@ -63,13 +63,13 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 - Fees are predictable: per-tenant/per-product policies, monthly sweep, event fees, waivers.
 
 ### Migration without fear (the replacement-mode headline)
-- Book intake from an **unknown source**: staged openings, open items carried across the seam (a carried hold is a held debit — booked unchanged, availability reduced), shadow settlements, history and documents as issued.
+- Book intake from an **unknown source**: staged openings, open items carried across the seam (a carried hold is a held debit — `balance_view` booked balance unchanged, availability reduced), shadow settlements, history and documents as issued.
 - A generated **seam disclosure** documents what crossed and how.
-- The cut-over commits only through a **parity gate**: control totals, declared tolerances, dry runs, difference explanation, declared exceptions (R-08). If the numbers don't prove it, it doesn't commit.
+- The cut-over commits through a **parity gate**: when control totals are supplied (without an A-14 declared exception), declared tolerances, dry runs, and recorded difference explanations gate commitment (R-08); books without control totals record the A-14 scoping disclosure on the seam.
 
 ### One platform, many tenants
 - Tenant registry with status control; **jurisdiction scope per tenant** (configurable, composition semantics gated on the open question — documented, not guessed).
-- Per-tenant products, interest terms, fee policies, customer limits, and versioned effective-dated **disclosures** — isolation enforced structurally (composite tenant keys), not by convention.
+- Per-tenant products, interest terms (composite `(tenant_key, product_code)` FK), fee policies, customer limits, and versioned effective-dated **disclosures** — tenant-scoped configuration designed for shard-per-tenant isolation (DR-20).
 - **Change authority governance** (Q-31): each tenant chooses automatic passthrough, single approver, maker-checker, or committee quorum for changes to rates, limits and disclosures. Every change is effective-dated and **never retroactive** (NFR-15): the January figure stays the January figure.
 
 ---
@@ -78,12 +78,12 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 
 | Principle | What it prevents |
 |---|---|
-| **Append-only ledger** (DB-enforced triggers) | Silent edits, backdated corrections, "temporary" tweaks that become history-forging. Corrections are new rows, always. |
-| **Attribution on every mutation** (FR-901: who/what/when/why) | The "we don't know who approved that" conversation. It cannot happen here. |
-| **Idempotency rails** | Double-payments from retries, replays, or an operator's second click. Replays return the existing record, marked as such. |
+| **Append-only customer sub-ledger** (DB-enforced triggers) | Silent edits, backdated corrections, "temporary" tweaks that become history-forging. Corrections are new rows, always. |
+| **Attribution on every mutation** (FR-901: who/what/when/why) | The "we don't know who approved that" conversation. Every service mutation records its actor in the audit trail. |
+| **Idempotency rails** (transfers, batches, schedules, interest, fees) | Double-transfers, duplicate batch runs, or repeated schedule/accrual/capitalisation/fee passes. Replays return the existing record, marked as such. |
 | **Fail-closed FX and ownership** | Money appearing from a missing rate, or a third-party payment slipping through without evidence. |
-| **Effective-dated configuration** | Retroactive rate changes corrupting already-calculated interest, fees or issued statements. |
-| **Segregation of duties** (structural) | One person both initiating and approving. The role model makes it impossible, not just discouraged. |
+| **Effective-dated configuration** | Retroactive interest-rate, limit, fee-policy, or disclosure changes corrupting already-calculated figures. |
+| **Segregation of duties** (structural) | One person both initiating and approving on the transfer approval or change-authority rails. The role model makes self-approval impossible. |
 | **Requirement traceability** | Features that nobody can explain. Every behaviour cites its FR/DR/Q code; open questions are recorded with the choice made and why. |
 
 ---
@@ -100,7 +100,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 | Lints | **clippy: 0 warnings**, enforced on every commit |
 | Line coverage | **93.94%** of executable lines (5,116/5,446), instrumented across the full suite (cargo-tarpaulin); **94.9%** over the 21 domain-service modules (5,059/5,333) — every module ≥ 89%, three at 100%. The largest uncovered blocks are the dev scaffold (`main.rs`), the schema-application helpers (the test harness applies the DDL directly), data-record accessors, and service edge branches |
 | Functional coverage | **92.8%** of the public API directly exercised (116/125, counting unit tests); remainder: internal helpers covered through their public entry points, schema-application helpers the harness bypasses, and one display helper |
-| Database schema | 56 tables, 1,352 lines — append-only triggers, composite tenant keys, idempotency PKs |
+| Database schema | 56 tables, 1,352 lines — append-only triggers across 15 tables, tenant-scoped configuration keys (`interest_terms` composite FK), idempotency PKs |
 
 The tests pin **behaviour, not just shapes**: idempotent replays, append-only enforcement, no retroactivity, fail-closed conversions, segregation, limit layering, hold expiry, screening-override contrast, freeze semantics, cross-tenant isolation, migration parity, closure without stranded money, dormancy inbound-only, fee predictability, dispute clocks, reimbursement deadlines.
 
@@ -124,22 +124,23 @@ The tests pin **behaviour, not just shapes**: idempotent replays, append-only en
 
 Honesty is a feature, especially with technical due diligence:
 
-**Today:** the complete domain core as a Rust library with the full 239-test acceptance suite, the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, every open question is documented with the choice made.
+**Today:** the customer sub-ledger domain core as a Rust library (`corebank-backend`), verified sequentially across the 239-test acceptance and unit suite against real PostgreSQL, alongside the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, and every open question is documented with the choice made.
 
-**Next integration steps (staged, not speculative):**
-- **HTTP API layer** — the technical requirements target API-first delivery (99.99%, ACID + events); the domain core is the tested foundation it will expose.
-- **Event publishing** — Pulsar infrastructure is staged in the dev environment; event streams (payment events, scheme status, audit) currently land in database tables and will project to Pulsar.
+**Next integration & hardening steps (staged, not speculative):**
+- **HTTP API & authentication layer (`TR-02`, `TR-12`)** — the technical requirements target API-first delivery (99.99%, ACID + events) with API-enforced authentication and step-up authorisation; the domain core is the tested foundation it will expose.
+- **Transactional outbox, Pulsar event publishing & downstream General Ledger (`DR-21`, `TR-06`, `TR-08`, `BR-03`, `FR-423`)** — Pulsar infrastructure is staged in the dev environment. Sub-ledger movements will project via an atomic transactional outbox to Pulsar, where a **downstream General Ledger consumer** posts double-entry house/nostro/income/expense counterpart legs and performs `FR-423` correspondent nostro statement reconciliation.
+- **Concurrency serialization & shard-wide tenant keys (`NFR-02`, `DR-20`, `TR-15`)** — adding row-level `FOR UPDATE` balance/limit locking under concurrent load, universal command idempotency keys (extending idempotency to single outbound payments, deposits, and FX execution), and full `tenant_key` propagation across operational, settings, and migration tables.
 - **Policy-gated regimes** — reimbursement (Q-36/Q-30), jurisdiction composition (Q-29), and legal-PSP status (Q-41) ship inert-by-configuration. When the policy answers land, they activate by configuration — no re-architecture, no silent defaults in the meantime.
 
 ---
 
 ## Why buyers choose this
 
-1. **You can hand it to a regulator.** Append-only ledger, full attribution, effective-dated configuration, requirement traceability — the evidence is the repo.
+1. **You can hand it to a regulator.** Append-only customer sub-ledger, full attribution, effective-dated configuration, requirement traceability — the evidence is the repo.
 2. **You can hand it to an acquirer.** 43 clean commits, strict ATDD, zero mocks, clippy-zero, test-to-code above 1:1, 93.9% measured line coverage. Due diligence is a reading exercise, not an archaeology dig.
-3. **You can migrate onto it without fear.** The parity gate (R-08) means cut-over commits only when the numbers prove they should.
-4. **You can run many brands on it.** Structural tenant isolation with per-tenant governance — products, rates, fees, limits, disclosures, change authority.
-5. **You inherit the thinking, not just the code.** The decision record (DR-01…DR-19), the options analysis, and the open-questions register come with the system — every negotiable question has a documented choice and rationale.
+3. **You can migrate onto it without fear.** When control totals are supplied, the parity gate (R-08) blocks cut-over until the numbers reconcile or every difference beyond tolerance is explained on the record.
+4. **You can run many brands on it.** Tenant-scoped product and configuration governance — products, interest terms, fees, limits, disclosures, change authority — shaped for shard-per-tenant scale (DR-20).
+5. **You inherit the thinking, not just the code.** The decision record (DR-01…DR-21), the options analysis, and the open-questions register come with the system — every negotiable question has a documented choice and rationale.
 
 ---
 
@@ -160,29 +161,29 @@ Honesty is a feature, especially with technical due diligence:
 - **Terms snapshot at opening** — fees, minimum balance and rates are captured when the account opens, so past behaviour is reproducible from the record alone.
 - Eligibility is per **tenant × product**; an unknown product or currency is refused, never defaulted (`no product '{}' is offered`, `unknown currency '{currency}' (FR-1112)`).
 - Receiving details state accepted currencies and the payment-currency rule.
-- Joint accounts record legal and beneficial ownership separately; `any`/`all` operating instructions are enforced on every movement.
+- Joint accounts record legal and beneficial ownership separately; `any`/`all` operating instructions are enforced on internal transfers via the second-holder approval rail (`authority.rs`), with outbound payment, batch, and conversion surfaces staged next.
 - Tenant status gates openings — a suspended tenant cannot onboard.
 
 ### A.2 Money, balances & currencies
 - One account identity, **eight currencies** (GBP, EUR, USD, HKD, SGD, JPY, AUD, CNY) with independent balances — a EUR credit never touches the GBP balance.
 - CNY is offshore renminbi (CNH) internally and displayed as CNY to customers, with the market marker carried.
-- JPY carries no minor unit — conversions round to whole yen.
+- JPY carries no minor unit — `Money` validation, FX conversion quotes, and interest capitalisation validate and round to whole yen.
 - Booked / available / pending / held are distinct, labelled semantics; **negative balances are disclosed as debt**, never clamped or hidden.
 - Exact decimal arithmetic throughout (rust_decimal); interest rounding happens once, at capitalisation.
 
 ### A.3 Deposits & credits
 - Lifecycle `received → cleared | held | failed`; clearing makes the deposit available.
-- Holds carry kind, reason, amount, currency and expiry; a second action on a settled hold refuses (`this hold is already {status}`).
-- **Reversal is a linked movement, never an edit**; a movement cannot be reversed twice (`this movement has already been reversed`); a reversal beyond available balance discloses a debt; zero-residual reversals follow a stated rule.
-- Dormant accounts still accept inbound credit — it waits in suspense and resolves (`held → resolved | returned`).
+- Holds carry kind, reason, amount, currency and expiry; releasing a non-active fraud hold refuses (`this hold is already {status}`), and resolving a settled suspense item refuses (`this suspense entry is already {status} — resolution happens once (FR-312)`).
+- **Reversal is a linked movement, never an edit**; a reversal beyond available balance discloses a debt; zero-residual reversals follow a stated rule at closure (once-only guards are enforced on payment returns, fee waivers, and interest posting reversals; single-reversal locking for deposits and transfers is staged).
+- Inbound credits (`credits::credit`) on non-open or dormant accounts route to suspense and resolve once the account is open again (`held → resolved | returned`); direct deposits remain permitted on dormant accounts per the FR-107 lifecycle matrix.
 - Source of funds is recorded when required.
 
 ### A.4 Outbound payments
 - Beneficiaries distinguish **first-time from used** — the distinction feeds fraud holds.
 - Quotes disclose price, effective window, cut-off and value date **before commitment**; an expired quote refuses.
 - Submission reserves capacity and returns a pending handle with an expected-by time; a beyond-available submission refuses **and reserves nothing**.
-- Funding gates: an unconfirmed route or a confirmed shortfall refuses before submission; a post-acceptance funding failure is a distinct state that releases the reservation; a currency without a funding record is ungated.
-- Scheme mappings are versioned, retained and attributable; an **unmapped scheme code raises an alarm and never defaults**.
+- Funding gates: an unconfirmed route or a confirmed shortfall against the currency's declared `funding_positions.available` threshold refuses before submission; a post-acceptance funding failure is a distinct state that releases the reservation; a currency without a funding record is ungated.
+- Scheme status mappings are declared per scheme (`scheme_status_mappings`), while migration mapping versions are retained and attributed on each batch; an **unmapped scheme code raises an audited alarm and never defaults**.
 - Returns post a **new linked credit** (the original status never changes), refund the full cost with reconciling balances, require a plain reason, and cannot happen twice; the reference is preserved end-to-end. Recalls are events, never status changes. A completed payment is final.
 
 ### A.5 Internal transfers & ownership
@@ -195,17 +196,17 @@ Honesty is a feature, especially with technical due diligence:
 ### A.6 Interest engine
 - Daily accrual per currency, never netted; same-day accrual is idempotent; zero balances accrue and post nothing.
 - Day-count discipline: a leap year still divides by 365; month-end capitalisation lands on Feb 29 in leap years; an unsupported day-count basis refuses.
-- Capitalisation is month-end only and pays accrued interest as principal; a mid-period opening capitalises only what accrued; closure before capitalisation pays the accrued.
+- Capitalisation is month-end only and pays post-cutover accrued interest as principal; a mid-period opening capitalises only what accrued; closure before capitalisation pays the accrued (migrated `opening_accrued` is reported on `accrued_interest` from cut-over; payout at first capitalisation is a documented product boundary).
 - Promotional rate windows revert automatically; a mid-period rate change applies pro-rata; a last-day change takes effect that day; missing terms refuse with a reason.
-- **Both tier regimes are tested**: marginal (each band applies to its portion) and whole-balance (the matched band applies to everything). Malformed configuration refuses loudly — `tier bands must ascend by threshold`, `no tier band covers this balance`, `tiered rates require a non-empty list of bands`. Min-balance suppression is per currency.
+- **Both tier regimes are tested**: marginal (each band applies to its portion) and whole-balance (the matched band applies to everything). Malformed configuration refuses loudly — `tiered rates require a non-empty list of bands`, `the last tier band must be unbounded (up_to null)`, `tier band 'rate' must be a non-negative amount`. Min-balance suppression is per currency.
 - Advertised APY is computed — it exceeds the nominal rate and compounds monthly — never hand-entered.
 - **Corrections never edit history**: accrual restatements and posting reversals are explicit, auditable adjustments that flow into capitalisation; a posting cannot be reversed twice.
 
 ### A.7 Authority, mandates & approvals
 - Mandate roles gate who can act; once mandates exist, approval requires the approve role; **self-approval is refused**; single-approver mode needs a second pair of eyes.
 - Revocation binds at the moment of action: before movement creation it voids pending approvals; committed movements stand.
-- The FR-107 lifecycle matrix is the single source — open: everything; dormant: inbound only; frozen/closed: nothing. Refusals cite the state (`account is {other} (FR-107)`).
-- Joint `all` instructions require a second holder; every movement records initiator and approver.
+- The FR-107 lifecycle matrix is the single source — open: everything; dormant: inbound only; frozen/closed: nothing. Refusals cite the state (`{label} account is {status}; ... is not permitted in this state (FR-107)`).
+- Joint `all` instructions on internal transfers require a second holder; transfer movements record initiator and approver.
 
 ### A.8 Limits
 - Layered per-transaction and daily scopes; they apply across channels; the customer daily limit spans currencies; totals aggregate by legal owner.
@@ -213,14 +214,14 @@ Honesty is a feature, especially with technical due diligence:
 - Limits are effective-dated, append-only, audited and tenant-scoped; mandate-layer refusals are actionable.
 
 ### A.9 Fraud & screening
-- Velocity and unusual-amount holds are configuration-gated — inert with no settings; holds expire per the configured horizon (Q-12) and a lapsed hold no longer blocks.
-- Screening refusals distinguish their origins; the FR-418 contrast is pinned: staff-clearable blocks versus funding-partner hard stops that **refuse their own override** (`only block decisions can be overridden`, `an override needs a reason`).
+- Velocity and unusual-amount holds are configuration-gated — inert with no settings; holds expire per the configured horizon (Q-12), and releasing or lapsing a hold allows subsequent scheme completion events through.
+- Screening refusals distinguish their origins; the FR-418 contrast is pinned: staff-clearable blocks versus funding-partner hard stops that **refuse their own override** (`funding partner blocks are hard stops and cannot be overridden (FR-418, DR-17)`, `only block decisions can be overridden`, `an override needs a reason`).
 - Freeze/unfreeze carries reason, scope and duration; a double freeze refuses (`the account is already frozen (FR-807)`); freezes are audited.
 
 ### A.10 Statements, evidence & audit
-- Statements show opening, closing and period movements; accrued interest appears unrounded and distinct from booked; failed and reversed items are included; corrections appear without editing history; fees and tax withheld are disclosed — computed, deducted and reported.
-- **Time travel**: balance as of any past date is reproducible, including imported dates; a back-valued movement lands on its value date; a back-valued reversal reduces the past temporal figure.
-- Consolidated statements state their basis and **fail closed without a rate**.
+- Statements show opening, closing and period movements; cumulative accrued interest appears unrounded and distinct from booked; failed and reversed items are included; corrections appear without editing history; payment reservation fees on the account and tax withheld are disclosed — computed, deducted and reported.
+- **Value-dated temporal snapshots**: `balance_as_of` reproduces movement balances as of any date from cut-over onward using current movement statuses (including the imported cut-over date; pre-cutover `migration_history` is retrievable via `migration_history_for`); a back-valued movement lands on its value date; a back-valued reversal reduces the past value-dated figure.
+- Consolidated statements convert closing balances at the active `fx_rates` pair, state their basis, and **fail closed without a rate**.
 - Movements reconcile line by line to the booked balance; transactions are searchable and exportable; the audit trail filters to a period and reproduces the complete population of changes.
 
 ### A.11 Disputes & reimbursement
@@ -242,7 +243,7 @@ Honesty is a feature, especially with technical due diligence:
 ### A.15 Migration
 - A book arrives from an unknown source and just works; openings get identifiers, zero balances per eligible currency, and a declared-or-zero opening accrual.
 - **Unmapped open items fail; unmapped history and documents fail** — no silent defaults; open items continue across the seam; the seam is disclosed.
-- Control totals reconcile within declared tolerances; the **commit gate blocks unexplained differences and passes once explained** (R-08); declared exceptions bound the migration (A-14).
+- Control totals reconcile within declared tolerances; when control totals are supplied (without an A-14 declared exception), the **commit gate blocks unexplained differences and passes once explained** (R-08); declared exceptions or omitted totals are explicitly disclosed on the seam (A-14).
 
 ### A.16 Change authority & configuration governance
 - Per-tenant modes: automatic / single / maker-checker / committee; automatic passthrough applies and records why; approvers must be named (`approvers must be named (Q-31)`); a committee applies at quorum.
@@ -250,8 +251,8 @@ Honesty is a feature, especially with technical due diligence:
 - Jurisdiction scope is configurable per tenant; tenants register and isolate rates, terms and disclosures.
 
 ### A.17 Cross-cutting guarantees
-- **Idempotency everywhere**: a same-key resubmission moves no money twice; a restart after partial failure replays the same outcomes; replays return the existing record marked `duplicated`.
-- **Append-only is DB-enforced** — triggers, not code discipline: the database itself refuses edits and deletions of money records.
+- **Idempotency rails on transfers, batches, schedules, interest and fees**: a same-key resubmission of a completed transfer or batch (including batches with per-item rejections) moves no money twice and returns the stored record marked `duplicated`; an interrupted `in_progress` batch key refuses duplicate execution.
+- **Append-only is DB-enforced** — triggers, not code discipline: PostgreSQL refuses `DELETE` across 15 append-only tables and freezes money-bearing fields on `movements` (allowing only lifecycle `status` and `reason` transitions).
 - **Plain-language refusals (FR-806)** with a systematic FR-1112 validation family — `must be a date / an amount / an identifier / a whole number / positive / out of range` — plus stored-value validation, so corrupt configuration fails loudly at read time (`stored rate is malformed (FR-1112)`).
 - **Attribution on every mutation**: submission, transfer, conversion, opening, waiver, late payment, batch submission — all audited with actor.
 
