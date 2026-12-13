@@ -57,14 +57,17 @@ use crate::money::Currency;
 use crate::service::accounts::{self, OpenAccountRequest};
 use crate::service::payments::{self, AddBeneficiaryRequest};
 
-async fn audit(
-    pool: &PgPool,
+async fn audit<'e, E>(
+    exec: E,
     actor: &str,
     action: &str,
     entity_type: &str,
     entity_id: &str,
     detail: serde_json::Value,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -74,7 +77,7 @@ async fn audit(
     .bind(entity_type)
     .bind(entity_id)
     .bind(detail)
-    .execute(pool)
+    .execute(exec)
     .await?;
     Ok(())
 }
@@ -676,6 +679,11 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         });
     }
 
+    // WS 2.5 / TR-14: the cut-over is one transaction — a mid-book failure
+    // rolls back every account, movement, linkage and item; the book stays
+    // staged, correctable and retryable.
+    let mut tx = pool.begin().await?;
+
     let mut accounts_created = 0usize;
     let mut openings_committed = 0usize;
     let mut account_map: std::collections::HashMap<String, Uuid> =
@@ -683,8 +691,9 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     for source in &order {
         let rows = &groups[source];
         // FR-1110 / DR-08: the ledger's own model — opened as any account.
-        let opened = accounts::open_account(
-            pool,
+        let opened = accounts::open_account_as(
+            &mut tx,
+            "platform",
             OpenAccountRequest {
                 product_code: rows[0].product_code.clone(),
                 legal_owner: rows[0].legal_owner,
@@ -722,12 +731,12 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 row.currency
             ))
             .bind(actor)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
             sqlx::query("UPDATE migration_openings SET account_id = $2 WHERE id = $1")
                 .bind(row.id)
                 .bind(account_id)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             openings_committed += 1;
         }
@@ -740,7 +749,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
          WHERE batch_id = $1 ORDER BY created_at, id",
     )
     .bind(batch_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     let mut beneficiary_map: std::collections::HashMap<String, Uuid> =
@@ -765,8 +774,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     .get("scheme_details")
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
-                let view = payments::add_beneficiary(
-                    pool,
+                let view = payments::add_beneficiary_as(
+                    &mut tx,
                     AddBeneficiaryRequest {
                         account_id,
                         name,
@@ -834,7 +843,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 .bind(&reference)
                 .bind(next_run)
                 .bind(actor)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             }
             "hold" => {
@@ -860,7 +869,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 )
                 .bind(account_id)
                 .bind(ccy.code())
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
                 let carried = carried.ok_or_else(|| {
                     Error::refused(format!(
@@ -892,7 +901,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     "migration book {batch_id} source {source} {ccy} hold"
                 ))
                 .bind(actor)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
                 sqlx::query(
                     "INSERT INTO hold_details (id, movement_id, account_id, kind, reason, \
@@ -907,7 +916,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 .bind(ccy.code())
                 .bind(expiry.and_time(chrono::NaiveTime::MIN).and_utc())
                 .bind(actor)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             }
             "inflight_payment" => {
@@ -934,7 +943,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 .bind(ccy.code())
                 .bind(amount)
                 .bind(&at)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             }
             other => {
@@ -954,7 +963,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         "SELECT count(*) FROM migration_history WHERE batch_id = $1",
     )
     .bind(batch_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     let history_committed = history_rows as usize;
     let document_rows: i64 = sqlx::query_scalar(
@@ -962,7 +971,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
          WHERE batch_id = $1 AND doc_type <> 'seam_disclosure'",
     )
     .bind(batch_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     let documents_committed = document_rows as usize;
 
@@ -974,7 +983,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
          ORDER BY currency, source_account_id",
     )
     .bind(batch_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let mut per_currency = Vec::new();
     for orow in opening_rows {
@@ -1002,7 +1011,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
              WHERE batch_id = $1",
         )
         .bind(batch_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
     let history_depth = match (min_d, max_d) {
         (Some(from), Some(to)) => Some(serde_json::json!({
@@ -1059,18 +1068,23 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     .bind(format!("seam disclosure — {source_name} cutover {cutover}"))
     .bind(cutover)
     .bind(&disclosure_content)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    sqlx::query(
+    let flipped = sqlx::query(
         "UPDATE migration_batches SET status = 'committed', committed_at = now() \
          WHERE id = $1 AND status = 'staged'",
     )
     .bind(batch_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if flipped.rows_affected() == 0 {
+        return Err(Error::refused(
+            "the book was committed by a concurrent commit — nothing moved (TR-14)",
+        ));
+    }
     audit(
-        pool,
+        &mut *tx,
         actor,
         "migration_book_committed",
         "migration_batch",
@@ -1087,6 +1101,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         }),
     )
     .await?;
+    tx.commit().await?;
+
     Ok(CommitResult {
         batch_id,
         accounts_created,

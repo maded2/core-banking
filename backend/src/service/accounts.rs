@@ -91,7 +91,12 @@ fn issue_identifier() -> String {
 }
 
 pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<OpenedAccount> {
-    open_account_as(pool, "platform", req).await
+    // WS 2.5: the writes ride one transaction — the pool APIs keep their
+    // atomicity; a caller holding a transaction passes it in directly.
+    let mut tx = pool.begin().await?;
+    let out = open_account_as(&mut tx, "platform", req).await?;
+    tx.commit().await?;
+    Ok(out)
 }
 
 /// US-901 / FR-1008: open inside a registered tenant — the product code
@@ -102,11 +107,14 @@ pub async fn open_account_in_tenant(
     tenant_key: &str,
     req: OpenAccountRequest,
 ) -> Result<OpenedAccount> {
-    open_account_as(pool, tenant_key, req).await
+    let mut tx = pool.begin().await?;
+    let out = open_account_as(&mut tx, tenant_key, req).await?;
+    tx.commit().await?;
+    Ok(out)
 }
 
-async fn open_account_as(
-    pool: &PgPool,
+pub(crate) async fn open_account_as(
+    exec: &mut sqlx::postgres::PgConnection,
     tenant_key: &str,
     req: OpenAccountRequest,
 ) -> Result<OpenedAccount> {
@@ -114,7 +122,7 @@ async fn open_account_as(
     let tenant_status: Option<String> =
         sqlx::query_scalar("SELECT status FROM tenants WHERE tenant_key = $1")
             .bind(tenant_key)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *exec)
             .await?;
     match tenant_status.as_deref() {
         None => {
@@ -144,7 +152,7 @@ async fn open_account_as(
     )
     .bind(&req.product_code)
     .bind(tenant_key)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *exec)
     .await?
     .ok_or_else(|| Error::refused(format!("no product '{}' is offered", req.product_code)))?;
 
@@ -189,8 +197,6 @@ async fn open_account_as(
     let account_id = Uuid::now_v7();
     let identifier = issue_identifier();
 
-    let mut tx = pool.begin().await?;
-
     sqlx::query(
         "INSERT INTO accounts (id, identifier, product_id, status, opened_on, \
          terms_snapshot) \
@@ -201,7 +207,7 @@ async fn open_account_as(
     .bind(product_id)
     .bind(req.opened_on)
     .bind(&terms_snapshot)
-    .execute(&mut *tx)
+    .execute(&mut *exec)
     .await?;
 
     // 5. Ownership (FR-103): legal owner and beneficial owners recorded
@@ -212,7 +218,7 @@ async fn open_account_as(
     )
     .bind(account_id)
     .bind(req.legal_owner)
-    .execute(&mut *tx)
+    .execute(&mut *exec)
     .await?;
     for beneficiary in &req.beneficial_owners {
         sqlx::query(
@@ -221,7 +227,7 @@ async fn open_account_as(
         )
         .bind(account_id)
         .bind(beneficiary)
-        .execute(&mut *tx)
+        .execute(&mut *exec)
         .await?;
     }
 
@@ -236,14 +242,14 @@ async fn open_account_as(
         .bind(code)
         .bind(req.opened_on)
         .bind(market_marker(currency))
-        .execute(&mut *tx)
+        .execute(&mut *exec)
         .await?;
     }
 
     // 7. Initial funding, if any, is a recorded opening credit.
     if let Some(funding) = req.initial_funding {
         record_movement(
-            &mut tx,
+            exec,
             account_id,
             funding,
             req.opened_on,
@@ -263,10 +269,8 @@ async fn open_account_as(
     .bind(&req.actor)
     .bind(account_id.to_string())
     .bind(&terms_snapshot)
-    .execute(&mut *tx)
+    .execute(&mut *exec)
     .await?;
-
-    tx.commit().await?;
 
     let account = Account {
         id: account_id,
@@ -295,7 +299,7 @@ async fn open_account_as(
 /// stories — deposits, transfers). FR-801: the initiator is recorded with
 /// every movement.
 pub(crate) async fn record_movement(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::postgres::PgConnection,
     account_id: Uuid,
     money: Money,
     value_date: NaiveDate,
@@ -318,7 +322,7 @@ pub(crate) async fn record_movement(
     .bind(channel)
     .bind(source_of_funds)
     .bind(initiated_by)
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await?;
     Ok(movement_id)
 }

@@ -51,6 +51,19 @@ pub struct BeneficiaryView {
 }
 
 pub async fn add_beneficiary(pool: &PgPool, req: AddBeneficiaryRequest) -> Result<BeneficiaryView> {
+    let mut tx = pool.begin().await?;
+    let out = add_beneficiary_as(&mut tx, req).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// WS 2.5: the beneficiary write rides the caller's transaction — the
+/// migration commit records beneficiaries and the references to them
+/// atomically with the book.
+pub(crate) async fn add_beneficiary_as(
+    exec: &mut sqlx::postgres::PgConnection,
+    req: AddBeneficiaryRequest,
+) -> Result<BeneficiaryView> {
     // First-time vs previously used is decided by the database's own
     // uniqueness: (account, name, currency).
     let existing: Option<Uuid> = sqlx::query_scalar(
@@ -59,7 +72,7 @@ pub async fn add_beneficiary(pool: &PgPool, req: AddBeneficiaryRequest) -> Resul
     .bind(req.account_id)
     .bind(&req.name)
     .bind(&req.currency)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *exec)
     .await?;
 
     if let Some(id) = existing {
@@ -81,7 +94,7 @@ pub async fn add_beneficiary(pool: &PgPool, req: AddBeneficiaryRequest) -> Resul
     .bind(&req.name)
     .bind(&req.currency)
     .bind(&req.scheme_details)
-    .execute(pool)
+    .execute(&mut *exec)
     .await?;
 
     Ok(BeneficiaryView {
