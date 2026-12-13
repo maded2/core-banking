@@ -38,28 +38,6 @@ use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::balance;
 
-async fn audit(
-    pool: &PgPool,
-    actor: &str,
-    action: &str,
-    entity_type: &str,
-    entity_id: &str,
-    detail: serde_json::Value,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(actor)
-    .bind(action)
-    .bind(entity_type)
-    .bind(entity_id)
-    .bind(detail)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // FR-1006: the policies — effective-dated, append-only, disclosed
 // ---------------------------------------------------------------------------
@@ -151,7 +129,9 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
     req.currency.parse::<Currency>()?;
     req.settlement_currency.parse::<Currency>()?;
 
+    // WS 2.3: the policy and its record commit together.
     let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO fee_policies (id, tenant_key, product_code, currency, settlement_currency, \
          kind, amount, event_name, condition_below, disclosure_text, \
@@ -171,28 +151,31 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
     .bind(req.effective_from)
     .bind(req.effective_to)
     .bind(&req.actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.actor,
-        "fee_policy_set",
-        "fee_policy",
-        &id.to_string(),
-        serde_json::json!({
-            "product_code": req.product_code,
-            "currency": req.currency,
-            "settlement_currency": req.settlement_currency,
-            "kind": req.kind.as_str(),
-            "amount": req.amount.to_string(),
-            "event_name": req.event_name,
-            "condition_below": req.condition_below.map(|t| t.to_string()),
-            "disclosure_text": req.disclosure_text.trim(),
-            "effective_from": req.effective_from.to_string(),
-            "effective_to": req.effective_to.map(|t| t.to_string()),
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.actor)
+    .bind("fee_policy_set")
+    .bind("fee_policy")
+    .bind(id.to_string())
+    .bind(serde_json::json!({
+        "product_code": req.product_code,
+        "currency": req.currency,
+        "settlement_currency": req.settlement_currency,
+        "kind": req.kind.as_str(),
+        "amount": req.amount.to_string(),
+        "event_name": req.event_name,
+        "condition_below": req.condition_below.map(|t| t.to_string()),
+        "disclosure_text": req.disclosure_text.trim(),
+        "effective_from": req.effective_from.to_string(),
+        "effective_to": req.effective_to.map(|t| t.to_string()),
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -331,15 +314,19 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
     .fetch_optional(pool)
     .await?;
     let balance_created = origin.is_none();
+    if balance_created && !eligible.iter().any(|c| c == debit_ccy.code()) {
+        let reason = format!(
+            "the settlement currency {debit_ccy} is not offered by this product; \
+             the fee is skipped rather than forced into another balance (FR-209, DR-03)"
+        );
+        skip_audit(pool, actor, account_id, reference_key, &reason).await?;
+        return Ok(ChargeOutcome::Skipped(reason));
+    }
+    // WS 2.3: the balance, its record and the fee movement commit
+    // together — a charged fee never exists without its balance, and the
+    // movement is never orphaned by a half-created balance.
+    let mut tx = pool.begin().await?;
     if balance_created {
-        if !eligible.iter().any(|c| c == debit_ccy.code()) {
-            let reason = format!(
-                "the settlement currency {debit_ccy} is not offered by this product; \
-                 the fee is skipped rather than forced into another balance (FR-209, DR-03)"
-            );
-            skip_audit(pool, actor, account_id, reference_key, &reason).await?;
-            return Ok(ChargeOutcome::Skipped(reason));
-        }
         sqlx::query(
             "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
              VALUES ($1, $2, 'auto_created', $3, $4)",
@@ -348,7 +335,7 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
         .bind(debit_ccy.code())
         .bind(as_of)
         .bind(crate::service::accounts::market_marker(debit_ccy))
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
@@ -364,7 +351,7 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
         .bind(format!(
             "a fee balance was auto-created to charge {debit_ccy} (DR-04, FR-201c)"
         ))
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
 
@@ -382,8 +369,9 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
     .bind(disclosure)
     .bind(reference_key)
     .bind(actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(ChargeOutcome::Charged(ChargedFee {
         account_id,
@@ -690,7 +678,11 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
     let currency: String = row.try_get("currency")?;
     let amount: Decimal = row.try_get("amount")?;
 
+    // WS 2.3: the waiver and its record commit together. (The double-
+    // waiver race — the pool-level `already` check above — is the guard
+    // work WS 2.4 carries, as recorded.)
     let waiver_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
@@ -706,21 +698,24 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
     .bind(format!("waiver of {}", req.fee_movement_id))
     .bind(req.fee_movement_id)
     .bind(&req.actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.actor,
-        "fee_waived",
-        "movement",
-        &req.fee_movement_id.to_string(),
-        serde_json::json!({
-            "amount": amount.to_string(),
-            "currency": currency,
-            "waiver_movement_id": waiver_id.to_string(),
-            "reason": req.reason.trim(),
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.actor)
+    .bind("fee_waived")
+    .bind("movement")
+    .bind(req.fee_movement_id.to_string())
+    .bind(serde_json::json!({
+        "amount": amount.to_string(),
+        "currency": currency,
+        "waiver_movement_id": waiver_id.to_string(),
+        "reason": req.reason.trim(),
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(waiver_id)
 }

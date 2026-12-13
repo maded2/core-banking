@@ -28,29 +28,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Currency;
-use crate::service::{limits, tenancy};
-
-async fn audit(
-    pool: &PgPool,
-    actor: &str,
-    action: &str,
-    entity_type: &str,
-    entity_id: &str,
-    detail: serde_json::Value,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(actor)
-    .bind(action)
-    .bind(entity_type)
-    .bind(entity_id)
-    .bind(detail)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
+use crate::service::limits;
 
 // ---------------------------------------------------------------------------
 // Payload helpers — a malformed field fails the submission (FR-1112's
@@ -188,6 +166,8 @@ pub async fn set_change_authority(pool: &PgPool, req: &SetAuthorityRequest) -> R
             req.tenant_key
         )));
     }
+    // WS 2.3: the configuration change and its record commit together.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO tenant_change_authority (tenant_key, mode, rules, actor, updated_at) \
          VALUES ($1, $2, $3, $4, now()) \
@@ -198,17 +178,20 @@ pub async fn set_change_authority(pool: &PgPool, req: &SetAuthorityRequest) -> R
     .bind(&req.mode)
     .bind(&req.rules)
     .bind(&req.actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.actor,
-        "change_authority_set",
-        "tenant",
-        &req.tenant_key,
-        serde_json::json!({ "mode": req.mode, "rules": req.rules }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.actor)
+    .bind("change_authority_set")
+    .bind("tenant")
+    .bind(&req.tenant_key)
+    .bind(serde_json::json!({ "mode": req.mode, "rules": req.rules }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -349,8 +332,14 @@ async fn validate_payload(
 /// Apply the change as its effective-dated configuration row — the
 /// existing configuration surfaces carry their own validations, and
 /// nothing is ever retroactive (FR-1002, NFR-15).
+/// WS 2.3: the change is applied on the caller's transaction, so the
+/// request, the change and their records commit atomically. The limit and
+/// disclosure writes are inlined here — `limits::set_limit` and
+/// `tenancy::set_disclosure` remain the pool-level APIs for direct
+/// callers, and the tenant is already registered (validated at
+/// submission/approval entry).
 async fn apply_change(
-    pool: &PgPool,
+    tx: &mut sqlx::postgres::PgConnection,
     tenant_key: &str,
     change_class: &str,
     payload: &serde_json::Value,
@@ -387,7 +376,7 @@ async fn apply_change(
             .bind(annual_rate)
             .bind(effective_from)
             .bind(effective_to)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
         }
         "customer_limit" => {
@@ -395,67 +384,153 @@ async fn apply_change(
                 "per_transaction" => limits::LimitScope::PerTransaction,
                 _ => limits::LimitScope::DailyOut,
             };
-            limits::set_limit(
-                pool,
-                limits::SetLimitRequest {
-                    tenant_key: tenant_key.to_string(),
-                    customer_id: payload_uuid(payload, "customer_id")?,
-                    scope,
-                    reference_currency: Currency::parse(&payload_str(
-                        payload,
-                        "reference_currency",
-                    )?)
-                    .map_err(|_| {
-                        Error::validation("stored currency is malformed (FR-1112)")
-                    })?,
-                    limit_amount: Decimal::from_str_exact(&payload_str(payload, "limit_amount")?)
-                        .map_err(|_| Error::validation("stored amount is malformed (FR-1112)"))?,
-                    effective_from: NaiveDate::parse_from_str(
-                        &payload_str(payload, "effective_from")?,
-                        "%Y-%m-%d",
-                    )
-                    .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?,
-                    effective_to: match payload_opt_str(payload, "effective_to") {
-                        Ok(Some(s)) => Some(
-                            NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
-                                Error::validation("stored date is malformed (FR-1112)")
-                            })?,
-                        ),
-                        Ok(None) => None,
-                        Err(e) => return Err(e),
-                    },
-                    actor: actor.to_string(),
-                },
+            let customer_id = payload_uuid(payload, "customer_id")?;
+            let reference_ccy = Currency::parse(&payload_str(payload, "reference_currency")?)
+                .map_err(|_| Error::validation("stored currency is malformed (FR-1112)"))?;
+            let limit_amount = Decimal::from_str_exact(&payload_str(payload, "limit_amount")?)
+                .map_err(|_| Error::validation("stored amount is malformed (FR-1112)"))?;
+            let effective_from = NaiveDate::parse_from_str(
+                &payload_str(payload, "effective_from")?,
+                "%Y-%m-%d",
             )
+            .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
+            let effective_to = match payload_opt_str(payload, "effective_to") {
+                Ok(Some(s)) => Some(
+                    NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
+                        Error::validation("stored date is malformed (FR-1112)")
+                    })?,
+                ),
+                Ok(None) => None,
+                Err(e) => return Err(e),
+            };
+            if limit_amount <= Decimal::ZERO {
+                return Err(Error::validation("limit amount must be positive"));
+            }
+            if let Some(to) = effective_to && to < effective_from {
+                return Err(Error::validation(
+                    "effective_to must not precede effective_from",
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO customer_limits (id, tenant_key, customer_id, scope, reference_currency, \
+                 limit_amount, conversion_basis, effective_from, effective_to, actor) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 'fx_rates', $7, $8, $9)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(tenant_key)
+            .bind(customer_id)
+            .bind(scope.as_str())
+            .bind(reference_ccy.code())
+            .bind(limit_amount)
+            .bind(effective_from)
+            .bind(effective_to)
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(actor)
+            .bind("customer_limit_set")
+            .bind("customer")
+            .bind(customer_id.to_string())
+            .bind(serde_json::json!({
+                "scope": scope.as_str(),
+                "reference_currency": reference_ccy.code(),
+                "limit_amount": limit_amount.to_string(),
+                "effective_from": effective_from.to_string(),
+                "effective_to": effective_to.map(|t| t.to_string()),
+            }))
+            .execute(&mut *tx)
             .await?;
         }
         "disclosure" => {
-            tenancy::set_disclosure(
-                pool,
-                tenancy::SetDisclosureRequest {
-                    tenant_key: tenant_key.to_string(),
-                    product_code: payload_opt_str(payload, "product_code")?,
-                    doc_type: payload_str(payload, "doc_type")?,
-                    jurisdiction: payload_opt_str(payload, "jurisdiction")?,
-                    version: payload_i32(payload, "version", true)?,
-                    text: payload_str(payload, "text")?,
-                    effective_from: NaiveDate::parse_from_str(
-                        &payload_str(payload, "effective_from")?,
-                        "%Y-%m-%d",
-                    )
-                    .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?,
-                    effective_to: match payload_opt_str(payload, "effective_to") {
-                        Ok(Some(s)) => Some(
-                            NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
-                                Error::validation("stored date is malformed (FR-1112)")
-                            })?,
-                        ),
-                        Ok(None) => None,
-                        Err(e) => return Err(e),
-                    },
-                    actor: actor.to_string(),
-                },
+            let product_code = payload_opt_str(payload, "product_code")?;
+            let doc_type = payload_str(payload, "doc_type")?;
+            let jurisdiction = payload_opt_str(payload, "jurisdiction")?;
+            let version = payload_i32(payload, "version", true)?;
+            let text = payload_str(payload, "text")?;
+            let effective_from = NaiveDate::parse_from_str(
+                &payload_str(payload, "effective_from")?,
+                "%Y-%m-%d",
             )
+            .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
+            let effective_to = match payload_opt_str(payload, "effective_to") {
+                Ok(Some(s)) => Some(
+                    NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
+                        Error::validation("stored date is malformed (FR-1112)")
+                    })?,
+                ),
+                Ok(None) => None,
+                Err(e) => return Err(e),
+            };
+            if doc_type.trim().is_empty() {
+                return Err(Error::validation(
+                    "a disclosure names its document type (FR-1009)",
+                ));
+            }
+            if text.trim().is_empty() {
+                return Err(Error::validation(
+                    "a disclosure carries its text (FR-1009)",
+                ));
+            }
+            if version <= 0 {
+                return Err(Error::validation(
+                    "a disclosure version is positive (FR-1009)",
+                ));
+            }
+            if let Some(to) = effective_to && to < effective_from {
+                return Err(Error::validation(
+                    "effective_to must not precede effective_from",
+                ));
+            }
+            // WS 2.3: the disclosure write is inlined on the request's
+            // transaction — `tenancy::set_disclosure` remains the
+            // pool-level API for direct callers.
+            let product = product_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let res = sqlx::query(
+                "INSERT INTO tenant_disclosures (id, tenant_key, product_code, doc_type, \
+                 jurisdiction, version, text, effective_from, effective_to, actor) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 ON CONFLICT (tenant_key, doc_type, version) DO NOTHING",
+            )
+            .bind(Uuid::now_v7())
+            .bind(tenant_key)
+            .bind(product)
+            .bind(doc_type.trim())
+            .bind(jurisdiction.as_deref().map(str::trim))
+            .bind(version)
+            .bind(text.trim())
+            .bind(effective_from)
+            .bind(effective_to)
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Err(Error::refused(format!(
+                    "version {} of '{}' is already set for this tenant (FR-1009)",
+                    version,
+                    doc_type.trim()
+                )));
+            }
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(actor)
+            .bind("disclosure_set")
+            .bind("tenant")
+            .bind(tenant_key)
+            .bind(serde_json::json!({
+                "product_code": product,
+                "doc_type": doc_type.trim(),
+                "jurisdiction": jurisdiction,
+                "version": version,
+                "effective_from": effective_from.to_string(),
+                "effective_to": effective_to.map(|t| t.to_string()),
+            }))
+            .execute(&mut *tx)
             .await?;
         }
         other => {
@@ -491,8 +566,12 @@ pub async fn submit_change(pool: &PgPool, req: &SubmitChangeRequest) -> Result<U
         )));
     }
     let normalized = validate_payload(pool, &req.tenant_key, &req.change_class, &req.payload).await?;
+    // WS 2.3: the authority mode is read before the transaction opens —
+    // request, change and record commit together.
+    let (mode, _) = load_authority(pool, &req.tenant_key).await?;
 
     let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO tenant_change_requests (id, tenant_key, change_class, payload, maker, why) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -503,19 +582,12 @@ pub async fn submit_change(pool: &PgPool, req: &SubmitChangeRequest) -> Result<U
     .bind(&normalized)
     .bind(req.maker.trim())
     .bind(req.why.trim())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    let (mode, _) = load_authority(pool, &req.tenant_key).await?;
     if mode == "automatic" {
-        apply_change(
-            pool,
-            &req.tenant_key,
-            &req.change_class,
-            &normalized,
-            req.maker.trim(),
-        )
-        .await?;
+        apply_change(&mut tx, &req.tenant_key, &req.change_class, &normalized, req.maker.trim())
+            .await?;
         sqlx::query(
             "UPDATE tenant_change_requests \
              SET status = 'applied', decided_at = now(), decided_by = $2, applied_at = now() \
@@ -523,42 +595,47 @@ pub async fn submit_change(pool: &PgPool, req: &SubmitChangeRequest) -> Result<U
         )
         .bind(id)
         .bind(req.maker.trim())
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        audit(
-            pool,
-            req.maker.trim(),
-            "change_applied",
-            "change_request",
-            &id.to_string(),
-            serde_json::json!({
-                "request_id": id.to_string(),
-                "change_class": req.change_class,
-                "maker": req.maker.trim(),
-                "why": req.why.trim(),
-                "payload": normalized,
-                "applied_by": req.maker.trim(),
-                "automatic": true,
-            }),
+        sqlx::query(
+            "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+             VALUES ($1, $2, $3, $4, $5)",
         )
+        .bind(req.maker.trim())
+        .bind("change_applied")
+        .bind("change_request")
+        .bind(id.to_string())
+        .bind(serde_json::json!({
+            "request_id": id.to_string(),
+            "change_class": req.change_class,
+            "maker": req.maker.trim(),
+            "why": req.why.trim(),
+            "payload": normalized,
+            "applied_by": req.maker.trim(),
+            "automatic": true,
+        }))
+        .execute(&mut *tx)
         .await?;
     } else {
-        audit(
-            pool,
-            req.maker.trim(),
-            "change_submitted",
-            "change_request",
-            &id.to_string(),
-            serde_json::json!({
-                "request_id": id.to_string(),
-                "change_class": req.change_class,
-                "maker": req.maker.trim(),
-                "why": req.why.trim(),
-                "payload": normalized,
-            }),
+        sqlx::query(
+            "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+             VALUES ($1, $2, $3, $4, $5)",
         )
+        .bind(req.maker.trim())
+        .bind("change_submitted")
+        .bind("change_request")
+        .bind(id.to_string())
+        .bind(serde_json::json!({
+            "request_id": id.to_string(),
+            "change_class": req.change_class,
+            "maker": req.maker.trim(),
+            "why": req.why.trim(),
+            "payload": normalized,
+        }))
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -616,6 +693,9 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
         }
     }
 
+    // WS 2.3: the approval, its record and — at quorum — the change and
+    // its mark commit together.
+    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         "INSERT INTO tenant_change_approvals (id, request_id, approver) \
          VALUES ($1, $2, $3) \
@@ -624,26 +704,28 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
     .bind(Uuid::now_v7())
     .bind(req.request_id)
     .bind(&req.approver)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(Error::refused(
             "this approver has already approved the request (Q-31)",
         ));
     }
-    audit(
-        pool,
-        &req.approver,
-        "change_approved",
-        "change_request",
-        &req.request_id.to_string(),
-        serde_json::json!({
-            "request_id": req.request_id.to_string(),
-            "approver": req.approver,
-            "maker": maker,
-            "why": why,
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.approver)
+    .bind("change_approved")
+    .bind("change_request")
+    .bind(req.request_id.to_string())
+    .bind(serde_json::json!({
+        "request_id": req.request_id.to_string(),
+        "approver": req.approver,
+        "maker": maker,
+        "why": why,
+    }))
+    .execute(&mut *tx)
     .await?;
 
     let threshold = match mode.as_str() {
@@ -654,26 +736,32 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
         "SELECT count(*) FROM tenant_change_approvals WHERE request_id = $1",
     )
     .bind(req.request_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if approvals >= threshold {
-        apply_change(pool, &tenant_key, &change_class, &payload, &maker).await?;
-        sqlx::query(
+        // Gate first: only the approver that flips 'pending' applies the
+        // change — a concurrent quorum completion is recorded, not
+        // re-applied.
+        let updated = sqlx::query(
             "UPDATE tenant_change_requests \
              SET status = 'applied', decided_at = now(), decided_by = $2, applied_at = now() \
-             WHERE id = $1",
+             WHERE id = $1 AND status = 'pending'",
         )
         .bind(req.request_id)
         .bind(&req.approver)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        audit(
-            pool,
-            &req.approver,
-            "change_applied",
-            "change_request",
-            &req.request_id.to_string(),
-            serde_json::json!({
+        if updated.rows_affected() > 0 {
+            apply_change(&mut tx, &tenant_key, &change_class, &payload, &maker).await?;
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&req.approver)
+            .bind("change_applied")
+            .bind("change_request")
+            .bind(req.request_id.to_string())
+            .bind(serde_json::json!({
                 "request_id": req.request_id.to_string(),
                 "change_class": change_class,
                 "maker": maker,
@@ -681,10 +769,12 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
                 "payload": payload,
                 "applied_by": req.approver,
                 "approvals": approvals,
-            }),
-        )
-        .await?;
+            }))
+            .execute(&mut *tx)
+            .await?;
+        }
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -719,31 +809,48 @@ pub async fn reject_change(
             "a rejection carries its reason (FR-901)",
         ));
     }
-    sqlx::query(
+    // WS 2.3: the guarded transition is the gate — a concurrent decision
+    // sees zero rows and is refused instead of rewriting the outcome. The
+    // rejection and its record commit together.
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
         "UPDATE tenant_change_requests \
          SET status = 'rejected', decided_at = now(), decided_by = $2, reject_reason = $3 \
-         WHERE id = $1",
+         WHERE id = $1 AND status = 'pending'",
     )
     .bind(request_id)
     .bind(rejector)
     .bind(reason.trim())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        rejector,
-        "change_rejected",
-        "change_request",
-        &request_id.to_string(),
-        serde_json::json!({
-            "request_id": request_id.to_string(),
-            "rejector": rejector,
-            "reason": reason.trim(),
-            "maker": maker,
-            "why": why,
-        }),
+    if updated.rows_affected() == 0 {
+        let current: String =
+            sqlx::query_scalar("SELECT status FROM tenant_change_requests WHERE id = $1")
+                .bind(request_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        return Err(Error::refused(format!(
+            "the request is already {current} (Q-31)"
+        )));
+    }
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(rejector)
+    .bind("change_rejected")
+    .bind("change_request")
+    .bind(request_id.to_string())
+    .bind(serde_json::json!({
+        "request_id": request_id.to_string(),
+        "rejector": rejector,
+        "reason": reason.trim(),
+        "maker": maker,
+        "why": why,
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -769,24 +876,29 @@ pub async fn set_tenant_jurisdiction_scope(
             "a jurisdiction scope entry must be named (Q-29)",
         ));
     }
+    // WS 2.3: the scope change and its record commit together.
+    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         "UPDATE tenants SET jurisdiction_scope = $2 WHERE tenant_key = $1",
     )
     .bind(tenant_key)
     .bind(serde_json::json!(cleaned))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(Error::NotFound(format!("tenant {tenant_key}")));
     }
-    audit(
-        pool,
-        actor,
-        "tenant_jurisdiction_scope_set",
-        "tenant",
-        tenant_key,
-        serde_json::json!({ "scopes": cleaned }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(actor)
+    .bind("tenant_jurisdiction_scope_set")
+    .bind("tenant")
+    .bind(tenant_key)
+    .bind(serde_json::json!({ "scopes": cleaned }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }

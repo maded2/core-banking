@@ -37,28 +37,6 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
-async fn audit(
-    pool: &PgPool,
-    actor: &str,
-    action: &str,
-    entity_type: &str,
-    entity_id: &str,
-    detail: serde_json::Value,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(actor)
-    .bind(action)
-    .bind(entity_type)
-    .bind(entity_id)
-    .bind(detail)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Control parameters (FR-616 pattern: configuration, never hard-coded)
 // ---------------------------------------------------------------------------
@@ -79,6 +57,8 @@ pub async fn set_fraud_setting(
     value: serde_json::Value,
     actor: &str,
 ) -> Result<()> {
+    // WS 2.3: the setting and its record commit together.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO fraud_control_settings (setting, value, updated_at, actor) \
          VALUES ($1, $2, now(), $3) \
@@ -88,17 +68,20 @@ pub async fn set_fraud_setting(
     .bind(setting)
     .bind(&value)
     .bind(actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        actor,
-        "fraud_setting_set",
-        "fraud_control",
-        setting,
-        serde_json::json!({ "setting": setting, "value": value }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(actor)
+    .bind("fraud_setting_set")
+    .bind("fraud_control")
+    .bind(setting)
+    .bind(serde_json::json!({ "setting": setting, "value": value }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -273,43 +256,71 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
         return Err(Error::refused(format!("this hold is already {status}")));
     }
     if expires_at <= Utc::now() {
-        sqlx::query(
+        // WS 2.3: the lapse and its record commit together.
+        let mut tx = pool.begin().await?;
+        let updated = sqlx::query(
             "UPDATE hold_details SET status = 'expired' WHERE id = $1 AND status = 'active'",
         )
         .bind(hold_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        audit(
-            pool,
-            actor,
-            "hold_expired",
-            "hold",
-            &hold_id.to_string(),
-            serde_json::json!({ "kind": kind }),
+        if updated.rows_affected() == 0 {
+            let current: String =
+                sqlx::query_scalar("SELECT status FROM hold_details WHERE id = $1")
+                    .bind(hold_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            return Err(Error::refused(format!("this hold is already {current}")));
+        }
+        sqlx::query(
+            "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+             VALUES ($1, $2, $3, $4, $5)",
         )
+        .bind(actor)
+        .bind("hold_expired")
+        .bind("hold")
+        .bind(hold_id.to_string())
+        .bind(serde_json::json!({ "kind": kind }))
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         return Err(Error::refused(
             "the hold passed its disclosed expiry — it has lapsed; release is not \
              permitted (FR-304, Q-12)",
         ));
     }
-    sqlx::query(
+    // WS 2.3: the guarded transition is the gate — a concurrent releaser
+    // sees zero rows and is refused instead of recording a release that
+    // never happened.
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
         "UPDATE hold_details SET status = 'released', released_by = $2, released_at = now() \
          WHERE id = $1 AND status = 'active'",
     )
     .bind(hold_id)
     .bind(actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        actor,
-        "hold_released",
-        "hold",
-        &hold_id.to_string(),
-        serde_json::json!({ "kind": kind }),
+    if updated.rows_affected() == 0 {
+        let current: String =
+            sqlx::query_scalar("SELECT status FROM hold_details WHERE id = $1")
+                .bind(hold_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        return Err(Error::refused(format!("this hold is already {current}")));
+    }
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(actor)
+    .bind("hold_released")
+    .bind("hold")
+    .bind(hold_id.to_string())
+    .bind(serde_json::json!({ "kind": kind }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -342,6 +353,8 @@ pub async fn clear_screening_block(
     if reason.trim().is_empty() {
         return Err(Error::validation("an override needs a reason"));
     }
+    // WS 2.3: the override and its record commit together.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO screening_overrides (id, decision_id, overridden_by, reason) \
          VALUES ($1, $2, $3, $4)",
@@ -350,17 +363,20 @@ pub async fn clear_screening_block(
     .bind(decision_id)
     .bind(actor)
     .bind(reason.trim())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        actor,
-        "screening_block_overridden",
-        "screening_decision",
-        &decision_id.to_string(),
-        serde_json::json!({ "origin": origin, "reason": reason.trim() }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(actor)
+    .bind("screening_block_overridden")
+    .bind("screening_decision")
+    .bind(decision_id.to_string())
+    .bind(serde_json::json!({ "origin": origin, "reason": reason.trim() }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -411,7 +427,10 @@ pub async fn freeze_account(pool: &PgPool, req: FreezeRequest) -> Result<Uuid> {
         None => return Err(Error::NotFound(format!("account {}", req.account_id))),
     }
 
+    // WS 2.3: the freeze record, the status change and the audit commit
+    // together. (The double-freeze race is lifecycle territory — WS 2.4.)
     let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO account_freezes (id, account_id, reason, scope, requested_by, expires_at) \
          VALUES ($1, $2, $3, $4, $5, now() + make_interval(hours => $6))",
@@ -422,25 +441,28 @@ pub async fn freeze_account(pool: &PgPool, req: FreezeRequest) -> Result<Uuid> {
     .bind(&req.scope)
     .bind(&req.actor)
     .bind(req.duration_hours as i32)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE accounts SET status = 'frozen' WHERE id = $1")
         .bind(req.account_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    audit(
-        pool,
-        &req.actor,
-        "account_frozen",
-        "account",
-        &req.account_id.to_string(),
-        serde_json::json!({
-            "reason": req.reason.trim(),
-            "scope": req.scope,
-            "duration_hours": req.duration_hours,
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(&req.actor)
+    .bind("account_frozen")
+    .bind("account")
+    .bind(req.account_id.to_string())
+    .bind(serde_json::json!({
+        "reason": req.reason.trim(),
+        "scope": req.scope,
+        "duration_hours": req.duration_hours,
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -463,26 +485,32 @@ pub async fn unfreeze_account(pool: &PgPool, account_id: Uuid, actor: &str, reas
         }
         None => return Err(Error::NotFound(format!("account {account_id}"))),
     }
+    // WS 2.3: the close-out, the status change and the audit commit
+    // together.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE account_freezes SET ended_at = now(), end_reason = $2 \
          WHERE account_id = $1 AND ended_at IS NULL",
     )
     .bind(account_id)
     .bind(reason.trim())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE accounts SET status = 'open' WHERE id = $1 AND status = 'frozen'")
         .bind(account_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    audit(
-        pool,
-        actor,
-        "account_unfrozen",
-        "account",
-        &account_id.to_string(),
-        serde_json::json!({ "reason": reason.trim() }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(actor)
+    .bind("account_unfrozen")
+    .bind("account")
+    .bind(account_id.to_string())
+    .bind(serde_json::json!({ "reason": reason.trim() }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }

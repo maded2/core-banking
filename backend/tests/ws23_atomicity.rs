@@ -30,6 +30,7 @@ use corebank_backend::service::deposits::{self, DepositRequest};
 use corebank_backend::service::disputes::{
     self, Outcome, ProvisionalCreditRequest, RaiseDisputeRequest, ResolveDisputeRequest,
 };
+use corebank_backend::service::fraud::{self, NewHold};
 use rust_decimal::Decimal;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -349,5 +350,69 @@ async fn concurrent_dispute_resolutions_record_one_outcome() {
         .await
         .unwrap();
         assert_eq!(outcomes, 1, "round {round}: exactly one outcome is recorded");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FR-304 / Q-12: a hold is released once — the guarded transition's row
+// count is checked, so a losing racer is refused instead of recording a
+// release that never happened.
+// ---------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_hold_releases_record_one_release() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    let a = open_acct(&db, "CURRENT").await;
+    // A hold must hang off a real movement (hold_details CHECK) — the
+    // opening deposit is the anchor.
+    fund(&db, a, Currency::Gbp, "100.00").await;
+    let mv = opening_movement(&db, a).await;
+
+    for round in 1..=2 {
+        let hold_id = fraud::insert_hold(
+            &db.pool,
+            &NewHold {
+                payment_id: None,
+                movement_id: Some(mv),
+                account_id: a,
+                kind: "velocity",
+                reason: "burst of outflows under test",
+                amount: d("50.00"),
+                currency: "GBP",
+                authorising_party: "fraud-engine",
+                expiry_hours: 72,
+            },
+        )
+        .await
+        .unwrap();
+
+        let ready = Arc::new(AtomicUsize::new(0));
+        let spawn_release = |pool: sqlx::PgPool, ready: Arc<AtomicUsize>| {
+            tokio::spawn(async move {
+                ready.fetch_add(1, Ordering::SeqCst);
+                while ready.load(Ordering::SeqCst) < 3 {
+                    tokio::task::yield_now().await;
+                }
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                fraud::release_hold(&pool, hold_id, "staff").await
+            })
+        };
+        let (v1, v2, v3) = tokio::join!(
+            spawn_release(db.pool.clone(), ready.clone()),
+            spawn_release(db.pool.clone(), ready.clone()),
+            spawn_release(db.pool.clone(), ready),
+        );
+        let results = [v1.unwrap(), v2.unwrap(), v3.unwrap()];
+        let oks = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(oks, 1, "round {round}: the hold is released once");
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM audit_log WHERE action = 'hold_released'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, round, "round {round}: one release record per round");
     }
 }
