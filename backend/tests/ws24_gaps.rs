@@ -15,7 +15,7 @@
 
 mod common;
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use common::TestDb;
 use corebank_backend::money::{Currency, Money};
 use corebank_backend::service::accounts::{self, OpenAccountRequest};
@@ -25,7 +25,11 @@ use corebank_backend::service::credits::{
 use corebank_backend::service::disputes::{
     self, Outcome, RaiseDisputeRequest, ResolveDisputeRequest,
 };
+use corebank_backend::service::fraud;
 use corebank_backend::service::lifecycle;
+use corebank_backend::service::payments::{
+    self, AddBeneficiaryRequest, RecordSchemeStatusRequest, SubmitPaymentRequest,
+};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
@@ -358,4 +362,135 @@ async fn resolving_a_dispute_records_late_deadlines_as_breached() {
     .await
     .unwrap();
     assert_eq!(reb, "met", "an on-time deadline settles as met");
+}
+
+// ---------------------------------------------------------------------------
+// FR-805 (WS 2.4): a scheme 'completed' deferred by a fraud hold does not
+// wait forever — releasing the hold finalises the completion the scheme
+// already reported: the payment completes at the scheme's own timestamp
+// and its reservation is captured (TR-22).
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn releasing_a_hold_finalises_the_completion_it_deferred() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    sqlx::query(
+        "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
+         funding_cut_off, instant_available, value_date_lag_days, \
+         fee_vendor, fee_correspondent, fee_scheme) \
+         VALUES ('GBP', '10:00', '16:00', '12:00', false, 1, 5.00, 3.00, 2.00)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
+         VALUES ('fps', 'ACSC', 'completed')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let a = open_acct(&db, "CURRENT").await;
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, initiated_by) \
+         VALUES ($1, $2, 'GBP', '200.00', 'credit', '2026-01-05', '2026-01-05', \
+         'cleared', 'opening', 'system')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(a)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let b = payments::add_beneficiary(
+        &db.pool,
+        AddBeneficiaryRequest {
+            account_id: a,
+            name: "Acme Supplies Ltd".into(),
+            currency: "GBP".into(),
+            scheme_details: serde_json::json!({}),
+            actor: "customer-app".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let sub = payments::submit_payment(
+        &db.pool,
+        SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: a,
+            beneficiary_id: b.id,
+            currency: "GBP".into(),
+            amount: d("100.00"),
+            reference: None,
+            instant_requested: false,
+            accept_post_funding: false,
+            actor: "customer-app".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // A fraud hold stands on the payment.
+    let hold = fraud::insert_hold(
+        &db.pool,
+        &fraud::NewHold {
+            payment_id: Some(sub.payment_id),
+            movement_id: None,
+            account_id: a,
+            kind: "first_time_beneficiary",
+            reason: "first payment to this beneficiary",
+            amount: d("100.00"),
+            currency: "GBP",
+            authorising_party: "fraud-ops",
+            expiry_hours: 24,
+        },
+    )
+    .await
+    .unwrap();
+
+    // The scheme reports completion while the hold is active: deferred —
+    // the payment waits.
+    let reported = NaiveDateTime::parse_from_str("2026-01-10 12:00:00", "%Y-%m-%d %H:%M:%S")
+        .unwrap()
+        .and_utc();
+    payments::record_scheme_status(
+        &db.pool,
+        RecordSchemeStatusRequest {
+            payment_id: sub.payment_id,
+            scheme: "fps".into(),
+            scheme_code: "ACSC".into(),
+            occurred_at: reported,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    assert_eq!(status.state, "pending", "the hold defers the completion");
+
+    // Releasing the hold finalises what the scheme already reported.
+    fraud::release_hold(&db.pool, hold, "fraud-ops").await.unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    assert_eq!(
+        status.state, "completed",
+        "the deferred completion finalises on release"
+    );
+    assert_eq!(
+        status.completed_at,
+        Some(reported),
+        "the payment completes at the scheme's own timestamp"
+    );
+
+    // TR-22 capture: the reservation became the real debit.
+    let reservation: String =
+        sqlx::query_scalar("SELECT status FROM movements WHERE id = $1")
+            .bind(sub.reservation_movement_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        reservation, "cleared",
+        "the reservation is captured at finalisation"
+    );
 }

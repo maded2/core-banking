@@ -369,8 +369,11 @@ async fn hold_blocks_completion_until_released() {
     assert_eq!(row.status, "released");
     assert_eq!(row.released_by.as_deref(), Some("fraud-ops"));
 
-    // The same scheme event now completes the payment.
-    assert_eq!(scheme_event(&db, sub.payment_id, "ACSC").await, "completed");
+    // Releasing the hold finalises the deferred completion itself — the
+    // payment completes at the scheme's reported time (WS 2.4 / FR-805);
+    // re-reporting to a completed payment is refused as final.
+    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    assert_eq!(status.state, "completed");
 
     let deferred: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action = 'completion_deferred_by_hold'",

@@ -244,14 +244,17 @@ pub async fn insert_hold(pool: &PgPool, hold: &NewHold<'_>) -> Result<Uuid> {
 /// can no longer be released, and (by its disclosed expiry) it no longer
 /// blocks (Q-12).
 pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<()> {
-    let row = sqlx::query("SELECT kind, status, expires_at FROM hold_details WHERE id = $1")
-        .bind(hold_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("hold {hold_id}")))?;
+    let row = sqlx::query(
+        "SELECT kind, status, expires_at, payment_id FROM hold_details WHERE id = $1",
+    )
+    .bind(hold_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("hold {hold_id}")))?;
     let kind: String = row.try_get("kind")?;
     let status: String = row.try_get("status")?;
     let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+    let payment_id: Option<Uuid> = row.try_get("payment_id")?;
     if status != "active" {
         return Err(Error::refused(format!("this hold is already {status}")));
     }
@@ -320,6 +323,79 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
     .bind(serde_json::json!({ "kind": kind }))
     .execute(&mut *tx)
     .await?;
+
+    // WS 2.4 / FR-805: a scheme 'completed' deferred by this hold does
+    // not wait forever — with the hold released and no other active hold
+    // standing, the completion the scheme already reported is finalised
+    // here: the payment completes at the scheme's own timestamp and the
+    // reservation is captured (TR-22). A lapsed hold is not swept (the
+    // skeleton has no sweeper): its deferral waits for the next event.
+    if let Some(payment_id) = payment_id {
+        let deferred_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT occurred_at FROM payment_events \
+             WHERE payment_id = $1 AND event_type = 'scheme_status' \
+               AND detail->'completion_deferred_by_hold'->>'hold_id' = $2 \
+             ORDER BY occurred_at DESC LIMIT 1",
+        )
+        .bind(payment_id)
+        .bind(hold_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(occurred_at) = deferred_at {
+            // Another active hold still blocks the completion.
+            let others: i64 = sqlx::query_scalar(
+                "SELECT count(*)::bigint FROM hold_details \
+                 WHERE payment_id = $1 AND status = 'active' AND expires_at > now()",
+            )
+            .bind(payment_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if others == 0 {
+                let completed = sqlx::query(
+                    "UPDATE payments SET status = 'completed', completed_at = $2 \
+                     WHERE id = $1 AND status = 'pending'",
+                )
+                .bind(payment_id)
+                .bind(occurred_at)
+                .execute(&mut *tx)
+                .await?;
+                if completed.rows_affected() > 0 {
+                    // TR-22 capture: the reservation becomes the real debit.
+                    let reservation: Option<Uuid> = sqlx::query_scalar(
+                        "SELECT reservation_movement_id FROM payments WHERE id = $1",
+                    )
+                    .bind(payment_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if let Some(reservation_id) = reservation {
+                        sqlx::query(
+                            "UPDATE movements SET status = 'cleared', \
+                             reason = 'payment completed; capacity reservation captured' \
+                             WHERE id = $1 AND status = 'held'",
+                        )
+                        .bind(reservation_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    sqlx::query(
+                        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                         VALUES ($1, $2, $3, $4, $5)",
+                    )
+                    .bind(actor)
+                    .bind("completion_finalised_after_hold_release")
+                    .bind("payment")
+                    .bind(payment_id.to_string())
+                    .bind(serde_json::json!({
+                        "hold_id": hold_id.to_string(),
+                        "occurred_at": occurred_at,
+                    }))
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+    }
+
     tx.commit().await?;
     Ok(())
 }
