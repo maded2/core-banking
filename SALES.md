@@ -1,8 +1,8 @@
 # Core Banking Platform — Sales Overview
 
-**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 236 acceptance tests.**
+**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 239 acceptance tests.**
 
-This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-19), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`, 40 commits — one per story).
+This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-19), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 43 commits: 37 story commits — one per story — plus baseline, scaffold, harness and documentation.
 
 **Appendix A** carries the functional deep-dive: the enforced behaviour of every domain — the rules the system applies, the refusals it emits, and the state machines the schema enforces.
 
@@ -93,12 +93,13 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 | Metric | Value |
 |---|---|
 | User stories delivered | **37 / 37** across 10 epics, strict ATDD (Red → Green → Refactor → Commit) |
-| Git commits | **40** — one per story plus baseline and scaffold |
-| Tests | **236** (233 integration + 3 unit) in **38 suites** |
-| Test-to-code ratio | **> 1 : 1** (17.0k lines of tests vs 13.4k lines of source) |
+| Git commits | **43** — 37 story commits plus baseline, scaffold, harness and documentation |
+| Tests | **239** (236 integration + 3 unit) in **38 suites** |
+| Test-to-code ratio | **> 1 : 1** (17.3k lines of tests vs 13.4k lines of source) |
 | Mocks | **Zero.** Every test runs real SQL against real PostgreSQL with real triggers and real isolation (per-test schemas) |
 | Lints | **clippy: 0 warnings**, enforced on every commit |
-| Functional coverage | **90.4%** of public API directly exercised; remainder are internal helpers covered through their public entry points |
+| Line coverage | **93.94%** of executable lines (5,116/5,446), instrumented across the full suite (cargo-tarpaulin); **94.9%** over the 21 domain-service modules (5,059/5,333) — every module ≥ 89%, three at 100%. The largest uncovered blocks are the dev scaffold (`main.rs`), the schema-application helpers (the test harness applies the DDL directly), data-record accessors, and service edge branches |
+| Functional coverage | **92.8%** of the public API directly exercised (116/125, counting unit tests); remainder: internal helpers covered through their public entry points, schema-application helpers the harness bypasses, and one display helper |
 | Database schema | 56 tables, 1,352 lines — append-only triggers, composite tenant keys, idempotency PKs |
 
 The tests pin **behaviour, not just shapes**: idempotent replays, append-only enforcement, no retroactivity, fail-closed conversions, segregation, limit layering, hold expiry, screening-override contrast, freeze semantics, cross-tenant isolation, migration parity, closure without stranded money, dormancy inbound-only, fee predictability, dispute clocks, reimbursement deadlines.
@@ -123,7 +124,7 @@ The tests pin **behaviour, not just shapes**: idempotent replays, append-only en
 
 Honesty is a feature, especially with technical due diligence:
 
-**Today:** the complete domain core as a Rust library with the full 236-test acceptance suite, the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, every open question is documented with the choice made.
+**Today:** the complete domain core as a Rust library with the full 239-test acceptance suite, the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, every open question is documented with the choice made.
 
 **Next integration steps (staged, not speculative):**
 - **HTTP API layer** — the technical requirements target API-first delivery (99.99%, ACID + events); the domain core is the tested foundation it will expose.
@@ -135,7 +136,7 @@ Honesty is a feature, especially with technical due diligence:
 ## Why buyers choose this
 
 1. **You can hand it to a regulator.** Append-only ledger, full attribution, effective-dated configuration, requirement traceability — the evidence is the repo.
-2. **You can hand it to an acquirer.** 40 clean commits, one per story, strict ATDD, zero mocks, clippy-zero, test-to-code above 1:1. Due diligence is a reading exercise, not an archaeology dig.
+2. **You can hand it to an acquirer.** 43 clean commits, strict ATDD, zero mocks, clippy-zero, test-to-code above 1:1, 93.9% measured line coverage. Due diligence is a reading exercise, not an archaeology dig.
 3. **You can migrate onto it without fear.** The parity gate (R-08) means cut-over commits only when the numbers prove they should.
 4. **You can run many brands on it.** Structural tenant isolation with per-tenant governance — products, rates, fees, limits, disclosures, change authority.
 5. **You inherit the thinking, not just the code.** The decision record (DR-01…DR-19), the options analysis, and the open-questions register come with the system — every negotiable question has a documented choice and rationale.
@@ -144,7 +145,7 @@ Honesty is a feature, especially with technical due diligence:
 
 ## Next steps
 
-- **Technical evaluation**: run the suite (`make test` — 236 tests against a stock PostgreSQL), read the decision record, walk the story map.
+- **Technical evaluation**: run the suite (`make test` — 239 tests against a stock PostgreSQL), read the decision record, walk the story map.
 - **Pilot scoping**: pick an operating mode (launch / replacement / BaaS) and a first domain slice; the migration engine and the parity gate make even a replacement pilot reversible by design.
 - **Integration planning**: the HTTP API and event layers are the next wiring steps on a frozen, fully-tested domain core.
 
@@ -152,7 +153,7 @@ Honesty is a feature, especially with technical due diligence:
 
 ## Appendix A — Functional deep-dive: enforced behaviour
 
-*What follows is the functional surface as **enforced behaviour** — the rules the system applies and the refusals it emits. Every line corresponds to a test in the acceptance suite (233 integration tests pin these contracts), a verbatim refusal message in the code, or a schema CHECK constraint. Refusals carry plain-language reasons (FR-806); a selection is quoted throughout.*
+*What follows is the functional surface as **enforced behaviour** — the rules the system applies and the refusals it emits. Every line corresponds to a test in the acceptance suite (236 integration tests pin these contracts), a verbatim refusal message in the code, or a schema CHECK constraint. Refusals carry plain-language reasons (FR-806); a selection is quoted throughout.*
 
 ### A.1 Accounts, products & tenancy
 - Opening grants an identifier counterparties can use (FR-1003), zero balances per eligible currency, and is recorded in the audit trail; initial funding records the money.
