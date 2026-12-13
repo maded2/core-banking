@@ -1191,12 +1191,23 @@ BEGIN
           OR NEW.reference IS DISTINCT FROM OLD.reference
           OR NEW.source_of_funds IS DISTINCT FROM OLD.source_of_funds
           OR NEW.ownership_class IS DISTINCT FROM OLD.ownership_class
-          OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at)
+          OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at
+          OR NEW.initiated_by IS DISTINCT FROM OLD.initiated_by
+          OR NEW.approved_by IS DISTINCT FROM OLD.approved_by)
     THEN
         RAISE EXCEPTION '% is append-only: only status and reason may change',
             TG_TABLE_NAME;
     END IF;
     IF TG_TABLE_NAME = 'movements' THEN
+        -- WS 2.4: cleared, failed and cancelled are dead ends — the ledger
+        -- never un-settles, un-fails or un-cancels a movement.
+        IF (OLD.status = 'cleared' AND NEW.status IN ('cancelled', 'failed'))
+            OR (OLD.status = 'failed' AND NEW.status = 'cleared')
+            OR (OLD.status = 'cancelled' AND NEW.status = 'cleared')
+        THEN
+            RAISE EXCEPTION 'movement is % — it cannot move to %',
+                OLD.status, NEW.status;
+        END IF;
         -- status/reason-only transition: permitted lifecycle event.
         RETURN NEW;
     END IF;

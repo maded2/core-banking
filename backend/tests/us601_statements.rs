@@ -364,7 +364,25 @@ async fn search_and_export_transactions() {
     let a = open_acct(&db, "SAVINGS", Uuid::now_v7()).await;
     let b = open_acct(&db, "SAVINGS", Uuid::now_v7()).await;
     fund(&db, a, Currency::Gbp, "1000.00").await;
-    let failed = fund(&db, a, Currency::Gbp, "50.00").await;
+    // WS 2.4: cleared is a dead end — a failed item is a deposit that never
+    // cleared (received → failed), the cheque-return shape us004 uses.
+    let failed = deposits::deposit(
+        &db.pool,
+        DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: a,
+            money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
+            channel: "opening".into(),
+            counterparty: None,
+            value_date: date("2026-01-01"),
+            booking_date: date("2026-01-01"),
+            source_of_funds: None,
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
     sqlx::query("UPDATE movements SET status = 'failed' WHERE id = $1")
         .bind(failed)
         .execute(&db.pool)
