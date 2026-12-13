@@ -1,0 +1,93 @@
+//! The one truth for balance figures (implementation-plan WS 2.1).
+//!
+//! Every consumer — the current view (`deposits::balance_view`), the
+//! temporal snapshot (`statements`), the interest basis, the
+//! conditional-fee threshold and the closure preview/residual — computes
+//! booked/available through this single helper. Before WS 2.1 the surfaces
+//! carried separate inline SQL and diverged: a payment reservation is a
+//! held debit (TR-22), the snapshot counted it against booked while the
+//! current view did not — and then subtracted `held` again, double-counting
+//! the reservation against available.
+//!
+//! Canonical formula (FR-302 / FR-701 / FR-703 / TR-22):
+//!   booked    = credits not failed/cancelled
+//!             − debits not failed/cancelled/held/received
+//!   available = booked − held − pending credits − pending debits
+//!
+//! Money committed out but not final (held reservations, received debits)
+//! reduces availability only — it is not booked. Each bucket is subtracted
+//! exactly once.
+
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use sqlx::{Postgres, Row};
+use uuid::Uuid;
+
+use crate::error::Result;
+use crate::money::Currency;
+
+/// The five distinguishable figures, computed identically everywhere.
+#[derive(Debug, Clone, Copy)]
+pub struct BalanceFigures {
+    pub booked: Decimal,
+    pub available: Decimal,
+    /// All held amounts (credits and debits).
+    pub held: Decimal,
+    /// Received credits.
+    pub pending: Decimal,
+    /// Received debits — money committed out but not yet final.
+    pub pending_debits: Decimal,
+}
+
+/// Compute the canonical balance figures for one account and currency,
+/// optionally value-dated (`as_of`: movements with `value_date <= as_of`
+/// only; `None` = everything — the current view). Accepts any SQLx
+/// executor, so it works inside a transaction as well as against a pool.
+pub async fn compute_balance_snapshot<'e, E>(
+    exec: E,
+    account_id: Uuid,
+    currency: Currency,
+    as_of: Option<NaiveDate>,
+) -> Result<BalanceFigures>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let row = sqlx::query(
+        "SELECT \
+           coalesce(sum(CASE WHEN direction = 'credit' \
+                             AND status NOT IN ('failed','cancelled') \
+                             THEN amount ELSE 0 END), 0) AS credit_sum, \
+           coalesce(sum(CASE WHEN direction = 'debit' \
+                             AND status NOT IN ('failed','cancelled','held','received') \
+                             THEN amount ELSE 0 END), 0) AS debit_sum, \
+           coalesce(sum(CASE WHEN status = 'held' THEN amount ELSE 0 END), 0) AS held, \
+           coalesce(sum(CASE WHEN status = 'received' AND direction = 'credit' \
+                             THEN amount ELSE 0 END), 0) AS pending, \
+           coalesce(sum(CASE WHEN status = 'received' AND direction = 'debit' \
+                             THEN amount ELSE 0 END), 0) AS pending_debits \
+         FROM movements \
+         WHERE account_id = $1 AND currency = $2 \
+           AND ($3::date IS NULL OR value_date <= $3)",
+    )
+    .bind(account_id)
+    .bind(currency.code())
+    .bind(as_of)
+    .fetch_one(exec)
+    .await?;
+
+    let credit: Decimal = row.try_get("credit_sum")?;
+    let debit: Decimal = row.try_get("debit_sum")?;
+    let held: Decimal = row.try_get("held")?;
+    let pending: Decimal = row.try_get("pending")?;
+    let pending_debits: Decimal = row.try_get("pending_debits")?;
+
+    let booked = credit - debit;
+    let available = booked - held - pending - pending_debits;
+    Ok(BalanceFigures {
+        booked,
+        available,
+        held,
+        pending,
+        pending_debits,
+    })
+}

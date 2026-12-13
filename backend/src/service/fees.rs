@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Currency;
+use crate::service::balance;
 
 async fn audit(
     pool: &PgPool,
@@ -308,7 +309,9 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
         .fetch_optional(pool)
         .await?;
         match rate {
-            Some(r) => (amount * r, settlement_ccy),
+            // BR-04 / WS 2.1: settlement never writes sub-minor units —
+            // a yen fee settles as whole yen, rounded once here.
+            Some(r) => ((amount * r).round_dp(settlement_ccy.exponent()), settlement_ccy),
             None => {
                 let reason = format!(
                     "no {charge_ccy}→{settlement_ccy} conversion rate on the fx_rates \
@@ -468,18 +471,15 @@ pub async fn run_fee_sweep(
                     let Some(threshold) = threshold else {
                         continue;
                     };
-                    let booked: Decimal = sqlx::query_scalar(
-                        "SELECT coalesce(sum(CASE WHEN direction = 'credit' \
-                          THEN amount ELSE -amount END), 0) \
-                         FROM movements \
-                         WHERE account_id = $1 AND currency = $2 AND value_date <= $3 \
-                           AND status NOT IN ('failed', 'cancelled')",
+                    // WS 2.1: the same canonical booked basis (service::balance).
+                    let booked = balance::compute_balance_snapshot(
+                        pool,
+                        account_id,
+                        charge_ccy,
+                        Some(as_of),
                     )
-                    .bind(account_id)
-                    .bind(charge_ccy.code())
-                    .bind(as_of)
-                    .fetch_one(pool)
-                    .await?;
+                    .await?
+                    .booked;
                     if booked >= threshold {
                         continue;
                     }

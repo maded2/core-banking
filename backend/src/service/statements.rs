@@ -14,12 +14,13 @@
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::model::Direction;
 use crate::money::Currency;
+use crate::service::balance;
 use crate::service::deposits::{fetch_movement, MOVEMENT_COLS};
 
 #[derive(Debug)]
@@ -75,41 +76,22 @@ pub struct Statement {
     pub basis: String,
 }
 
-const BASIS: &str = "booked counts every movement except failed and cancelled; \
-     available is booked minus held and pending (received) amounts; \
-     held and pending are shown separately so no figure is bare 'balance'; \
-     accrued interest is shown separately, unrounded, and is not part of \
-     booked until it is capitalised";
+const BASIS: &str = "booked counts every arrival and every cleared departure — \
+     held and received debits reduce availability only, never booked; \
+     available is booked minus held, pending credits and pending debits, \
+     each subtracted once; held and pending are shown separately so no \
+     figure is bare 'balance'; accrued interest is shown separately, \
+     unrounded, and is not part of booked until it is capitalised";
 
 /// Snapshot of booked/available/held/pending for movements value-dated on
 /// or before `on` (FR-706 temporal view; FR-302 classification).
 async fn snapshot(pool: &PgPool, account_id: Uuid, currency: Currency, on: NaiveDate) -> Result<BalanceSnapshot> {
-    let row = sqlx::query(
-        "SELECT \
-           coalesce(sum(CASE WHEN direction = 'credit' \
-                             AND status NOT IN ('failed','cancelled') \
-                             THEN amount ELSE 0 END), 0) AS credit_sum, \
-           coalesce(sum(CASE WHEN direction = 'debit' \
-                             AND status NOT IN ('failed','cancelled') \
-                             THEN amount ELSE 0 END), 0) AS debit_sum, \
-           coalesce(sum(CASE WHEN status = 'held' THEN amount ELSE 0 END), 0) AS held, \
-           coalesce(sum(CASE WHEN status = 'received' THEN amount ELSE 0 END), 0) AS pending \
-         FROM movements \
-         WHERE account_id = $1 AND currency = $2 AND value_date <= $3",
-    )
-    .bind(account_id)
-    .bind(currency.code())
-    .bind(on)
-    .fetch_one(pool)
-    .await?;
-
-    let credit: Decimal = row.try_get("credit_sum")?;
-    let debit: Decimal = row.try_get("debit_sum")?;
-    let held: Decimal = row.try_get("held")?;
-    let pending: Decimal = row.try_get("pending")?;
-
-    let booked = credit - debit;
-    let available = booked - held - pending;
+    // WS 2.1: one truth — the shared canonical formula (service::balance),
+    // value-dated by `on`. The old inline SQL counted held reservation
+    // debits against booked and subtracted them again via `held`.
+    let figs = balance::compute_balance_snapshot(pool, account_id, currency, Some(on)).await?;
+    let booked = figs.booked;
+    let available = figs.available;
     // FR-206a / FR-607: accrued-but-not-capitalised interest, unrounded and
     // distinct — it is not part of booked until capitalised (FR-608). One
     // truth: the same figure the interest engine reports, restatement
@@ -126,8 +108,8 @@ async fn snapshot(pool: &PgPool, account_id: Uuid, currency: Currency, on: Naive
     Ok(BalanceSnapshot {
         booked,
         available,
-        held,
-        pending,
+        held: figs.held,
+        pending: figs.pending,
         accrued_interest,
         negative_debt,
     })
@@ -172,10 +154,19 @@ pub async fn statement(pool: &PgPool, req: StatementRequest) -> Result<Statement
     let mut running = opening.booked;
     for row in &rows {
         let movement = fetch_movement(row)?;
-        let affects_booked = !matches!(
+        // WS 2.1 canonical booked: held and received debits reduce
+        // availability only — they never enter the running booked figure.
+        let finalised = !matches!(
             movement.status,
             crate::model::MovementStatus::Failed | crate::model::MovementStatus::Cancelled
         );
+        let affects_booked = finalised
+            && (matches!(movement.direction, Direction::Credit)
+                || !matches!(
+                    movement.status,
+                    crate::model::MovementStatus::Held
+                        | crate::model::MovementStatus::Received
+                ));
         if affects_booked {
             let sign = if movement.direction == Direction::Credit {
                 Decimal::ONE
@@ -191,14 +182,29 @@ pub async fn statement(pool: &PgPool, req: StatementRequest) -> Result<Statement
         });
     }
 
-    // FR-903: fees — every payment whose capacity reservation is
-    // value-dated in the period, whatever its outcome.
+    // FR-903 / WS 2.1: fees — scoped to the statement currency: captured
+    // or live payment fees (a failed payment's reservation is released,
+    // its fee never captured), plus fee-engine charges (channel 'fee')
+    // net of waivers (channel 'fee-waiver').
     let fees: Decimal = sqlx::query_scalar(
-        "SELECT coalesce(sum(p.fee_total), 0) \
-         FROM payments p JOIN movements m ON m.id = p.reservation_movement_id \
-         WHERE m.account_id = $1 AND m.value_date >= $2 AND m.value_date <= $3",
+        "SELECT coalesce(( \
+           SELECT sum(p.fee_total) FROM payments p \
+             JOIN movements m ON m.id = p.reservation_movement_id \
+            WHERE m.account_id = $1 AND p.currency = $2 AND p.status <> 'failed' \
+              AND m.value_date >= $3 AND m.value_date <= $4), 0) \
+         + coalesce(( \
+           SELECT sum(m.amount) FROM movements m \
+            WHERE m.account_id = $1 AND m.currency = $2 AND m.channel = 'fee' \
+              AND m.status NOT IN ('failed','cancelled') \
+              AND m.value_date >= $3 AND m.value_date <= $4), 0) \
+         - coalesce(( \
+           SELECT sum(m.amount) FROM movements m \
+            WHERE m.account_id = $1 AND m.currency = $2 AND m.channel = 'fee-waiver' \
+              AND m.status NOT IN ('failed','cancelled') \
+              AND m.value_date >= $3 AND m.value_date <= $4), 0)",
     )
     .bind(req.account_id)
+    .bind(req.currency.code())
     .bind(req.from)
     .bind(req.to)
     .fetch_one(pool)

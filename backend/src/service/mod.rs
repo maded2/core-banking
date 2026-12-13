@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod authority;
 pub mod audit;
+pub mod balance;
 pub mod batches;
 pub mod change_authority;
 pub mod conversion;

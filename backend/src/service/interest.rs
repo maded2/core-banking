@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Currency;
+use crate::service::balance;
 
 pub struct AccrualRequest {
     pub account_id: Uuid,
@@ -114,18 +115,15 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
     }
 
     // FR-601 / DR-12: the closing booked balance on the value date — the
-    // same basis statements use (value_date <= day; failed/cancelled out).
-    let booked: Decimal = sqlx::query_scalar(
-        "SELECT coalesce(sum(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) \
-         FROM movements \
-         WHERE account_id = $1 AND currency = $2 AND value_date <= $3 \
-           AND status NOT IN ('failed','cancelled')",
+    // same canonical basis the statements use (WS 2.1: service::balance).
+    let booked = balance::compute_balance_snapshot(
+        pool,
+        req.account_id,
+        req.currency,
+        Some(req.on_date),
     )
-    .bind(req.account_id)
-    .bind(req.currency.code())
-    .bind(req.on_date)
-    .fetch_one(pool)
-    .await?;
+    .await?
+    .booked;
 
     // FR-606: the minimum-balance condition, tested on the same basis as
     // accrual (FR-601). Suppression is recorded, never silent.

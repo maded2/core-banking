@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::service::authority;
+use crate::service::balance;
 use crate::service::fraud;
 use crate::model::{Direction, Movement, MovementStatus};
 use crate::money::{Currency, Money};
@@ -347,39 +348,20 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
 /// FR-302 / FR-701: what the customer can distinguish — booked, available,
 /// held, pending — plus the FR-211 debt disclosure when booked goes negative.
 pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -> Result<BalanceView> {
-    let row = sqlx::query(
-        "SELECT \
-           coalesce(sum(CASE WHEN direction = 'credit' \
-                             AND status NOT IN ('failed','cancelled') \
-                             THEN amount ELSE 0 END), 0) AS booked_credit, \
-           coalesce(sum(CASE WHEN direction = 'debit' \
-                             AND status NOT IN ('failed','cancelled','held') \
-                             THEN amount ELSE 0 END), 0) AS booked_debit, \
-           coalesce(sum(CASE WHEN status = 'held' THEN amount ELSE 0 END), 0) AS held, \
-           coalesce(sum(CASE WHEN status = 'received' AND direction = 'credit' \
-                             THEN amount ELSE 0 END), 0) AS pending, \
-           coalesce(sum(CASE WHEN status = 'received' AND direction = 'debit' \
-                             THEN amount ELSE 0 END), 0) AS pending_debits \
-         FROM movements WHERE account_id = $1 AND currency = $2",
-    )
-    .bind(account_id)
-    .bind(currency.code())
-    .fetch_one(pool)
-    .await?;
+    // WS 2.1: one truth — the shared canonical formula (service::balance).
+    let figs = balance::compute_balance_snapshot(pool, account_id, currency, None).await?;
+    let held = figs.held;
+    let pending = figs.pending;
+    let pending_debits = figs.pending_debits;
 
-    let credit: Decimal = row.try_get("booked_credit")?;
-    let debit: Decimal = row.try_get("booked_debit")?;
-    let held: Decimal = row.try_get("held")?;
-    let pending: Decimal = row.try_get("pending")?;
-    let pending_debits: Decimal = row.try_get("pending_debits")?;
-
-    let booked = (credit - debit).normalize();
+    let booked = figs.booked.normalize();
     // Available: cleared money, minus what is held, minus what is still
-    // pending. Held/received amounts are already inside booked.
+    // pending — each bucket subtracted exactly once (the old inline SQL
+    // double-counted held reservation debits against available).
     // Display values are normalised to the value's natural scale
     // (FR-206: computed unrounded, rounded for display) — whole yen for
     // JPY, for example.
-    let available = (booked - held - pending - pending_debits).normalize();
+    let available = figs.available.normalize();
 
     let negative_debt = (booked < Decimal::ZERO).then(|| {
         format!(

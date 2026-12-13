@@ -266,8 +266,9 @@ async fn closure_preview_states_what_closure_will_do() {
         .unwrap();
 
     let gbp = preview.per_currency.iter().find(|c| c.currency == Currency::Gbp).unwrap();
-    // Booked counts the held reservation debit: 1000 − 100.
-    assert_eq!(gbp.booked, d("900.00"));
+    // WS 2.1 canonical booked: the held reservation debit reduces
+    // availability only (TR-22) — booked stays at the funding figure.
+    assert_eq!(gbp.booked, d("1000.00"));
     assert_eq!(gbp.accrued_interest, d("0.10"), "FR-608: the accrual is disclosed");
     assert_eq!(gbp.held_count, 0);
     let eur = preview.per_currency.iter().find(|c| c.currency == Currency::Eur).unwrap();

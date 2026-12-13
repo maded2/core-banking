@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Currency;
+use crate::service::balance;
 use crate::service::interest::{self, SettleRequest};
 
 /// FR-1004: every outcome, stated before anything is executed.
@@ -119,17 +120,11 @@ pub async fn closure_preview(
     let mut per_currency = Vec::with_capacity(currencies.len());
     for code in currencies {
         let ccy: Currency = code.parse()?;
-        let booked: Decimal = sqlx::query_scalar(
-            "SELECT coalesce(sum(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) \
-             FROM movements \
-             WHERE account_id = $1 AND currency = $2 AND value_date <= $3 \
-               AND status NOT IN ('failed', 'cancelled')",
-        )
-        .bind(account_id)
-        .bind(ccy.code())
-        .bind(on_date)
-        .fetch_one(pool)
-        .await?;
+        // WS 2.1: the canonical booked figure (service::balance) — a held
+        // reservation debit reduces availability only, never booked.
+        let booked = balance::compute_balance_snapshot(pool, account_id, ccy, Some(on_date))
+            .await?
+            .booked;
         let accrued_interest = interest::accrued_interest(pool, account_id, ccy, on_date).await?;
         let held: (Decimal, i64) = sqlx::query_as(
             "SELECT coalesce(sum(amount), 0), count(*) FROM hold_details \
@@ -380,24 +375,29 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
     let schedules_cancelled = schedules.rows_affected() as i64;
 
     // FR-1004: the residual per currency — and its defined outcome.
-    let residual_rows = sqlx::query(
-        "SELECT currency, \
-           coalesce(sum(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) AS booked \
-         FROM movements \
+    // WS 2.1: the residual reads the same canonical booked figure per
+    // currency (service::balance), inside the disposition transaction.
+    let residual_ccies: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT currency FROM movements \
          WHERE account_id = $1 AND value_date <= $2 \
-           AND status NOT IN ('failed', 'cancelled') \
-         GROUP BY currency ORDER BY currency",
+         ORDER BY currency",
     )
     .bind(req.account_id)
     .bind(req.on_date)
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut per_currency = Vec::new();
-    for rrow in residual_rows {
-        let code: String = rrow.try_get("currency")?;
-        let residual: Decimal = rrow.try_get("booked")?;
+    let mut per_currency = Vec::with_capacity(residual_ccies.len());
+    for code in residual_ccies {
         let ccy: Currency = code.parse()?;
+        let residual = balance::compute_balance_snapshot(
+            &mut *tx,
+            req.account_id,
+            ccy,
+            Some(req.on_date),
+        )
+        .await?
+        .booked;
         let interest_settled = settled
             .iter()
             .find(|(c, _)| c == &code)
