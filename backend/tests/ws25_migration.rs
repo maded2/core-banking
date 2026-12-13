@@ -514,3 +514,42 @@ async fn beneficiary_references_never_cross_source_accounts() {
         "the schedule resolved its own source's beneficiary"
     );
 }
+
+// ---------------------------------------------------------------------------
+// FR-1111 (WS 2.5 item 5): parity or an explicit A-14 exception scopes the
+// cut-over — a book carrying neither is refused before anything moves, and
+// the declaration opens the way.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn commit_requires_parity_or_an_exception() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    let owner = Uuid::now_v7();
+    let batch = receive(&db, "platform", "Legacy Bank", "2026-01-31").await;
+    stage_opening(&db, batch, "src-1", "CURRENT", owner, "GBP", "100.00").await;
+
+    // No control totals, no declared exception: the cut-over is refused.
+    let err = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.to_lowercase().contains("control totals"),
+        "the refusal is actionable: {err}"
+    );
+    assert_eq!(owner_rows(&db, owner).await, 0, "the refusal moved nothing");
+
+    // The A-14 declaration scopes the parity gate — and the book commits.
+    migration::declare_migration_exception(
+        &db.pool,
+        batch,
+        "control_totals",
+        "the source supplied no control totals",
+        "migration-lead",
+    )
+    .await
+    .unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
+}

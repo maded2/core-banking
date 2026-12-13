@@ -637,8 +637,9 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     // commits only when it reconciles, or every difference beyond
     // tolerance is explained on the record. The gate runs before any
     // mutation: a refused commit moves nothing. A-14: a declared
-    // exception bounds the reconciliation; no totals and no exception
-    // scope it — with the seam disclosing, never silently.
+    // exception bounds the reconciliation; no totals and no exception is
+    // refused — parity or an explicit A-14 exception scopes the cut-over
+    // (WS 2.5 item 5).
     let exception_declared: bool = sqlx::query_scalar(
         "SELECT count(*) > 0 FROM migration_exceptions \
          WHERE batch_id = $1 AND kind = 'declared_exception' AND scope = 'control_totals'",
@@ -652,6 +653,16 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     .bind(batch_id)
     .fetch_one(pool)
     .await?;
+    // FR-1111 (WS 2.5 item 5): parity or an explicit A-14 exception
+    // scopes the cut-over — a book carrying neither is refused before
+    // anything moves.
+    if totals_count == 0 && !exception_declared {
+        return Err(Error::refused(
+            "the book carries no control totals and no declared exception — \
+             stage control totals, or declare the A-14 exception, to scope \
+             the cut-over (FR-1111)",
+        ));
+    }
     let report = if totals_count > 0 && !exception_declared {
         Some(run_reconciliation(pool, batch_id).await?)
     } else {
@@ -1973,16 +1984,22 @@ async fn run_reconciliation(pool: &PgPool, batch_id: Uuid) -> Result<DiffReport>
         .filter(|dd| dd.beyond_tolerance && dd.explained)
         .count();
     let provided = !total_rows.is_empty();
-    let note = if provided {
-        None
+    // FR-1111 (WS 2.5 item 5): the A-14 declaration is read up front —
+    // it scopes the note AND the commit-readiness the preview promises.
+    let declared: bool = if provided {
+        false
     } else {
-        let declared: bool = sqlx::query_scalar(
+        sqlx::query_scalar(
             "SELECT count(*) > 0 FROM migration_exceptions \
              WHERE batch_id = $1 AND kind = 'declared_exception' AND scope = 'control_totals'",
         )
         .bind(batch_id)
         .fetch_one(pool)
-        .await?;
+        .await?
+    };
+    let note = if provided {
+        None
+    } else {
         Some(if declared {
             "the source declared a control-totals exception — reconciliation is \
              bounded (A-14) and the seam discloses it"
@@ -2006,7 +2023,10 @@ async fn run_reconciliation(pool: &PgPool, batch_id: Uuid) -> Result<DiffReport>
         within_tolerance: within,
         explained,
         blocking,
-        commit_ready: blocking == 0,
+        // FR-1111 (WS 2.5 item 5): the preview tells the truth about the
+        // gate — parity or an explicit A-14 exception scopes the cut-over;
+        // a book carrying neither is not commit-ready.
+        commit_ready: blocking == 0 && (provided || declared),
     })
 }
 

@@ -65,7 +65,7 @@ async fn seed_product(db: &TestDb) {
 }
 
 async fn book(db: &TestDb, source: &str, cutover: &str, mapping: &str) -> Uuid {
-    migration::receive_book(
+    let batch = migration::receive_book(
         &db.pool,
         ReceiveBookRequest {
             tenant: "platform".into(),
@@ -76,7 +76,19 @@ async fn book(db: &TestDb, source: &str, cutover: &str, mapping: &str) -> Uuid {
         },
     )
     .await
-    .unwrap()
+    .unwrap();
+    // The fixture book carries no control totals; the A-14 declaration
+    // scopes the parity gate (FR-1111, WS 2.5).
+    migration::declare_migration_exception(
+        &db.pool,
+        batch,
+        "control_totals",
+        "the source supplied no control totals",
+        "migration-lead",
+    )
+    .await
+    .unwrap();
+    batch
 }
 
 async fn opening(db: &TestDb, batch: Uuid, source: &str, ccy: &str, balance: &str) {

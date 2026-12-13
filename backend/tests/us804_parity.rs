@@ -24,8 +24,9 @@
 //! totals; if a source cannot, that tenant's migration is bounded
 //! accordingly (declared exception), not silently absorbed. Implemented:
 //! a declared 'control_totals' exception bounds the reconciliation and
-//! the seam discloses it; a book with no totals and no exception
-//! commits with the scoping disclosed — never silently.
+//! the seam discloses it; a book with no totals and no exception is
+//! refused — parity or an explicit A-14 exception scopes the cut-over
+//! (FR-1111, WS 2.5 item 5).
 //!
 //! Defined mechanics (documented):
 //!  * Control totals come in three scopes: per (source account,
@@ -416,15 +417,16 @@ async fn a14_declared_exception_bounds_the_migration() {
         .await
         .is_err());
 
-    // A book with no totals and no exception still commits — the scoping
-    // is disclosed, never silent.
+    // A book with no totals and no exception is refused (FR-1111,
+    // WS 2.5 item 5) — disclosure alone no longer carries the scoping;
+    // parity or an explicit A-14 exception is required before cut-over.
     let batch3 = book(&db, "v3").await;
     opening(&db, batch3, "SRC-1", "GBP", "10.00", None).await;
-    commit_res(&db, batch3).await.unwrap();
-    let disc3 = migration::seam_disclosure(&db.pool, batch3).await.unwrap();
-    assert_eq!(disc3["control_totals"]["provided"], serde_json::json!(false));
-    assert_eq!(disc3["control_totals"]["reconciled"], serde_json::json!(false));
-    assert!(disc3["control_totals"]["note"].as_str().unwrap().contains("A-14"));
+    let err = commit_res(&db, batch3).await.unwrap_err().to_string();
+    assert!(
+        err.to_lowercase().contains("control totals"),
+        "the refusal is actionable: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
