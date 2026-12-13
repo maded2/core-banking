@@ -406,6 +406,14 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .bind("account closed; capacity reservation released")
             .execute(&mut *tx)
             .await?;
+            // WS 2.6 (TR-08): the release flip rides the stream.
+            outbox::record(
+                &mut *tx,
+                res,
+                "movement",
+                serde_json::json!({}),
+            )
+            .await?;
         }
         payments_failed += 1;
     }
@@ -426,6 +434,14 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         .bind(mid)
         .bind("hold released at account closure")
         .execute(&mut *tx)
+        .await?;
+        // WS 2.6 (TR-08): the hold release rides the stream.
+        outbox::record(
+            &mut *tx,
+            mid,
+            "movement",
+            serde_json::json!({}),
+        )
         .await?;
     }
     let holds = sqlx::query(

@@ -945,6 +945,14 @@ pub async fn record_scheme_status(
                     .bind(reservation_id)
                     .execute(&mut *tx)
                     .await?;
+                    // WS 2.6 (TR-08): the capture flip rides the stream.
+                    outbox::record(
+                        &mut *tx,
+                        reservation_id,
+                        "movement",
+                        serde_json::json!({}),
+                    )
+                    .await?;
                 }
             }
         }
@@ -975,6 +983,14 @@ pub async fn record_scheme_status(
                 )
                 .bind(reservation_id)
                 .execute(&mut *tx)
+                .await?;
+                // WS 2.6 (TR-08): the release flip rides the stream.
+                outbox::record(
+                    &mut *tx,
+                    reservation_id,
+                    "movement",
+                    serde_json::json!({}),
+                )
                 .await?;
             }
             // WS 2.4 / DR-18: scheme failure before settlement restores
@@ -1277,6 +1293,14 @@ pub async fn fail_payment_for_funding(
         )
         .bind(reservation_id)
         .execute(&mut *tx)
+        .await?;
+        // WS 2.6 (TR-08): the release flip rides the stream.
+        outbox::record(
+            &mut *tx,
+            reservation_id,
+            "movement",
+            serde_json::json!({}),
+        )
         .await?;
     }
 

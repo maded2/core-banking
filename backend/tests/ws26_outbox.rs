@@ -1096,3 +1096,233 @@ async fn fraud_reimbursement_rides_the_stream() {
     assert_eq!(ev["claim_id"], serde_json::json!(claim_id.to_string()));
     assert_eq!(ev["direction"], "credit");
 }
+
+// ---------------------------------------------------------------------------
+// TR-08: the state flips ride the stream too — a reservation capture and
+// release each record, so the GL sees the lifecycle, not just creation.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn reservation_flips_ride_the_stream() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    sqlx::query(
+        "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
+         funding_cut_off, instant_available, value_date_lag_days, \
+         fee_vendor, fee_correspondent, fee_scheme) \
+         VALUES ('GBP', '10:00', '16:00', '12:00', false, 1, 0.00, 0.00, 0.00)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
+         VALUES ('fps', 'ACSC', 'completed'), ('fps', 'RJCT', 'failed')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let a = open_acct(&db, "CURRENT").await;
+    let m = deposit(&db, a, "1000.00", "opening").await;
+    clear(&db, m).await;
+    let b = payments::add_beneficiary(
+        &db.pool,
+        AddBeneficiaryRequest {
+            account_id: a,
+            name: "Acme Supplies Ltd".into(),
+            currency: "GBP".into(),
+            scheme_details: serde_json::json!({}),
+            actor: "customer-app".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+
+    // Capture: the scheme completes — the held reservation becomes cleared.
+    let sub = payments::submit_payment(
+        &db.pool,
+        SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: a,
+            beneficiary_id: b,
+            currency: "GBP".into(),
+            amount: d("100.00"),
+            reference: None,
+            instant_requested: false,
+            accept_post_funding: false,
+            actor: "customer-app".into(),
+        },
+    )
+    .await
+    .unwrap();
+    payments::record_scheme_status(
+        &db.pool,
+        RecordSchemeStatusRequest {
+            payment_id: sub.payment_id,
+            scheme: "fps".into(),
+            scheme_code: "ACSC".into(),
+            occurred_at: Utc::now(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let captured: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM event_outbox \
+         WHERE payload->>'movement_id' = $1 AND payload->>'status' = 'cleared'",
+    )
+    .bind(sub.reservation_movement_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(captured, 1, "the capture flip rides the stream");
+    let lifecycle: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM event_outbox \
+         WHERE payload->>'movement_id' = $1",
+    )
+    .bind(sub.reservation_movement_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(lifecycle, 2, "creation and capture — the full lifecycle");
+
+    // Release: a second payment fails at the scheme — the reservation is
+    // cancelled, and that flip rides too.
+    let sub2 = payments::submit_payment(
+        &db.pool,
+        SubmitPaymentRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: a,
+            beneficiary_id: b,
+            currency: "GBP".into(),
+            amount: d("100.00"),
+            reference: None,
+            instant_requested: false,
+            accept_post_funding: false,
+            actor: "customer-app".into(),
+        },
+    )
+    .await
+    .unwrap();
+    payments::record_scheme_status(
+        &db.pool,
+        RecordSchemeStatusRequest {
+            payment_id: sub2.payment_id,
+            scheme: "fps".into(),
+            scheme_code: "RJCT".into(),
+            occurred_at: Utc::now(),
+            reason: Some("rejected by the receiving bank".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let released: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM event_outbox \
+         WHERE payload->>'movement_id' = $1 AND payload->>'status' = 'cancelled'",
+    )
+    .bind(sub2.reservation_movement_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(released, 1, "the release flip rides the stream");
+}
+
+// ---------------------------------------------------------------------------
+// Decision (a): the publish seam drains in seq order — the per-account
+// order the relay's partition key promises — marks published, and never
+// re-offers a marked row.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn the_publish_seam_drains_in_order_and_marks() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    let a = open_acct(&db, "CURRENT").await;
+    let b = open_acct(&db, "CURRENT").await;
+    let m = deposit(&db, a, "1000.00", "opening").await;
+    clear(&db, m).await;
+    // Two transfers: four leg events across the two accounts.
+    xfer(&db, a, b, "100.00").await;
+    xfer(&db, a, b, "200.00").await;
+
+    let mut publisher = outbox::RecordingPublisher::default();
+    let count = outbox::publish_pending(&db.pool, &mut publisher, 10)
+        .await
+        .unwrap();
+    // Deposit creation + clearing + four transfer legs.
+    assert_eq!(count, 6);
+    assert_eq!(publisher.published.len(), 6);
+    // The drain offers rows in seq order — the per-account order the
+    // partition key promises (TR-09).
+    let seqs: Vec<i64> = publisher.published.iter().map(|e| e.seq).collect();
+    let mut sorted = seqs.clone();
+    sorted.sort();
+    assert_eq!(seqs, sorted, "the drain offers rows in seq order");
+    assert!(publisher
+        .published
+        .iter()
+        .all(|e| e.tenant_key == "platform"));
+    assert!(publisher
+        .published
+        .iter()
+        .all(|e| e.schema_version == 1));
+
+    // Marked published — a second drain finds nothing.
+    let again = outbox::publish_pending(&db.pool, &mut publisher, 10)
+        .await
+        .unwrap();
+    assert_eq!(again, 0, "published rows are not re-offered");
+    let unpublished: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM event_outbox WHERE published_at IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(unpublished, 0);
+}
+
+// ---------------------------------------------------------------------------
+// TR-08: divergence is detectable — a committed movement with no event, or
+// an event with no movement behind it. Zero on both sides is the normal
+// state; the reconciliation surface finds the rest.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn divergence_is_detectable() {
+    let db = TestDb::new().await;
+    seed_product(&db, "CURRENT", &["GBP"]).await;
+    let a = open_acct(&db, "CURRENT").await;
+    let m = deposit(&db, a, "100.00", "opening").await;
+    clear(&db, m).await;
+    let div = outbox::detect_divergence(&db.pool).await.unwrap();
+    assert_eq!(div.movements_without_events, 0);
+    assert_eq!(div.events_without_movements, 0, "the normal state is clean");
+
+    // A movement recorded without its event.
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, initiated_by) \
+         VALUES ($1, $2, 'GBP', '10.00', 'credit', '2026-01-05', '2026-01-05', \
+         'cleared', 'transfer', 'system')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(a)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let div = outbox::detect_divergence(&db.pool).await.unwrap();
+    assert_eq!(div.movements_without_events, 1, "the missing event is found");
+
+    // An event with no movement behind it.
+    sqlx::query(
+        "INSERT INTO event_outbox (event_id, tenant_key, account_id, currency, \
+         event_type, schema_version, payload) \
+         VALUES ($1, 'platform', $2, 'GBP', 'transfer', 1, \
+                 '{\"movement_id\": \"00000000-0000-0000-0000-000000000000\"}'::jsonb)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(a)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let div = outbox::detect_divergence(&db.pool).await.unwrap();
+    assert_eq!(div.events_without_movements, 1, "the phantom event is found");
+}

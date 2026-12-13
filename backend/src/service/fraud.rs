@@ -36,6 +36,7 @@ use sqlx::{PgPool, Row, Transaction};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::service::outbox;
 
 // ---------------------------------------------------------------------------
 // Control parameters (FR-616 pattern: configuration, never hard-coded)
@@ -375,6 +376,14 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
                         )
                         .bind(reservation_id)
                         .execute(&mut *tx)
+                        .await?;
+                        // WS 2.6 (TR-08): the capture flip rides the stream.
+                        outbox::record(
+                            &mut *tx,
+                            reservation_id,
+                            "movement",
+                            serde_json::json!({}),
+                        )
                         .await?;
                     }
                     sqlx::query(

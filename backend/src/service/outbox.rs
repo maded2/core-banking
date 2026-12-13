@@ -21,6 +21,7 @@
 //! rate, spread.
 
 use serde_json::Value;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::Result;
@@ -75,4 +76,119 @@ where
     .execute(exec)
     .await?;
     Ok(())
+}
+
+/// One publish-ready event, shaped for the relay. TR-09: the partition
+/// key is `(tenant_key, account_id)`; `seq` is the per-account order.
+#[derive(Debug, Clone)]
+pub struct OutboxEvent {
+    pub seq: i64,
+    pub event_id: Uuid,
+    pub tenant_key: String,
+    pub account_id: Uuid,
+    pub currency: Option<String>,
+    pub event_type: String,
+    pub schema_version: i32,
+    pub payload: Value,
+}
+
+/// The publisher contract (decision (a)): a deployment-layer Pulsar relay
+/// implements this — keying messages by `(tenant_key, account_id)` so
+/// per-account ordering (TR-09) survives the partition. The skeleton
+/// ships a recording implementation; no broker is required to exercise
+/// the seam. Publishing is synchronous by design — the relay owns its
+/// own concurrency.
+pub trait EventPublisher {
+    fn publish(&mut self, event: &OutboxEvent) -> Result<()>;
+}
+
+/// The skeleton's publisher: records what was offered, in order.
+#[derive(Debug, Default)]
+pub struct RecordingPublisher {
+    pub published: Vec<OutboxEvent>,
+}
+
+impl EventPublisher for RecordingPublisher {
+    fn publish(&mut self, event: &OutboxEvent) -> Result<()> {
+        self.published.push(event.clone());
+        Ok(())
+    }
+}
+
+/// Drain the outbox: unpublished rows in `seq` order — the per-account
+/// order the relay's partition key promises (TR-09) — offered to the
+/// publisher, then marked published. At-least-once by design: a crash
+/// between publishing and marking re-offers the row, and the GL consumer
+/// deduplicates on `event_id`. The drain assumes a single relay process
+/// per deployment; `seq` ordering is the contract, not a lock.
+/// The raw drain row — `payload::text` because the jsonb value is parsed
+/// here rather than decoded by sqlx.
+type OutboxRow = (i64, Uuid, String, Uuid, Option<String>, String, i32, String);
+
+pub async fn publish_pending<EV: EventPublisher>(
+    pool: &PgPool,
+    publisher: &mut EV,
+    limit: i64,
+) -> Result<usize> {
+    let rows: Vec<OutboxRow> = sqlx::query_as(
+        "SELECT seq, event_id, tenant_key, account_id, currency, event_type, \
+         schema_version, payload::text \
+         FROM event_outbox WHERE published_at IS NULL ORDER BY seq LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut count = 0;
+    for row in &rows {
+        let (seq, event_id, tenant_key, account_id, currency, event_type, schema_version, payload_text) = row;
+        let event = OutboxEvent {
+            seq: *seq,
+            event_id: *event_id,
+            tenant_key: tenant_key.clone(),
+            account_id: *account_id,
+            currency: currency.clone(),
+            event_type: event_type.clone(),
+            schema_version: *schema_version,
+            payload: serde_json::from_str(payload_text)
+                .expect("outbox payloads are written by this module"),
+        };
+        publisher.publish(&event)?;
+        sqlx::query("UPDATE event_outbox SET published_at = now() WHERE seq = $1")
+            .bind(event.seq)
+            .execute(pool)
+            .await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// TR-08: divergence must be detectable — a committed movement with no
+/// event, or an event with no movement behind it. Zero on both sides is
+/// the normal state; anything else is what reconciliation asks for.
+#[derive(Debug)]
+pub struct Divergence {
+    pub movements_without_events: i64,
+    pub events_without_movements: i64,
+}
+
+pub async fn detect_divergence(pool: &PgPool) -> Result<Divergence> {
+    let movements_without_events: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM movements m \
+         LEFT JOIN event_outbox e ON e.payload->>'movement_id' = m.id::text \
+         WHERE e.event_id IS NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    let events_without_movements: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM event_outbox e \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM movements m WHERE m.id::text = e.payload->>'movement_id' \
+         )",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Divergence {
+        movements_without_events,
+        events_without_movements,
+    })
 }
