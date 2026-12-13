@@ -147,6 +147,20 @@ pub async fn submit_batch(pool: &PgPool, req: SubmitBatchRequest) -> Result<Batc
     }
 
     payments::require_account_open(pool, req.account_id).await?;
+    // WS 2.4 / FR-106: the same joint-account rule gates the batch as a
+    // whole — an account-level rule refuses before any item is created.
+    let instructions: Option<String> = sqlx::query_scalar(
+        "SELECT operating_instructions FROM accounts WHERE id = $1",
+    )
+    .bind(req.account_id)
+    .fetch_optional(pool)
+    .await?;
+    if instructions.as_deref() == Some("all") {
+        return Err(Error::refused(
+            "joint-account operating instructions 'all' require a second holder's \
+             approval — a batch cannot move directly (FR-106)",
+        ));
+    }
     let cfg = payments::load_config(pool, &req.currency).await?;
     let fee = payments::fee_total(&cfg);
     let currency = Currency::parse(&req.currency)?;

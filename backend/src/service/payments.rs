@@ -467,6 +467,20 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         return parse_submission(&stored);
     }
     require_account_open(pool, req.account_id).await?;
+    // WS 2.4 / FR-106: joint-account operating instructions are enforced on
+    // every outbound movement — under 'all', money out moves only through
+    // the approval rail, which covers transfers; a payment refuses directly.
+    let instructions: Option<String> =
+        sqlx::query_scalar("SELECT operating_instructions FROM accounts WHERE id = $1")
+            .bind(req.account_id)
+            .fetch_optional(pool)
+            .await?;
+    if instructions.as_deref() == Some("all") {
+        return Err(Error::refused(
+            "joint-account operating instructions 'all' require a second holder's \
+             approval — a payment cannot move directly (FR-106)",
+        ));
+    }
     // FR-104 / FR-105: authority at the moment of action.
     authority::require_initiate(
         pool,
@@ -1359,6 +1373,19 @@ async fn schedule_view(pool: &PgPool, schedule_id: Uuid) -> Result<ScheduleView>
 pub async fn create_schedule(pool: &PgPool, req: CreateScheduleRequest) -> Result<ScheduleView> {
     require_account_open(pool, req.account_id).await?;
     require_beneficiary(pool, req.beneficiary_id, req.account_id, &req.currency).await?;
+    // WS 2.4 / FR-104: the creator's authority is validated at creation —
+    // the schedule runs under the principal stored in created_by, and that
+    // principal must hold the power to initiate (caps included) at the
+    // moment the schedule is made.
+    authority::require_initiate(
+        pool,
+        req.account_id,
+        &req.actor,
+        &req.currency,
+        req.amount,
+        Utc::now().date_naive(),
+    )
+    .await?;
 
     if req.amount <= Decimal::ZERO {
         return Err(Error::validation("schedule amount must be positive"));
@@ -1409,7 +1436,7 @@ pub async fn create_schedule(pool: &PgPool, req: CreateScheduleRequest) -> Resul
 pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<ScheduleRunReport> {
     let rows = sqlx::query(
         "SELECT id, account_id, kind, beneficiary_id, to_account, currency, amount, \
-         frequency, reference, next_run_date FROM payment_schedules \
+         frequency, reference, next_run_date, created_by FROM payment_schedules \
          WHERE status = 'active' AND next_run_date <= $1 \
          ORDER BY next_run_date, id",
     )
@@ -1423,6 +1450,9 @@ pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<Schedu
         let schedule_id: Uuid = row.try_get("id")?;
         let run_date: NaiveDate = row.try_get("next_run_date")?;
         let frequency: String = row.try_get("frequency")?;
+        // WS 2.4: the schedule runs under its stored authorising principal —
+        // the mandate holder validated at creation, not an anonymous engine.
+        let actor: String = row.try_get("created_by")?;
 
         // FR-411 rail: has this occurrence already run? The run log's
         // primary key is the idempotency guarantee — a retry or a second
@@ -1459,7 +1489,7 @@ pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<Schedu
                     reference: row.try_get("reference")?,
                     idempotency_key: format!("schedule-transfer-{schedule_id}-{run_date}"),
                     value_date: run_date,
-                    actor: "schedule-engine".into(),
+                    actor: actor.clone(),
                 },
             )
             .await
@@ -1478,7 +1508,7 @@ pub async fn run_due_schedules(pool: &PgPool, as_of: NaiveDate) -> Result<Schedu
                     // TR-14: the run date makes the key deterministic — a
                     // schedule re-run for the same date never pays twice.
                     idempotency_key: format!("schedule-payment-{schedule_id}-{run_date}"),
-                    actor: "schedule-engine".into(),
+                    actor: actor.clone(),
                 },
             )
             .await

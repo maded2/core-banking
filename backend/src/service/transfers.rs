@@ -252,6 +252,34 @@ pub(crate) async fn transfer_inner(
     require_open(pool, req.from_account, "source").await?;
     require_open(pool, req.to_account, "destination").await?;
 
+    // WS 2.4 / TR-17: a transfer never crosses tenant boundaries — the
+    // accounts' products place them in their tenants.
+    let dest_tenant = tenancy::tenant_of_account(pool, req.to_account).await?;
+    if dest_tenant != tenant {
+        return Err(Error::refused(format!(
+            "a transfer cannot cross tenants ({tenant} → {dest_tenant}) — the \
+             source and destination accounts live in different tenants (TR-17)"
+        )));
+    }
+
+    // WS 2.4 / FR-204: money never lands where it is not offered — the
+    // destination product must offer the currency.
+    let dest_eligible: Vec<String> = sqlx::query_scalar(
+        "SELECT p.eligible_currencies FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(req.to_account)
+    .fetch_one(pool)
+    .await?;
+    if !dest_eligible.iter().any(|c| c == req.money.currency.code()) {
+        return Err(Error::refused(format!(
+            "{} is not offered by the destination account's product; accepted \
+             currencies: {}",
+            req.money.currency,
+            dest_eligible.join(", ")
+        )));
+    }
+
     // FR-501 / FR-502 / DR-02 / FR-514: classify; missing or stale evidence
     // fails closed to third-party treatment.
     let ownership = classify_ownership(pool, req.from_account, req.to_account, Utc::now()).await?;
@@ -326,6 +354,20 @@ pub(crate) async fn transfer_inner(
         )
         .await?;
     }
+
+    // WS 2.4 / DR-04: the landing balance exists before the credit lands —
+    // auto-created when the destination is eligible but the row is missing.
+    sqlx::query(
+        "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+         VALUES ($1, $2, 'auto_created', $3, $4) \
+         ON CONFLICT (account_id, currency) DO NOTHING",
+    )
+    .bind(req.to_account)
+    .bind(req.money.currency.code())
+    .bind(req.value_date)
+    .bind(crate::service::accounts::market_marker(req.money.currency))
+    .execute(&mut *tx)
+    .await?;
 
     // FR-505: one commercial intent is one atomic transaction — both legs
     // commit together or not at all. FR-503: internal finality is immediate;

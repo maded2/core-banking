@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::balance;
 use crate::service::deposits;
+use crate::service::limits;
 use crate::service::tenancy;
 
 pub struct QuoteRequest {
@@ -217,6 +218,39 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
         )));
     }
 
+    // WS 2.4 / FR-106: joint-account operating instructions gate the
+    // conversion at the moment of execution — the approval rail covers
+    // transfers, so a conversion refuses directly.
+    let instructions: Option<String> = sqlx::query_scalar(
+        "SELECT operating_instructions FROM accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    if instructions.as_deref() == Some("all") {
+        return Err(Error::refused(
+            "joint-account operating instructions 'all' require a second holder's \
+             approval — a conversion cannot move directly (FR-106)",
+        ));
+    }
+
+    // WS 2.4 / FR-204: the account's product must offer the target currency —
+    // the credit lands where it is offered.
+    let eligible: Vec<String> = sqlx::query_scalar(
+        "SELECT p.eligible_currencies FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+    if !eligible.iter().any(|c| c == to_currency.code()) {
+        return Err(Error::refused(format!(
+            "{} is not offered by this account's product; accepted currencies: {}",
+            to_currency,
+            eligible.join(", ")
+        )));
+    }
+
     // Re-check funds at execution — the balance may have moved since the
     // quote was issued.
     let view = deposits::balance_view(pool, account_id, from_currency).await?;
@@ -227,9 +261,25 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
         )));
     }
 
+    // WS 2.4 / FR-803: the conversion's debit side is an outflow like any
+    // other — the customer's limits apply. Fast path here; the
+    // authoritative re-check runs in the transaction under the owner lock.
+    let outflow_customer = limits::legal_owner(pool, account_id).await?;
+    let today = Utc::now().date_naive();
+    if let Some(customer) = outflow_customer {
+        limits::check_outflow(
+            pool,
+            customer,
+            from_currency,
+            amount_from,
+            today,
+            &tenant,
+        )
+        .await?;
+    }
+
     let debit_id = Uuid::now_v7();
     let credit_id = Uuid::now_v7();
-    let today = Utc::now().date_naive();
 
     let mut tx = pool.begin().await?;
 
@@ -272,6 +322,36 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
             from_currency, figs.available, amount_from
         )));
     }
+
+    // WS 2.3 / FR-803: owner-scoped serialisation — concurrent outflows for
+    // the same customer re-read committed daily_out usage instead of
+    // racing on it. Lock order is the quote row, then the balance row, then
+    // the owner rows — consistently ordered, so deadlocks stay impossible.
+    if let Some(customer) = outflow_customer {
+        limits::lock_owner_rows(&mut tx, customer).await?;
+        limits::recheck_outflow(
+            &mut tx,
+            customer,
+            &tenant,
+            from_currency,
+            amount_from,
+            today,
+        )
+        .await?;
+    }
+
+    // WS 2.4 / DR-04: the landing balance exists before the credit lands.
+    sqlx::query(
+        "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+         VALUES ($1, $2, 'auto_created', $3, $4) \
+         ON CONFLICT (account_id, currency) DO NOTHING",
+    )
+    .bind(account_id)
+    .bind(to_currency.code())
+    .bind(today)
+    .bind(crate::service::accounts::market_marker(to_currency))
+    .execute(&mut *tx)
+    .await?;
 
     // One atomic conversion: debit and credit move together, exactly the
     // amounts disclosed in the quote (FR-205).
@@ -503,6 +583,51 @@ pub async fn execute_cross_currency_transfer(
         )));
     }
 
+    // WS 2.4 / FR-106: joint-account operating instructions gate the
+    // cross-currency transfer at the moment of execution — the approval
+    // rail covers plain transfers, so this refuses directly.
+    let instructions: Option<String> = sqlx::query_scalar(
+        "SELECT operating_instructions FROM accounts WHERE id = $1",
+    )
+    .bind(from_account)
+    .fetch_optional(pool)
+    .await?;
+    if instructions.as_deref() == Some("all") {
+        return Err(Error::refused(
+            "joint-account operating instructions 'all' require a second holder's \
+             approval — a cross-currency transfer cannot move directly (FR-106)",
+        ));
+    }
+
+    // WS 2.4 / TR-17: a cross-currency transfer never crosses tenant
+    // boundaries — the accounts' products place them in their tenants.
+    let from_tenant = tenancy::tenant_of_account(pool, from_account).await?;
+    let to_tenant = tenancy::tenant_of_account(pool, to_account).await?;
+    if to_tenant != from_tenant {
+        return Err(Error::refused(format!(
+            "a cross-currency transfer cannot cross tenants ({from_tenant} → {to_tenant}) — \
+             the source and destination accounts live in different tenants (TR-17)"
+        )));
+    }
+
+    // WS 2.4 / FR-204: money never lands where it is not offered — the
+    // destination product must offer the target currency.
+    let dest_eligible: Vec<String> = sqlx::query_scalar(
+        "SELECT p.eligible_currencies FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(to_account)
+    .fetch_one(pool)
+    .await?;
+    if !dest_eligible.iter().any(|c| c == to_currency.code()) {
+        return Err(Error::refused(format!(
+            "{} is not offered by the destination account's product; accepted \
+             currencies: {}",
+            to_currency,
+            dest_eligible.join(", ")
+        )));
+    }
+
     // Re-check funds at execution — the balance may have moved since the
     // quote was issued.
     let view = deposits::balance_view(pool, from_account, from_currency).await?;
@@ -513,9 +638,25 @@ pub async fn execute_cross_currency_transfer(
         )));
     }
 
+    // WS 2.4 / FR-803: the debit side is an outflow like any other — the
+    // customer's limits apply. Fast path here; the authoritative re-check
+    // runs in the transaction under the owner lock.
+    let outflow_customer = limits::legal_owner(pool, from_account).await?;
+    let today = Utc::now().date_naive();
+    if let Some(customer) = outflow_customer {
+        limits::check_outflow(
+            pool,
+            customer,
+            from_currency,
+            amount_from,
+            today,
+            &from_tenant,
+        )
+        .await?;
+    }
+
     let debit_id = Uuid::now_v7();
     let credit_id = Uuid::now_v7();
-    let today = Utc::now().date_naive();
 
     let mut tx = pool.begin().await?;
 
@@ -556,6 +697,36 @@ pub async fn execute_cross_currency_transfer(
             from_currency, figs.available, amount_from
         )));
     }
+
+    // WS 2.3 / FR-803: owner-scoped serialisation — concurrent outflows for
+    // the same customer re-read committed daily_out usage instead of
+    // racing on it. Lock order is the quote row, then the balance row, then
+    // the owner rows — consistently ordered, so deadlocks stay impossible.
+    if let Some(customer) = outflow_customer {
+        limits::lock_owner_rows(&mut tx, customer).await?;
+        limits::recheck_outflow(
+            &mut tx,
+            customer,
+            &from_tenant,
+            from_currency,
+            amount_from,
+            today,
+        )
+        .await?;
+    }
+
+    // WS 2.4 / DR-04: the landing balance exists before the credit lands.
+    sqlx::query(
+        "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+         VALUES ($1, $2, 'auto_created', $3, $4) \
+         ON CONFLICT (account_id, currency) DO NOTHING",
+    )
+    .bind(to_account)
+    .bind(to_currency.code())
+    .bind(today)
+    .bind(crate::service::accounts::market_marker(to_currency))
+    .execute(&mut *tx)
+    .await?;
 
     // FR-504 / FR-505: one atomic movement pair across the two accounts,
     // exactly the amounts disclosed in the quote (FR-205).

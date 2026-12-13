@@ -464,42 +464,18 @@ async fn limits_are_tenant_scoped() {
     register(&db, "beta", "Beta Bank").await;
     seed_tenant_product(&db, "alpha", "SAVINGS", &["GBP"], false).await;
     seed_tenant_product(&db, "beta", "SAVINGS", &["GBP"], false).await;
-    seed_tenant_product(&db, "platform", "EXT", &["GBP"], false).await;
+    // TR-17: the destination accounts live in the source's tenant — the
+    // transfers below generate outflows for the limit scoping under test;
+    // they never cross tenants.
+    seed_tenant_product(&db, "alpha", "EXT", &["GBP"], false).await;
+    seed_tenant_product(&db, "beta", "EXT", &["GBP"], false).await;
 
     let c = Uuid::now_v7();
     let e = Uuid::now_v7();
     let a1 = open_in_tenant(&db, "alpha", "SAVINGS", c, "2026-01-01").await.unwrap();
     let a2 = open_in_tenant(&db, "beta", "SAVINGS", c, "2026-01-01").await.unwrap();
-    let ext1 = accounts::open_account(
-        &db.pool,
-        OpenAccountRequest {
-            product_code: "EXT".into(),
-            legal_owner: e,
-            beneficial_owners: vec![],
-            initial_funding: None,
-            opened_on: date("2026-01-01"),
-            actor: "test".into(),
-        },
-    )
-    .await
-    .unwrap()
-    .account
-    .id;
-    let ext2 = accounts::open_account(
-        &db.pool,
-        OpenAccountRequest {
-            product_code: "EXT".into(),
-            legal_owner: e,
-            beneficial_owners: vec![],
-            initial_funding: None,
-            opened_on: date("2026-01-01"),
-            actor: "test".into(),
-        },
-    )
-    .await
-    .unwrap()
-    .account
-    .id;
+    let ext1 = open_in_tenant(&db, "alpha", "EXT", e, "2026-01-01").await.unwrap();
+    let ext2 = open_in_tenant(&db, "beta", "EXT", e, "2026-01-01").await.unwrap();
     fund(&db, a1, Currency::Gbp, "1000.00", "2026-01-01").await;
     fund(&db, a2, Currency::Gbp, "1000.00", "2026-01-01").await;
 
