@@ -1084,8 +1084,10 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
         })),
         _ => None,
     };
-    let control_totals_disclosure = match (&report, exception_declared, totals_count) {
-        (Some(r), _, _) => serde_json::json!({
+    // The FR-1111 gate refuses a book with no totals and no exception, so a
+    // None report here always carries the declared scoping.
+    let control_totals_disclosure = match (&report, exception_declared) {
+        (Some(r), _) => serde_json::json!({
             "provided": true,
             "reconciled": true,
             "diffs": r.diffs.len(),
@@ -1093,18 +1095,12 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
             "explained": r.explained,
             "blocking": r.blocking,
         }),
-        (None, true, _) => serde_json::json!({
+        (None, _) => serde_json::json!({
             "provided": totals_count > 0,
             "reconciled": false,
             "declared_exception": true,
             "note": "the source declared a control-totals exception — the \
                      migration is bounded accordingly (A-14), not silently absorbed",
-        }),
-        (None, false, _) => serde_json::json!({
-            "provided": false,
-            "reconciled": false,
-            "note": "no control totals were supplied — reconciliation is scoped \
-                     (A-14); declare an exception to make the scoping explicit",
         }),
     };
     let disclosure_content = serde_json::json!({

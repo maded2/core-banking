@@ -1,7 +1,7 @@
 # Implementation Plan — `SALES.md` Alignment & Customer Sub-Ledger Remediation
 
 **Date:** 2026-12-13  
-**Status:** Part 1 completed (`SALES.md` aligned to `backend/`); Part 2 queued for engineering execution.
+**Status:** Part 1 completed (`SALES.md` aligned to `backend/`); Part 2 **completed** — WS 2.1–2.6 delivered (22 commits; suite 319 tests, clippy 0 warnings).
 
 ## Architectural Decisions Locked In
 
@@ -34,7 +34,7 @@
 ### Step 1.3 — Calibrate Interest, Statements & Migration Summary Bullets ([`SALES.md`](./SALES.md#L46-L70))
 - **Line 48 (Interest):**
   - Change *"Savings interest settles on closure; accrued interest includes migrated opening figures"* to:
-    *"Savings interest settles on closure; reported accrued interest includes migrated opening figures from the cut-over date (post-cutover accruals capitalise automatically; payout of pre-migration opening accrual is held open as a documented product boundary)."*
+    *"Savings interest settles on closure; reported accrued interest includes migrated opening figures from the cut-over date (post-cutover accruals capitalise automatically; payout of pre-migration opening accrual is held open as a documented product boundary)."* *(Superseded by WS 2.2: the migrated opening figure is reported from the cut-over date and paid exactly once, at the first posting — SALES.md carries the closed wording.)*
   - Why: Matches [`backend/src/service/interest.rs`](./backend/src/service/interest.rs#L326-L353) vs [`interest.rs`](./backend/src/service/interest.rs#L532-L549) and the documented boundary in [`backend/src/service/migration.rs`](./backend/src/service/migration.rs#L28-L30).
 - **Line 56 (Evidence & disputes):**
   - Change *"time-travel balances as of any past date (FR-706 — reproducing what the customer saw)"* to:
@@ -82,44 +82,44 @@ flowchart TD
 ```
 
 ### Workstream 2.1 — Canonical Sub-Ledger Balance & Statement Math
-- [ ] **1. Unify `booked` & `available` SQL calculations:**
+- [x] **1. Unify `booked` & `available` SQL calculations:**
   - Extract a single helper `compute_balance_snapshot(executor, account_id, currency, as_of_opt)` shared by [`deposits.rs`](./backend/src/service/deposits.rs#L349-L400), [`statements.rs`](./backend/src/service/statements.rs#L86-L134), [`interest.rs`](./backend/src/service/interest.rs#L118-L128), [`fees.rs`](./backend/src/service/fees.rs#L471-L486), and [`lifecycle.rs`](./backend/src/service/lifecycle.rs#L122-L132).
   - Fix double-subtraction of `'held'` debits in `statements::snapshot` (`booked` excludes `'held'` debits; `available = booked - held_credits - held_debits - pending_credits - pending_debits`, ensuring `pending_debits` (`direction = 'debit' AND status = 'received'`) are not subtracted twice).
-- [ ] **2. Fix per-currency statement fees & FX fee minor-unit rounding:**
+- [x] **2. Fix per-currency statement fees & FX fee minor-unit rounding:**
   - Filter `Statement.fees` in [`statements.rs`](./backend/src/service/statements.rs#L196-L205) by `currency = req.currency` (counting captured/non-cancelled payment fees plus `channel = 'fee'` movements minus `channel = 'fee-waiver'`).
   - Add `.round_dp(settlement_ccy.exponent())` in [`fees.rs`](./backend/src/service/fees.rs#L311) so `JPY` fee conversions never write fractional yen (`BR-04`).
 
 ### Workstream 2.2 — Interest Engine & Single-Reversal Guards
-- [ ] **1. Fix `parse_tiers` ascending-band check ([`interest.rs`](./backend/src/service/interest.rs#L238-L265)):**
+- [x] **1. Fix `parse_tiers` ascending-band check ([`interest.rs`](./backend/src/service/interest.rs#L238-L265)):**
   - Move `prev = up_to;` outside `if let (Some(u), Some(p))` and reject any band following an unbounded (`up_to: null`) band; add descending-tier and multi-null tests in [`us404_configuration.rs`](./backend/tests/us404_configuration.rs).
-- [ ] **2. Reconcile `accrued_interest()` and `post_accrued()` ([`interest.rs`](./backend/src/service/interest.rs#L326-L353), [`L532-L549`](./backend/src/service/interest.rs#L532-L549)):**
+- [x] **2. Reconcile `accrued_interest()` and `post_accrued()` ([`interest.rs`](./backend/src/service/interest.rs#L326-L353), [`L532-L549`](./backend/src/service/interest.rs#L532-L549)):**
   - Exclude accruals on or before `max(period_end)` in `interest_postings` from `accrued_interest()` so accrued-not-posted resets cleanly after monthly capitalisation.
   - Include uncommitted `migration_openings.opening_accrued` (when `covered_until.is_none()`) in `post_accrued()` so migrated opening accrual is paid once at first month-end or closure.
   - Guard `reverse_posting` when `net == Decimal::ZERO` so no zero-amount movement violates `CHECK (amount > 0)`.
-- [ ] **3. Prevent duplicate deposit and transfer reversals:**
+- [x] **3. Prevent duplicate deposit and transfer reversals:**
   - Add a partial unique index `CREATE UNIQUE INDEX movements_single_reversal_idx ON movements (counterpart_movement_id) WHERE channel IN ('deposit-reversal', 'transfer-reversal', 'fee-waiver')` (and lock original movement rows `FOR UPDATE`) in [`deposits.rs`](./backend/src/service/deposits.rs#L279-L345) and [`transfers.rs`](./backend/src/service/transfers.rs#L373-L492), checking `view.available` rather than `view.booked` on transfer reversal.
 
 ### Workstream 2.3 — Concurrency Row-Locking & Universal Idempotency
-- [ ] **1. Serialize balance & limit checks inside transactions (`NFR-01`, `NFR-02`):**
+- [x] **1. Serialize balance & limit checks inside transactions (`NFR-01`, `NFR-02`):**
   - Begin `tx = pool.begin().await?` *before* checking lifecycle, `available` balance, or `customer_limits`.
   - Acquire `SELECT 1 FROM balances WHERE account_id = $1 AND currency = $2 FOR UPDATE` (sorted by `(account_id, currency)` when locking two accounts/currencies in transfers or conversions to prevent deadlocks).
   - Acquire owner-scoped locks across **all** `legal_owner` rows (`fetch_all` ordered by `party_id` in [`limits.rs`](./backend/src/service/limits.rs#L138-L147)) and scope `daily_out` aggregation to `tenant_key`.
   - Wrap multi-step writes in `credits.rs`, `conversion.rs` (`UPDATE fx_quotes ... WHERE id = $1 AND status = 'open'`), `disputes.rs`, `reimbursement.rs`, `fees.rs`, `fraud.rs`, and `change_authority.rs` inside single `sqlx::Transaction` blocks.
-- [ ] **2. Universal tenant-scoped idempotency & resumable batches (`TR-14`, `TR-21`):**
+- [x] **2. Universal tenant-scoped idempotency & resumable batches (`TR-14`, `TR-21`):**
   - Re-key `operations` to `PRIMARY KEY (tenant_key, idempotency_key)`.
   - Add `idempotency_key` to `SubmitPaymentRequest`, `DepositRequest`, `CreditRequest`, and `ExecuteRequest`.
   - Make `batches::submit_batch` resume unprocessed `payment_batch_items` (`WHERE outcome = 'pending'`) when recovering an `"in_progress"` batch.
-- [ ] **3. Concurrency test suite:**
+- [x] **3. Concurrency test suite:**
   - Add `backend/tests/concurrency_safety.rs` using `tokio::join!` to verify parallel debits, parallel FX quote executions, parallel reversals, and parallel claim payouts never double-spend or double-pay.
 
 ### Workstream 2.4 — Trigger, Authority, Fraud, Funding & Lifecycle Hardening
-- [ ] **1. Freeze attribution & illegal backward transitions in `reject_mutation()` ([`schema.sql`](./backend/schema.sql#L1177-L1199)):**
+- [x] **1. Freeze attribution & illegal backward transitions in `reject_mutation()` ([`schema.sql`](./backend/schema.sql#L1177-L1199)):**
   - Add `OR NEW.initiated_by IS DISTINCT FROM OLD.initiated_by OR NEW.approved_by IS DISTINCT FROM OLD.approved_by` and forbid transitions out of terminal movement states (`cleared` → `cancelled`/`failed`, `failed` → `cleared`, `cancelled` → `cleared`).
-- [ ] **2. Unify authority, joint `'all'` instructions, schedules & limits:**
+- [x] **2. Unify authority, joint `'all'` instructions, schedules & limits:**
   - Enforce `operating_instructions == 'all'` and `limits::check_outflow` across outbound payments, batches, conversions, and `authority::decide_approval`.
   - Validate `require_initiate` when creating schedules and store the authorising principal on `payment_schedules` so `run_due_schedules` checks/attributes the mandate holder rather than failing on `"schedule-engine"`.
   - Check destination `eligible_currencies` and auto-create `balances` rows on internal transfers and conversions; forbid cross-tenant transfers (`TR-17`).
-- [ ] **3. Close fraud, funding, dispute & lifecycle gaps:**
+- [x] **3. Close fraud, funding, dispute & lifecycle gaps:**
   - Reserve/decrement `funding_positions.available` inside `submit_payment` (and restore on funding/scheme failure before settlement).
   - In `fraud::release_hold`, check if a `scheme_status` `'completed'` event was already recorded while held and automatically finalize the payment and capture its reservation.
   - In `disputes::resolve_dispute`, set `status = CASE WHEN current_date > due_on THEN 'breached' ELSE 'met' END` on open deadlines.
@@ -128,14 +128,14 @@ flowchart TD
   - In `credits::resolve_suspense(..., apply: true)`, re-verify `eligible_currencies` and ensure the `balances` row exists before crediting.
 
 ### Workstream 2.5 — Transactional & Tenant-Aware Migration Engine
-- [ ] **1. Atomic cut-over commit:** Wrap `migration::commit_batch` ([`migration.rs`](./backend/src/service/migration.rs#L587-L1098)) in a single database transaction (passing `&mut tx` into internal account-opening, beneficiary, schedule, hold, shadow, and document helpers) so mid-batch failures roll back cleanly (`TR-14`).
-- [ ] **2. Tenant isolation:** Scope `products` lookups in `stage_account_opening` / `stage_open_item` by `tenant_key = batch.tenant` and open migrated accounts via `open_account_in_tenant` (`FR-1109`).
-- [ ] **3. Zero & negative opening balances:** Handle `opening_balance == 0` (open balance row with zero movement, matching `open_account`) and `opening_balance < 0` (`direction = 'debit', amount = abs(opening_balance)` per `DR-14`).
-- [ ] **4. Per-account beneficiary keys:** Key `beneficiary_map` by `(source_account_id, source_beneficiary_id)`.
-- [ ] **5. Mandatory parity or exception:** Require either `totals_count > 0` or an explicit `A-14` `declared_exception` before `commit_batch` succeeds (`FR-1111`).
+- [x] **1. Atomic cut-over commit:** Wrap `migration::commit_batch` ([`migration.rs`](./backend/src/service/migration.rs#L587-L1098)) in a single database transaction (passing `&mut tx` into internal account-opening, beneficiary, schedule, hold, shadow, and document helpers) so mid-batch failures roll back cleanly (`TR-14`).
+- [x] **2. Tenant isolation:** Scope `products` lookups in `stage_account_opening` / `stage_open_item` by `tenant_key = batch.tenant` and open migrated accounts via `open_account_in_tenant` (`FR-1109`).
+- [x] **3. Zero & negative opening balances:** Handle `opening_balance == 0` (open balance row with zero movement, matching `open_account`) and `opening_balance < 0` (`direction = 'debit', amount = abs(opening_balance)` per `DR-14`).
+- [x] **4. Per-account beneficiary keys:** Key `beneficiary_map` by `(source_account_id, source_beneficiary_id)`.
+- [x] **5. Mandatory parity or exception:** Require either `totals_count > 0` or an explicit `A-14` `declared_exception` before `commit_batch` succeeds (`FR-1111`).
 
 ### Workstream 2.6 — Transactional Outbox for Downstream Pulsar GL Consumer (`DR-21`, `TR-06`, `TR-08`, `BR-03`)
-- [ ] **1. Append-only outbox table:** Add `event_outbox` to `schema.sql`:
+- [x] **1. Append-only outbox table:** Add `event_outbox` to `schema.sql`:
   - Columns: `(seq BIGSERIAL PRIMARY KEY, event_id UUID UNIQUE, tenant_key TEXT NOT NULL, account_id UUID NOT NULL, currency TEXT, event_type TEXT NOT NULL, schema_version INT NOT NULL, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), published_at TIMESTAMPTZ)`.
   - Record canonical sub-ledger accounting attributes (`channel`, `direction`, `amount`, `currency`, `value_date`, `booking_date`, `fee_breakdown`, `withholding_tax`, `fx_quote_id`, `rate`, `spread`) inside the **same ACID transaction** as every `movements` write (`TR-08`).
-- [ ] **2. Per-account ordered Pulsar relay:** Partition/key Pulsar messages by `(tenant_key, account_id)` to guarantee per-account ordering (`TR-09`) so the **downstream General Ledger service** deterministically derives double-entry Nostro, Suspense, Interest Expense, Tax Withholding, Fee Income, and FX Position postings without coupling GL chart-of-accounts structure into `corebank-backend`.
+- [x] **2. Per-account ordered Pulsar relay:** Partition/key Pulsar messages by `(tenant_key, account_id)` to guarantee per-account ordering (`TR-09`) so the **downstream General Ledger service** deterministically derives double-entry Nostro, Suspense, Interest Expense, Tax Withholding, Fee Income, and FX Position postings without coupling GL chart-of-accounts structure into `corebank-backend`. *(Delivered as the publish seam per DR-22 / decision (a): `publish_pending` drains in `seq` order behind an `EventPublisher` trait; the broker relay is deployment-layer.)*

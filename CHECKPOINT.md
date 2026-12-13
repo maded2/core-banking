@@ -5,6 +5,17 @@
 
 ---
 
+## Current state — 2026-12-13
+
+Implementation delivered and hardened: 37 stories across 10 epics plus the
+Part 2 remediation (WS 2.1–2.6 — canonical balance math, interest & reversal
+guards, concurrency serialization & universal idempotency, trigger/authority/
+fraud/funding/lifecycle hardening, transactional migration engine, transactional
+outbox with a publish seam — **DR-22**). Suite: **319 tests**, clippy 0 warnings.
+The open questions below remain open — none blocks delivery.
+
+---
+
 ## Numbers
 
 | | Count |

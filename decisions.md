@@ -972,6 +972,25 @@ Message-driven processing adds queueing latency to every payment. On an instant 
 
 ---
 
+## DR-22 — Event transport: transactional outbox with a pluggable publisher
+
+| | |
+|---|---|
+| **Question** | How do sub-ledger movements reach the downstream General Ledger consumer — embed a messaging client in the ledger core, or keep recording in-transaction and make publishing a deployment concern? |
+| **Decision** | **Transactional outbox with a publish seam.** Every `movements` write and state flip records its event inside the same ACID transaction (`event_outbox`); `publish_pending` drains unpublished rows in `seq` order behind an `EventPublisher` trait; the skeleton ships `RecordingPublisher`, and a deployment-layer Pulsar relay implements the trait, keying messages by `(tenant_key, account_id)`. No messaging client crate in the ledger core. |
+| **Status** | **Decided** — 2026-12-13 |
+| **Decided by** | Engineering (WS 2.6 remediation, decision (a)) |
+| **Supersedes** | — |
+
+### What is now true
+
+- **TR-08 is enforced, not hoped for**: a committed movement cannot be missing from the event stream, and no event exists for a movement that did not commit — both sides live in one transaction. `detect_divergence` is the reconciliation surface: zero on both sides is the normal state.
+- **TR-09 ordering**: `seq` is the per-account order; the relay's partition key `(tenant_key, account_id)` carries it across the partition.
+- **At-least-once publishing**: a crash between publishing and marking re-offers the row; the GL consumer deduplicates on `event_id`.
+- **TR-10 governance**: catalogue v1 — `event_type` is the movement's channel; every payload carries the canonical accounting attributes with its `schema_version`.
+
+---
+
 ## Open Round-1 decisions
 
 | Q | Question | Blocks |

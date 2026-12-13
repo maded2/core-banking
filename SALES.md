@@ -1,6 +1,6 @@
 # Core Banking Platform — Sales Overview
 
-**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 239 acceptance tests.**
+**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 319 acceptance tests.**
 
 This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-21), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 43 commits: 37 story commits — one per story — plus baseline, scaffold, harness and documentation.
 
@@ -45,7 +45,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 ### Interest that survives audit
 - Daily accrual, monthly capitalisation, postings with reversals, adjustments, and accrual restatements.
 - Configurable terms: fixed rates, marginal vs whole-balance tiering, min-balance suppression — all effective-dated, all append-only.
-- Savings interest settles on closure; reported accrued interest includes migrated opening figures from the cut-over date (post-cutover accruals capitalise automatically; payout of pre-migration opening accrual is held open as a documented product boundary).
+- Savings interest settles on closure; reported accrued interest includes migrated opening figures from the cut-over date (post-cutover accruals capitalise automatically; the migrated opening figure is paid exactly once, at the first posting).
 
 ### Authority, limits & fraud controls
 - **Mandate roles** with structural segregation (one role per principal per account), operating instructions (any/all), and an approval workflow with a single source-of-truth lifecycle matrix.
@@ -93,16 +93,16 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 | Metric | Value |
 |---|---|
 | User stories delivered | **37 / 37** across 10 epics, strict ATDD (Red → Green → Refactor → Commit) |
-| Git commits | **43** — 37 story commits plus baseline, scaffold, harness and documentation |
-| Tests | **239** (236 integration + 3 unit) in **38 suites** |
-| Test-to-code ratio | **> 1 : 1** (17.3k lines of tests vs 13.4k lines of source) |
+| Git commits | **65** — 37 story commits plus baseline, scaffold, harness, documentation, and the 22-commit Part 2 remediation (WS 2.1–2.6) |
+| Tests | **319** (316 integration + 3 unit) in **53 suites** |
+| Test-to-code ratio | **> 1.5 : 1** (24.5k lines of tests vs 15.9k lines of source) |
 | Mocks | **Zero.** Every test runs real SQL against real PostgreSQL with real triggers and real isolation (per-test schemas) |
 | Lints | **clippy: 0 warnings**, enforced on every commit |
-| Line coverage | **93.94%** of executable lines (5,116/5,446), instrumented across the full suite (cargo-tarpaulin); **94.9%** over the 21 domain-service modules (5,059/5,333) — every module ≥ 89%, three at 100%. The largest uncovered blocks are the dev scaffold (`main.rs`), the schema-application helpers (the test harness applies the DDL directly), data-record accessors, and service edge branches |
-| Functional coverage | **92.8%** of the public API directly exercised (116/125, counting unit tests); remainder: internal helpers covered through their public entry points, schema-application helpers the harness bypasses, and one display helper |
-| Database schema | 56 tables, 1,352 lines — append-only triggers across 15 tables, tenant-scoped configuration keys (`interest_terms` composite FK), idempotency PKs |
+| Line coverage | **93.66%** of executable lines (6,014/6,421), instrumented across the full suite (cargo-tarpaulin); **94.4%** over the 23 domain-service modules (5,957/6,308) — three at 100% (outbox, audit, reconciliation). The largest uncovered blocks are the dev scaffold (`main.rs`), the schema-application helpers (the test harness applies the DDL directly), data-record accessors, and service edge branches |
+| Functional coverage | **94.0%** of the public API directly exercised (140/149, counting unit tests); the remainder is unchanged scaffold/harness surface, and every public function added since the pre-Part-2 audit is pinned by its own suite |
+| Database schema | 57 tables, 1,399 lines — append-only triggers across 15 tables, tenant-scoped configuration keys (`interest_terms` composite FK), idempotency PKs, transactional event outbox |
 
-The tests pin **behaviour, not just shapes**: idempotent replays, append-only enforcement, no retroactivity, fail-closed conversions, segregation, limit layering, hold expiry, screening-override contrast, freeze semantics, cross-tenant isolation, migration parity, closure without stranded money, dormancy inbound-only, fee predictability, dispute clocks, reimbursement deadlines.
+The tests pin **behaviour, not just shapes**: idempotent replays, append-only enforcement, no retroactivity, fail-closed conversions, segregation, limit layering, hold expiry, screening-override contrast, freeze semantics, cross-tenant isolation, migration parity, atomic cut-over, tenant-isolated migration books, in-transaction event streams, funding-position reservations, closure without stranded money, dormancy inbound-only, fee predictability, dispute clocks, reimbursement deadlines.
 
 ---
 
@@ -114,9 +114,9 @@ The tests pin **behaviour, not just shapes**: idempotent replays, append-only en
 | Data | PostgreSQL via `sqlx` (runtime-tokio); single canonical schema; UUIDv7 keys; JSONB for flexible, versioned configuration |
 | Async | Tokio multi-thread runtime; service functions are pure async APIs over a connection pool |
 | Errors | A 4-variant domain error (`Db` / `Validation` / `NotFound` / `Refused{reason}`) — **every refusal carries a plain-language reason** (FR-806) |
-| Architecture | Library-first domain core: 21 service modules, 125 public functions, guard-then-act consistency, per-module audit helpers |
+| Architecture | Library-first domain core: 23 service modules, 149 public functions, guard-then-act consistency, per-module audit helpers |
 | Dev environment | Docker Compose (Pulsar 3.3.6 staged), emulated RDS PostgreSQL, Makefile (`up / down / psql / build / run / test / emu-*`) — a new engineer runs the full suite in one command |
-| Size | ~13.4k lines Rust + 1.35k lines SQL + 17k lines of tests |
+| Size | ~15.9k lines Rust + 1.4k lines SQL + 24.5k lines of tests |
 
 ---
 
@@ -124,12 +124,12 @@ The tests pin **behaviour, not just shapes**: idempotent replays, append-only en
 
 Honesty is a feature, especially with technical due diligence:
 
-**Today:** the customer sub-ledger domain core as a Rust library (`corebank-backend`), verified sequentially across the 239-test acceptance and unit suite against real PostgreSQL, alongside the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, and every open question is documented with the choice made.
+**Today:** the customer sub-ledger domain core as a Rust library (`corebank-backend`), verified sequentially across the 319-test acceptance and unit suite against real PostgreSQL, alongside the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, and every open question is documented with the choice made.
 
 **Next integration & hardening steps (staged, not speculative):**
 - **HTTP API & authentication layer (`TR-02`, `TR-12`)** — the technical requirements target API-first delivery (99.99%, ACID + events) with API-enforced authentication and step-up authorisation; the domain core is the tested foundation it will expose.
-- **Transactional outbox, Pulsar event publishing & downstream General Ledger (`DR-21`, `TR-06`, `TR-08`, `BR-03`, `FR-423`)** — Pulsar infrastructure is staged in the dev environment. Sub-ledger movements will project via an atomic transactional outbox to Pulsar, where a **downstream General Ledger consumer** posts double-entry house/nostro/income/expense counterpart legs and performs `FR-423` correspondent nostro statement reconciliation.
-- **Concurrency serialization & shard-wide tenant keys (`NFR-02`, `DR-20`, `TR-15`)** — adding row-level `FOR UPDATE` balance/limit locking under concurrent load, universal command idempotency keys (extending idempotency to single outbound payments, deposits, and FX execution), and full `tenant_key` propagation across operational, settings, and migration tables.
+- **Pulsar relay & downstream General Ledger (`DR-21`, `DR-22`, `TR-06`, `TR-08`, `FR-423`)** — the ledger side is delivered: every movements write and state flip records into an atomic transactional outbox (divergence detectable per `TR-08`), and `publish_pending` offers the stream to a pluggable publisher in `(tenant_key, account_id)` partition order (`TR-09`). Remaining: the deployment-layer Pulsar relay itself (broker staged in the dev environment) and the **downstream General Ledger consumer**, which posts double-entry house/nostro/income/expense counterpart legs and performs `FR-423` correspondent nostro statement reconciliation.
+- **Concurrency & tenant scale (`NFR-02`, `DR-20`, `TR-15`)** — delivered in Part 2: row-level `FOR UPDATE` serialisation on the money paths, universal tenant-scoped idempotency rails (payments, deposits, transfers, conversions, batches — with resumable batch replay), and tenant-isolated migration. Remaining under `DR-20` (provisional): shard-wide tenant keys and horizontal scaling — deliberately not built until the sharding decision is confirmed.
 - **Policy-gated regimes** — reimbursement (Q-36/Q-30), jurisdiction composition (Q-29), and legal-PSP status (Q-41) ship inert-by-configuration. When the policy answers land, they activate by configuration — no re-architecture, no silent defaults in the meantime.
 
 ---
@@ -146,7 +146,7 @@ Honesty is a feature, especially with technical due diligence:
 
 ## Next steps
 
-- **Technical evaluation**: run the suite (`make test` — 239 tests against a stock PostgreSQL), read the decision record, walk the story map.
+- **Technical evaluation**: run the suite (`make test` — 319 tests against a stock PostgreSQL), read the decision record, walk the story map.
 - **Pilot scoping**: pick an operating mode (launch / replacement / BaaS) and a first domain slice; the migration engine and the parity gate make even a replacement pilot reversible by design.
 - **Integration planning**: the HTTP API and event layers are the next wiring steps on a frozen, fully-tested domain core.
 
