@@ -438,6 +438,28 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     };
 
     let movement_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    // WS 2.3: the status transition is the gate, and it happens before any
+    // movement exists — only the executor that flips 'decided_upheld' to
+    // 'paid' moves money; a concurrent loser sees zero rows and is refused
+    // (S-13: nothing re-pays). Gate, movement and audit commit together or
+    // not at all.
+    let claimed = sqlx::query(
+        "UPDATE reimbursement_claims \
+         SET status = 'paid', paid_at = now(), paid_movement_id = $2 \
+         WHERE id = $1 AND status = 'decided_upheld'",
+    )
+    .bind(req.claim_id)
+    .bind(movement_id)
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Err(Error::refused(
+            "the claim is already paid (S-13 — nothing re-pays)",
+        ));
+    }
+
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, initiated_by) \
@@ -452,34 +474,32 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     .bind(format!("fraud reimbursement for claim {}", req.claim_id))
     .bind(req.claim_id.to_string())
     .bind(&req.actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    // FR-901: the payout is audited in the same transaction — the money and
+    // its record commit together or not at all.
     sqlx::query(
-        "UPDATE reimbursement_claims \
-         SET status = 'paid', paid_at = now(), paid_movement_id = $2 \
-         WHERE id = $1 AND status = 'decided_upheld'",
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
-    .bind(req.claim_id)
-    .bind(movement_id)
-    .execute(pool)
+    .bind(&req.actor)
+    .bind("reimbursement_claim_paid")
+    .bind("reimbursement_claim")
+    .bind(req.claim_id.to_string())
+    .bind(serde_json::json!({
+        "amount": reimbursed.to_string(),
+        "currency": currency,
+        "movement_id": movement_id.to_string(),
+        "deadline": deadline.to_string(),
+        "paid_on": req.on_date.to_string(),
+        "late": late,
+        "days_late": days_late,
+    }))
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.actor,
-        "reimbursement_claim_paid",
-        "reimbursement_claim",
-        &req.claim_id.to_string(),
-        serde_json::json!({
-            "amount": reimbursed.to_string(),
-            "currency": currency,
-            "movement_id": movement_id.to_string(),
-            "deadline": deadline.to_string(),
-            "paid_on": req.on_date.to_string(),
-            "late": late,
-            "days_late": days_late,
-        }),
-    )
-    .await?;
+
+    tx.commit().await?;
     Ok(movement_id)
 }
 

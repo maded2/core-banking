@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Currency;
+use crate::service::balance;
 use crate::service::deposits;
 
 pub struct QuoteRequest {
@@ -195,6 +196,46 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
 
     let mut tx = pool.begin().await?;
 
+    // WS 2.3: atomic quote claim — only one executor can flip 'open' to
+    // 'executed'; a concurrent loser sees zero rows and is refused without
+    // money moving. The claim is the serialisation point: the quote row is
+    // locked first, then the balance row — consistently ordered across both
+    // conversion paths, so deadlocks stay impossible.
+    let claimed = sqlx::query(
+        "UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'",
+    )
+    .bind(req.quote_id)
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        let current: String = sqlx::query_scalar("SELECT status FROM fx_quotes WHERE id = $1")
+            .bind(req.quote_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        return Err(Error::refused(format!(
+            "quote {} is {current}; it can no longer be executed",
+            req.quote_id
+        )));
+    }
+
+    // WS 2.3: the funds re-check is authoritative under the row lock — the
+    // balance may have moved since the pool-level check above.
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM balances WHERE account_id = $1 AND currency = $2 FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(from_currency.code())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let figs =
+        balance::compute_balance_snapshot(&mut *tx, account_id, from_currency, None).await?;
+    if amount_from > figs.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, requested {}",
+            from_currency, figs.available, amount_from
+        )));
+    }
+
     // One atomic conversion: debit and credit move together, exactly the
     // amounts disclosed in the quote (FR-205).
     sqlx::query(
@@ -230,11 +271,6 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
-
-    sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1")
-        .bind(req.quote_id)
-        .execute(&mut *tx)
-        .await?;
 
     // FR-901: who converted, what, when.
     sqlx::query(
@@ -428,6 +464,44 @@ pub async fn execute_cross_currency_transfer(
 
     let mut tx = pool.begin().await?;
 
+    // WS 2.3: atomic quote claim — only one executor can flip 'open' to
+    // 'executed'; a concurrent loser sees zero rows and is refused without
+    // money moving (same serialisation point as the plain conversion path:
+    // quote row first, then balance row).
+    let claimed = sqlx::query(
+        "UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'",
+    )
+    .bind(quote_id)
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        let current: String = sqlx::query_scalar("SELECT status FROM fx_quotes WHERE id = $1")
+            .bind(quote_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        return Err(Error::refused(format!(
+            "quote {quote_id} is {current}; it can no longer be executed"
+        )));
+    }
+
+    // WS 2.3: the funds re-check is authoritative under the row lock — the
+    // balance may have moved since the pool-level check above.
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM balances WHERE account_id = $1 AND currency = $2 FOR UPDATE",
+    )
+    .bind(from_account)
+    .bind(from_currency.code())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let figs =
+        balance::compute_balance_snapshot(&mut *tx, from_account, from_currency, None).await?;
+    if amount_from > figs.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, requested {}",
+            from_currency, figs.available, amount_from
+        )));
+    }
+
     // FR-504 / FR-505: one atomic movement pair across the two accounts,
     // exactly the amounts disclosed in the quote (FR-205).
     sqlx::query(
@@ -463,11 +537,6 @@ pub async fn execute_cross_currency_transfer(
     .bind(actor)
     .execute(&mut *tx)
     .await?;
-
-    sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1")
-        .bind(quote_id)
-        .execute(&mut *tx)
-        .await?;
 
     // FR-901: who transferred, what, when.
     sqlx::query(

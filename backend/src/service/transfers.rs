@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
 use crate::service::authority;
+use crate::service::balance;
 use crate::service::deposits;
 use crate::service::limits;
 use crate::service::payments;
@@ -265,6 +266,30 @@ pub(crate) async fn transfer_inner(
     let credit_id = Uuid::now_v7();
 
     let mut tx = pool.begin().await?;
+
+    // WS 2.3 / FR-505: the availability check above is a fast path — it is
+    // authoritative only under the row lock. Concurrent debits on the same
+    // balance serialise on it, and each loser re-reads the committed figure
+    // before deciding (refused before commitment, no partial state ever
+    // created). Single balance row per transfer; owner-scoped multi-row
+    // locks arrive with the limits work, ordered by (account_id, currency)
+    // so deadlocks stay impossible.
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM balances WHERE account_id = $1 AND currency = $2 FOR UPDATE",
+    )
+    .bind(req.from_account)
+    .bind(req.money.currency.code())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let figs =
+        balance::compute_balance_snapshot(&mut *tx, req.from_account, req.money.currency, None)
+            .await?;
+    if req.money.amount > figs.available {
+        return Err(Error::refused(format!(
+            "insufficient available balance in {}: available {}, requested {}",
+            req.money.currency, figs.available, req.money.amount
+        )));
+    }
 
     // FR-505: one commercial intent is one atomic transaction — both legs
     // commit together or not at all. FR-503: internal finality is immediate;
