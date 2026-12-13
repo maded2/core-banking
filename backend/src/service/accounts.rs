@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::model::{Account, AccountStatus, OwnerRole};
 use crate::money::{Currency, Money};
+use crate::service::outbox;
 
 pub struct OpenAccountRequest {
     pub product_code: String,
@@ -324,5 +325,16 @@ pub(crate) async fn record_movement(
     .bind(initiated_by)
     .execute(&mut *tx)
     .await?;
+
+    // WS 2.6 (TR-08): the opening funding rides the event stream in the
+    // same transaction.
+    outbox::record(
+        tx,
+        movement_id,
+        channel.unwrap_or("movement"),
+        serde_json::json!({}),
+    )
+    .await?;
+
     Ok(movement_id)
 }

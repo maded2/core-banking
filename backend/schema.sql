@@ -1369,3 +1369,31 @@ DROP TRIGGER IF EXISTS interest_adjustments_no_delete ON interest_adjustments;
 CREATE TRIGGER interest_adjustments_no_delete
     BEFORE DELETE ON interest_adjustments
     FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+-- ---------------------------------------------------------------------------
+-- WS 2.6 (TR-06, TR-08, TR-09, TR-10, DR-21): the transactional outbox —
+-- the event stream for the downstream GL consumer. Recording rides the
+-- same ACID transaction as every movements write: a committed movement is
+-- never missing from the stream, and no event exists for a movement that
+-- did not commit. Publishing is a seam (decision (a)): seq order and the
+-- (tenant_key, account_id) key are the per-account ordering contract a
+-- deployment-layer relay honours (TR-09).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS event_outbox (
+    seq            BIGSERIAL PRIMARY KEY,
+    event_id       UUID NOT NULL UNIQUE,
+    tenant_key     TEXT NOT NULL,
+    account_id     UUID NOT NULL REFERENCES accounts(id),
+    currency       TEXT,
+    event_type     TEXT NOT NULL,
+    schema_version INT NOT NULL,
+    payload        JSONB NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    published_at   TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS event_outbox_unpublished_idx
+    ON event_outbox (seq) WHERE published_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS event_outbox_account_idx
+    ON event_outbox (tenant_key, account_id, seq);

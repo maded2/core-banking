@@ -23,6 +23,7 @@ use crate::service::authority;
 use crate::service::balance;
 use crate::service::deposits;
 use crate::service::limits;
+use crate::service::outbox;
 use crate::service::payments;
 use crate::service::tenancy;
 
@@ -410,6 +411,24 @@ pub(crate) async fn transfer_inner(
     .execute(&mut *tx)
     .await?;
 
+    // WS 2.6 (TR-08): both legs ride the event stream in this one
+    // transaction — the downstream GL derives its postings per account,
+    // in seq order, linked to each other.
+    outbox::record(
+        &mut *tx,
+        debit_id,
+        "transfer",
+        serde_json::json!({"counterpart_movement_id": credit_id}),
+    )
+    .await?;
+    outbox::record(
+        &mut *tx,
+        credit_id,
+        "transfer",
+        serde_json::json!({"counterpart_movement_id": debit_id}),
+    )
+    .await?;
+
     // FR-411 / TR-14: record the outcome against the tenant-scoped
     // idempotency key, in the same transaction — a committed transfer can
     // never be replayed.
@@ -591,6 +610,23 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
     .bind(&ownership)
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): the reversal legs ride the stream too — the GL
+    // unwinds its postings from the same transaction.
+    outbox::record(
+        &mut *tx,
+        rev_debit,
+        "transfer-reversal",
+        serde_json::json!({"counterpart_movement_id": rev_credit}),
+    )
+    .await?;
+    outbox::record(
+        &mut *tx,
+        rev_credit,
+        "transfer-reversal",
+        serde_json::json!({"counterpart_movement_id": rev_debit}),
+    )
     .await?;
 
     // FR-901: who reversed, what, when, why.

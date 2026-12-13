@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::service::authority;
 use crate::service::balance;
 use crate::service::fraud;
+use crate::service::outbox;
 use crate::service::tenancy;
 use crate::model::{Direction, Movement, MovementStatus};
 use crate::money::{Currency, Money};
@@ -162,6 +163,19 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     .execute(&mut *tx)
     .await?;
 
+    // WS 2.6 (TR-08): the creation rides the event stream in this
+    // transaction — the downstream GL derives its posting from it.
+    outbox::record(
+        &mut *tx,
+        movement_id,
+        &req.channel,
+        serde_json::json!({
+            "source_of_funds": req.source_of_funds,
+            "counterparty": req.counterparty,
+        }),
+    )
+    .await?;
+
     // FR-901: who put money in, and when.
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
@@ -294,6 +308,11 @@ async fn transition(
     .bind(reason)
     .execute(&mut *tx)
     .await?;
+
+    // WS 2.6 (TR-08): the state flip rides the stream too — the GL sees
+    // the movement's lifecycle, not just its creation.
+    outbox::record(&mut *tx, movement_id, "movement", serde_json::json!({}))
+        .await?;
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
          VALUES ($1, $2, 'movement', $3, $4)",
@@ -372,6 +391,16 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     .bind(original.id)
     .bind(&req.actor)
     .execute(&mut *tx)
+    .await?;
+
+    // WS 2.6 (TR-08): the reversal leg rides the stream — linked to the
+    // original, so the GL unwinds its posting from the same record.
+    outbox::record(
+        &mut *tx,
+        reversal_id,
+        "movement",
+        serde_json::json!({"counterpart_movement_id": original.id}),
+    )
     .await?;
 
     sqlx::query(
