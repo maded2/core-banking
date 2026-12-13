@@ -190,6 +190,9 @@ pub struct CurrencyDisposition {
     pub interest_settled: Option<Decimal>,
     pub payout_debit_id: Option<Uuid>,
     pub payout_credit_id: Option<Uuid>,
+    /// FR-312: the suspense entry the residual was routed through when
+    /// the receiving account is dormant — None for a direct payout.
+    pub suspense_id: Option<Uuid>,
     /// FR-216 stated rule: a zero residual creates no movement.
     pub zero_rule_applied: bool,
 }
@@ -237,6 +240,76 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
     .bind(req.account_id)
     .fetch_all(pool)
     .await?;
+
+    // WS 2.4 / FR-1004: closure safety guards — refuse before anything
+    // moves (the interest settlement below is the first mutation).
+    //
+    // (1) A negative booked balance at the closure date means money left
+    // that should not have; closing would bury the correction.
+    let mut negatives: Vec<String> = Vec::new();
+    for code in &currencies {
+        let ccy: Currency = code.parse()?;
+        let booked = balance::compute_balance_snapshot(
+            pool,
+            req.account_id,
+            ccy,
+            Some(req.on_date),
+        )
+        .await?
+        .booked;
+        if booked < Decimal::ZERO {
+            negatives.push(format!("{code} {booked}"));
+        }
+    }
+    if !negatives.is_empty() {
+        return Err(Error::refused(format!(
+            "cannot close with a negative balance ({}) — fund the account or \
+             correct the erroneous debit before closure (FR-1004)",
+            negatives.join(", ")
+        )));
+    }
+    // (2) Movements dated after the closure date would land on a closed
+    // account — close as of a later date, or reverse them first. Only
+    // landed or pending activity counts: 'held' placeholders are resolved
+    // by the disposition itself (reservations cancelled, holds released)
+    // and 'failed'/'cancelled' are terminal.
+    let future_dated: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM movements \
+         WHERE account_id = $1 AND status IN ('cleared', 'received') \
+           AND (value_date > $2 OR booking_date > $2)",
+    )
+    .bind(req.account_id)
+    .bind(req.on_date)
+    .fetch_one(pool)
+    .await?;
+    if future_dated > 0 {
+        return Err(Error::refused(format!(
+            "cannot close as of {}: {future_dated} movement(s) are dated after \
+             the closure date — close as of a later date or reverse them first \
+             (FR-1004)",
+            req.on_date
+        )));
+    }
+    // (3) Held suspense entries are unresolved obligations on the account.
+    let held_suspense: Vec<(String, i64, Decimal)> = sqlx::query_as(
+        "SELECT currency, count(*)::bigint, sum(amount) FROM suspense \
+         WHERE account_id = $1 AND status = 'held' \
+         GROUP BY currency ORDER BY currency",
+    )
+    .bind(req.account_id)
+    .fetch_all(pool)
+    .await?;
+    if !held_suspense.is_empty() {
+        let listing: Vec<String> = held_suspense
+            .iter()
+            .map(|(c, n, t)| format!("{c} {t} ({n} held)"))
+            .collect();
+        return Err(Error::refused(format!(
+            "cannot close with unresolved suspense: {} — resolve or return the \
+             held entries before closure (FR-1004)",
+            listing.join(", ")
+        )));
+    }
 
     // FR-1004: the receiving account must be able to take every currency —
     // an unpayable currency refuses closure rather than strands money.
@@ -412,6 +485,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
                 interest_settled,
                 payout_debit_id: None,
                 payout_credit_id: None,
+                suspense_id: None,
                 zero_rule_applied: true,
             });
             continue;
@@ -423,6 +497,69 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
                  account for the payout (FR-1004)"
             )));
         };
+        // FR-312: a dormant receiver cannot take a direct credit — the
+        // residual is routed through a held suspense entry against the
+        // receiver and lands when the account is reactivated. The status
+        // is re-read on this transaction: the pool-level check above is
+        // advisory, this read is authoritative.
+        let receiver_status: String =
+            sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+                .bind(receiving)
+                .fetch_one(&mut *tx)
+                .await?;
+        if receiver_status == "dormant" {
+            let suspense_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO suspense (id, account_id, currency, amount, value_date, \
+                 reason, status) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 'held')",
+            )
+            .bind(suspense_id)
+            .bind(receiving)
+            .bind(&code)
+            .bind(residual)
+            .bind(req.on_date)
+            .bind(
+                "account closure residual routed through suspense — receiving \
+                 account dormant (FR-312)",
+            )
+            .execute(&mut *tx)
+            .await?;
+            let debit_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO movements (id, account_id, currency, amount, direction, \
+                 value_date, booking_date, status, channel, reason, reference, \
+                 counterpart_movement_id, initiated_by) \
+                 VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'account-closure', \
+                         $6, $7, NULL, $8)",
+            )
+            .bind(debit_id)
+            .bind(req.account_id)
+            .bind(&code)
+            .bind(residual)
+            .bind(req.on_date)
+            .bind("account closure residual routed to suspense (FR-312)")
+            .bind(format!("closure {}", req.account_id))
+            .bind(&req.actor)
+            .execute(&mut *tx)
+            .await?;
+            per_currency.push(CurrencyDisposition {
+                currency: ccy,
+                residual,
+                interest_settled,
+                payout_debit_id: Some(debit_id),
+                payout_credit_id: None,
+                suspense_id: Some(suspense_id),
+                zero_rule_applied: false,
+            });
+            continue;
+        }
+        if receiver_status != "open" {
+            return Err(Error::refused(format!(
+                "the receiving account is {receiver_status}; residuals need an \
+                 open or dormant receiving account (FR-1004)"
+            )));
+        }
         let debit_id = Uuid::now_v7();
         let credit_id = Uuid::now_v7();
         for (id, account, direction, counterpart) in [
@@ -455,6 +592,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             interest_settled,
             payout_debit_id: Some(debit_id),
             payout_credit_id: Some(credit_id),
+            suspense_id: None,
             zero_rule_applied: false,
         });
     }
@@ -484,6 +622,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             "interest_settled": c.interest_settled.map(|n| n.to_string()),
             "payout_debit_id": c.payout_debit_id.map(|id| id.to_string()),
             "payout_credit_id": c.payout_credit_id.map(|id| id.to_string()),
+            "suspense_id": c.suspense_id.map(|id| id.to_string()),
             "zero_rule_applied": c.zero_rule_applied,
         })).collect::<Vec<_>>(),
         "pending_payments_failed": payments_failed,
