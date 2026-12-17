@@ -1,56 +1,204 @@
 # core-banking
 
-Problem analysis, requirements baseline, and decision record for a new core banking
-capability: accounts, deposits, outbound payments via a clearing partner, transfers,
-and multi-currency balances inside a single account — with current and savings
-(daily interest accrual) account types across eight currencies.
+**An auditable, multi-currency, multi-tenant core banking domain — built as a customer
+sub-ledger in Rust and PostgreSQL, specified from requirements through to enforced
+behaviour.**
 
-| File | What it is |
+`core-banking` is the domain core for a core banking platform serving three operating
+models: a **new bank launch**, a **core replacement** (with a transactional migration
+engine and parity gate), and **BaaS / embedded finance** (product and configuration
+tenancy). It covers accounts and multi-currency balances, deposits, outbound payments
+via a clearing partner, internal transfers and FX conversion, savings interest, fees,
+authority and limits, fraud controls, statements, disputes, dormancy, closure, and
+migration.
+
+The repository is both an implementation and a decision record: every enforced behaviour
+traces back to a numbered requirement (`FR-*`), a recorded decision (`DR-*`), or a
+documented open question — and is pinned by an acceptance test running against real
+PostgreSQL.
+
+---
+
+## What it does
+
+- **Accounts & money** — one account identity with up to eight currency balances
+  (GBP, EUR, USD, HKD, SGD, JPY, AUD, CNY/offshore CNH), exact decimal money with
+  currency-aware exponents (JPY has no minor unit), and distinct booked / available /
+  pending / held semantics.
+- **Deposits & credits** — receive → clear/hold/fail lifecycle, holds with reason and
+  expiry, linked reversals (never edits), and automatic balance creation on credit for
+  product-eligible currencies. Inbound credits on non-open or dormant accounts route to
+  suspense with a single-resolution path.
+- **Payments out** — beneficiaries, FX-quoted submission, scheme status mapping, returns
+  and recalls, funding-position reservations, recurring schedules, batches, and
+  fail-closed funding gates.
+- **Transfers & FX** — atomic internal transfers with ownership-evidence classification
+  (third-party transfers fail closed without evidence), directional FX conversion with
+  explicit refusal when a rate is missing.
+- **Interest** — daily accrual on closing booked balances (value-dated), tiered rates
+  (marginal or whole-balance), monthly capitalisation, reversals and restatements,
+  effective-dated configuration, and migrated opening accrual paid exactly once.
+- **Authority, limits & fraud** — mandate roles with structural segregation, joint-account
+  `any`/`all` operating instructions, per-currency customer limits aggregated by legal
+  owner, first-time-beneficiary holds, velocity checks, unusual-amount thresholds,
+  freeze/unfreeze, and contrast-tested screening overrides (staff-clearable vs
+  funding-partner hard stop).
+- **Statements, disputes & reconciliation** — per-currency and consolidated statements,
+  value-dated temporal balance snapshots from cut-over onward, dispute clocks,
+  reconciliation breaks, and configuration-driven (inert until policy-signed) reimbursement
+  machinery.
+- **Lifecycle, dormancy & fees** — closure with a preview that refuses stranded money,
+  negative balances, future-dated movements or open suspense; policy-driven dormancy
+  scanning and reactivation; tenant/product fee policies, sweeps, event fees and waivers.
+- **Migration** — unknown-source book intake, staged openings, carried open items across
+  the seam (a carried hold reduces availability without changing booked balance), shadow
+  settlements, history and documents as issued, a generated seam disclosure, a parity
+  gate (reconcile or declare an explicit `A-14` exception), and an **atomic cut-over**
+  that commits as one transaction.
+- **Tenancy** — tenant registry and status control, per-tenant products, interest terms,
+  fees, limits, versioned effective-dated disclosures, jurisdiction scope, and
+  configurable change-authority governance (passthrough / single approver / maker-checker
+  / committee quorum).
+
+---
+
+## Technical highlights
+
+### Exact money, fail-closed by construction
+All amounts use `rust_decimal` — no floats anywhere in the money path — with
+currency-specific exponents and display rounding. Missing FX rates, unknown products or
+currencies, invalid ownership evidence, unwired funding, and unmapped scheme statuses all
+**refuse with a plain-language reason** rather than defaulting or guessing. The domain
+error is a small closed set (`Db` / `Validation` / `NotFound` / `Refused{reason}`), and
+every refusal carries a message a customer or operator can act on.
+
+### Append-only ledger enforced by the database
+The schema (57 tables) uses PostgreSQL triggers on 15 tables to reject edits to posted
+history. Corrections are new linked movements, never updates: deposit/transfer reversals,
+fee waivers and interest reversals are guarded by partial unique indexes and row locks so
+they can happen once. Attribution (`initiated_by`, `approved_by`) is frozen at the
+database level, and illegal backward movement-state transitions are rejected by trigger.
+
+### Concurrency safety and universal idempotency
+Money paths open their transaction before checking lifecycle, balances or limits, acquire
+sorted `FOR UPDATE` row locks on `(account_id, currency)` and owner-scoped limit rows, and
+re-check committed state before acting — closing lost-update and double-spend races
+across payments, FX, transfers, reversals, fees, disputes and claims. Operations are keyed
+on `(tenant_key, idempotency_key)`; replays return the existing record marked as such, and
+interrupted payment batches resume per item. Concurrency behaviour is pinned by tests
+using parallel task joins.
+
+### Transactional outbox and event stream
+Every movement write and state flip records a canonical event in the `event_outbox` table
+**inside the same ACID transaction** (`DR-22`). A publish seam (`publish_pending`) drains
+events in sequence order behind an `EventPublisher` trait, partitioned by
+`(tenant_key, account_id)` for per-account ordering. `reconciliation::detect_divergence`
+checks the ledger against the stream, closing the gap between committed money and emitted
+events.
+
+### Transactional, tenant-aware migration
+`migration::commit_batch` wraps the whole cut-over in one transaction: a mid-book failure
+moves nothing and leaves the book staged and retryable. Product lookups are scoped to the
+batch tenant, beneficiary keys are per source account, zero and negative opening balances
+are carried under `DR-14`, and commitment requires either control totals reconciled through
+the parity gate or an explicit `A-14` declared exception.
+
+### Effective-dated, non-retroactive configuration
+Interest terms, fee policies, customer limits, disclosures and change-authority rules are
+versioned and effective-dated — a past figure stays the past figure. Tenant configuration
+uses composite keys where isolation matters (`interest_terms` carries a composite
+`(tenant_key, product_code)` foreign key), shaped for shard-per-tenant partitioning
+(`DR-20`). Interest is defined precisely: closing booked balance, value-dated, Act/365
+fixed, capitalised monthly, rounded once at capitalisation.
+
+### Auditable specification, measured quality
+The system was built story-by-story using strict ATDD (Red → Green → Refactor → Commit):
+37 stories across 10 epics, followed by a six-workstream remediation (WS 2.1–2.6) that
+hardened balance math, interest, concurrency, idempotency, triggers, migration and
+outboxing.
+
+| Metric | Value |
 |---|---|
-| [`SALES.md`](./SALES.md) | **Sales overview** — capability tour, differentiators, measured quality evidence, platform shape, plus Appendix A: functional deep-dive of enforced behaviour |
-| [`CHECKPOINT.md`](./CHECKPOINT.md) | **Status snapshot** — what is decided, what is open, what to verify |
-| [`problem-analysis.md`](./problem-analysis.md) | **v0.3** — requirements baseline, reassessed against decisions DR-01…DR-19 |
-| [`technical-requirements.md`](./technical-requirements.md) | **v0.1** — cloud, API-first, 99.99%, ACID + events; and the tensions they create |
-| [`open-questions-options.md`](./open-questions-options.md) | Options analysis for each open question, with external evidence and least-regret defaults |
-| [`decisions.md`](./decisions.md) | Append-only decision log: what was decided, why, and what it forces |
-| [`decisions-to-make.md`](./decisions-to-make.md) | Working checklist of the decisions still outstanding, with sign-off rules |
+| Tests | **319** (316 integration + 3 unit) across **53 suites** |
+| Mocks | **Zero** — every test executes real SQL against real PostgreSQL and triggers |
+| Test-to-code ratio | **> 1.5 : 1** (~25.9k lines of tests vs ~15.9k lines of Rust) |
+| Line coverage | **93.66%** overall (~94.4% over the 23 domain-service modules) |
+| Lints | `clippy`: **0 warnings** |
+| Schema | 57 tables (~1.4k lines SQL), append-only triggers on 15 tables |
+| Commits | 65 — one per story plus baseline, scaffold, harness, docs and Part 2 remediation |
 
-Nothing here prescribes an implementation. The documents state **what** must be solved
-and **why**, and record what has been decided so far.
+---
 
-## Decided so far
+## Architecture
 
-| Decision | Subject |
+| Layer | Choice |
 |---|---|
-| DR-01 | One account identity, N per-currency balances |
-| DR-02 | Same-beneficial-owner: KYC graph + registry, fail-closed |
-| DR-03 | No per-currency receiving details; currency resolved from the message |
-| DR-04 | A credit in a product-eligible currency auto-creates the balance |
-| DR-05 / DR-06 | Eight currencies; clearing via a partner; NZD removed |
-| DR-07 | Three modes (new bank, replacement, BaaS) and full-continuity migration |
-| DR-08 | Source-agnostic migration; conventions standardised at the seam |
-| DR-09 | Scope 2-B: no investments, cards or credit |
-| DR-10 | ~~"CNY" means onshore renminbi~~ — **superseded by DR-11** |
-| DR-11 | "CNY" means offshore renminbi (CNH), displayed as CNY |
-| DR-12 | Accrual on the daily closing booked balance, value-dated |
-| DR-13 | Capitalised monthly; interest paid into the balance; APY from monthly compounding |
-| DR-14 | Zero floor + transient negative; overdraft is a later module |
-| DR-15 | Act/365 fixed — 1/365 in every year, including leap years |
-| DR-16 | Rounding once, at month-end capitalisation |
-| DR-17 | Vendor for connectivity; clearing, settlement and funding stay ours (supersedes DR-06's participant half) |
-| DR-18 | Funding held with partner (correspondent) banks; effective cut-off is the earliest binding constraint |
-| DR-19 | Three customer states — Pending / Completed / Failed; returns are events, not statuses |
-| DR-20 *(provisional)* | Shard the database, keyed on tenant; no distributed transactions in the payment path |
-| DR-21 | Money movement is message-driven: commands in, one atomic movement + one event out |
+| Language | Rust (edition 2024) |
+| Data | PostgreSQL via `sqlx` (tokio runtime); single canonical schema; UUIDv7 keys; JSONB config |
+| Async | Tokio multi-thread runtime; pure async domain-service APIs over a connection pool |
+| Core design | Library-first customer sub-ledger: 23 service modules, guard-then-act consistency, per-module audit helpers |
+| Errors | Closed domain error enum; every refusal carries an actionable reason |
+| Dev environment | Docker Compose (Pulsar 3.3.6 staged), emulated RDS PostgreSQL, `localemu` for EKS/RDS; Makefile for common tasks |
 
-## Stability condition
+The domain core is deliberately scoped as the **customer sub-ledger**. Double-entry
+General Ledger postings (nostro, suspense, interest expense, tax withholding, fee income,
+FX position) and correspondent nostro reconciliation belong to a downstream GL consumer
+reading the outbox event stream — not to this crate.
 
-**No blocking questions remain.** The set is stable subject to three verifications, each of
-which can remove a currency if it fails:
+---
 
-- **A-09** scheme access per currency (direct / sponsor / correspondent)
-- **A-16** offshore CNH clearing
-- **A-17** a funding partner per currency, with a fallback for the majors
+## Getting started
 
-All interest questions are closed: basis (DR-12), day count (DR-15), capitalisation
-(DR-13), rounding (DR-16).
+Prerequisites: Rust toolchain, Docker, and `localemu` (for the emulated RDS instance / k3d
+EKS environment).
+
+```bash
+make emu-start   # start emulated EKS + real-engine RDS PostgreSQL
+make up          # start staged Pulsar (and compose services)
+make test        # cargo test against PostgreSQL (319 tests)
+make build       # cargo build
+make psql        # open psql into the emulated RDS instance
+```
+
+Set `DATABASE_URL` if you use an external PostgreSQL instance, and apply
+`backend/schema.sql` (the test harness manages per-test schemas automatically).
+
+---
+
+## Repository map
+
+| Path | What it is |
+|---|---|
+| [`backend/`](./backend/) | Rust domain core (`src/`), canonical schema (`schema.sql`), and the acceptance/unit test suite (`tests/`) |
+| [`SALES.md`](./SALES.md) | Capability overview for decision-makers, measured quality evidence, and **Appendix A**: enforced behaviour deep-dive |
+| [`CHECKPOINT.md`](./CHECKPOINT.md) | Status snapshot — what is decided, delivered, open, and next |
+| [`problem-analysis.md`](./problem-analysis.md) | Requirements baseline (v0.3): FRs, BRs, NFRs, success criteria, assumptions and risks |
+| [`technical-requirements.md`](./technical-requirements.md) | Technical requirements baseline: cloud, API-first, 99.99%, ACID + events, and their tensions |
+| [`open-questions-options.md`](./open-questions-options.md) | Options analysis with external evidence and least-regret defaults |
+| [`decisions.md`](./decisions.md) | Append-only decision record (DR-01 … DR-22): what was decided, why, and what it forces |
+| [`decisions-to-make.md`](./decisions-to-make.md) | Working checklist of outstanding decisions with sign-off rules |
+| [`user-stories.md`](./user-stories.md) | Story map: 37 stories across 10 epics |
+| [`implementation-plan.md`](./implementation-plan.md) | Part 1 alignment + Part 2 remediation plan (WS 2.1–2.6) and deliverables |
+| [`dev/`](./dev/) | Local development environment (Docker Compose, env files) |
+
+---
+
+## Status & what's next
+
+**Delivered today:** the customer sub-ledger domain core with full test coverage against
+real PostgreSQL, the canonical schema, the decision record, and the requirements baseline.
+All blocking questions are closed; 26 non-blocking questions remain documented with the
+choice made — policy-gated regimes (reimbursement, jurisdiction composition, legal PSP)
+ship inert by configuration until policy sign-off.
+
+**Next, deliberately staged:**
+- **HTTP API & authentication layer** (`TR-02`, `TR-12`) — expose the tested domain core as a versioned, authenticated API with step-up authorisation.
+- **Pulsar relay & downstream General Ledger** (`DR-21`, `DR-22`, `TR-06`/`TR-08`/`TR-09`) — wire the deployment-layer Pulsar relay to the delivered outbox seam; the GL consumer posts double-entry counterpart legs and performs nostro reconciliation (`FR-423`).
+- **Tenant scale & sharding** (`DR-20`, `TR-15`) — horizontal scaling and shard-wide tenant keys, pending confirmation of the provisional sharding decision.
+- **Operational verifications** — scheme access per currency (`A-09`), offshore CNH clearing (`A-16`), and a funding partner per currency (`A-17`), each of which could remove a currency rather than change a requirement.
+
+---
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE).
