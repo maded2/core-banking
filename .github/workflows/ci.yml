@@ -86,8 +86,9 @@ jobs:
           workspaces: backend
 
       - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --locked
+        uses: taiki-e/install-action/cargo-llvm-cov@v2
 
+      # S10: measured baseline — 80.47% line coverage as of the S-series.
       - name: Coverage gate (>= 80% lines)
         env:
           DATABASE_URL: postgres://corebank:corebank_dev@localhost:5432/corebank

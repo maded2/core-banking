@@ -307,9 +307,10 @@ async fn completed_payment_is_final() {
     .unwrap();
 
     // A failed code arriving after completion must not reopen it — a
-    // return would be an *event attached to the payment* (US-203), never
-    // a status change.
-    let err = payments::record_scheme_status(
+    // S8: replay-tolerant — a completed payment is final, but re-delivering
+    // the same status returns the current state (idempotent 200) instead of
+    // an error. The state must not have changed.
+    let view = payments::record_scheme_status(
         &db.pool,
         RecordSchemeStatusRequest {
             payment_id: payment,
@@ -319,10 +320,8 @@ async fn completed_payment_is_final() {
             reason: Some("too late".into()),
         },
     )
-    .await;
-    assert!(err.is_err(), "a completed payment is final");
-
-    let view = payments::payment_status(&db.pool, payment).await.unwrap();
+    .await
+    .expect("replay of a final state returns the current view, not an error");
     assert_eq!(view.state, "completed", "the state must not have changed");
 }
 

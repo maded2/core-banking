@@ -195,6 +195,14 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>
         .fetch_one(&state.pool)
         .await
         .map_err(|_| ApiError::service_unavailable("database is not ready"))?;
+    // S9: verify migrations are applied — check that the movements table exists.
+    let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('movements')::text")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| ApiError::service_unavailable("database is not ready"))?;
+    if migrated.is_none() {
+        return Err(ApiError::service_unavailable("migrations not applied"));
+    }
     Ok(Json(serde_json::json!({ "status": "ready" })))
 }
 

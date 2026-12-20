@@ -13,7 +13,7 @@ remediation (WS 2.1–2.6), and Phases 1–4 production-readiness remediation
 `0001..0005`, tracing, `axum` `/v1` HTTP API with RFC 9457, `/metrics`,
 optional HMAC & step-up auth, Pulsar outbox relay, advisory-locked periodic
 workers, standalone `postgres:16` Compose, and CI).
-Suite: **398 tests** (73 suites), `cargo fmt --check` clean, clippy 0 warnings.
+Suite: **403 tests** (75 suites), `cargo fmt --check` clean, clippy 0 warnings.
 The open questions below remain open — none blocks delivery.
 
 **R1–R13 remediation series (ATDD, RED→GREEN→REFACTOR):** completed after the
@@ -44,7 +44,7 @@ and doc-count/coverage CI gates (R13). Migrations now `0001..0005`.
 
 ---
 
-## Decided (19)
+## Decided (25)
 
 | Area | Decisions |
 |---|---|
@@ -56,6 +56,8 @@ and doc-count/coverage CI gates (R13). Migrations now `0001..0005`.
 | **Interest** | DR-12 closing balance, value-dated · DR-15 Act/365 fixed · DR-13 monthly capitalisation · DR-16 round once at month end |
 | **Credit** | DR-14 zero floor + transient negative; overdraft is a later module |
 | **Payments** | DR-17 vendor ≠ clearing ≠ funding · DR-18 funding with partner banks · DR-19 three states |
+| **Events** | DR-21 message-driven movement · DR-22 transactional outbox, pluggable publisher |
+| **S-series** | DR-23 migration opt-in · DR-24 tenant FX pricing bounds · DR-25 API surface + step-up matrix |
 
 ---
 

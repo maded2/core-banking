@@ -146,7 +146,9 @@ async fn api_enforces_auth_tenant_isolation_step_up_and_rfc9457_errors() {
         )
         .await
         .unwrap();
-    assert_eq!(cross_res.status(), StatusCode::FORBIDDEN);
+    // S7: cross-tenant access returns 404, not 403, to avoid disclosing
+    // the existence of another tenant's resources.
+    assert_eq!(cross_res.status(), StatusCode::NOT_FOUND);
 
     // 4. Beneficiary creation without step-up -> 403 Forbidden; with step-up -> 201 Created
     let no_step_up = app
@@ -272,7 +274,8 @@ async fn outbox_relay_periodic_worker_and_url_redaction_work() {
             .unwrap();
     assert_eq!(unpublished, 0);
 
-    let report = run_periodic_jobs_once(&db.pool, d("2026-01-31"), "test-worker")
+    let mut watermarks = corebank_backend::workers::scheduler::JobWatermarks::default();
+    let report = run_periodic_jobs_once(&db.pool, d("2026-01-31"), "test-worker", &mut watermarks)
         .await
         .unwrap();
     assert!(report.acquired_leader_lock);

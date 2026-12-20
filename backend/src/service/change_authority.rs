@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::money::Currency;
 use crate::service::limits;
+use crate::service::tenancy;
 
 // ---------------------------------------------------------------------------
 // Payload helpers — a malformed field fails the submission (FR-1112's
@@ -407,39 +408,17 @@ async fn apply_change(
                     "effective_to must not precede effective_from",
                 ));
             }
-            sqlx::query(
-                "INSERT INTO customer_limits (id, tenant_key, customer_id, scope, reference_currency, \
-                 limit_amount, conversion_basis, effective_from, effective_to, actor) \
-                 VALUES ($1, $2, $3, $4, $5, $6, 'fx_rates', $7, $8, $9)",
-            )
-            .bind(Uuid::now_v7())
-            .bind(tenant_key)
-            .bind(customer_id)
-            .bind(scope.as_str())
-            .bind(reference_ccy.code())
-            .bind(limit_amount)
-            .bind(effective_from)
-            .bind(effective_to)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(actor)
-            .bind("customer_limit_set")
-            .bind("customer")
-            .bind(customer_id.to_string())
-            .bind(serde_json::json!({
-                "scope": scope.as_str(),
-                "reference_currency": reference_ccy.code(),
-                "limit_amount": limit_amount.to_string(),
-                "effective_from": effective_from.to_string(),
-                "effective_to": effective_to.map(|t| t.to_string()),
-            }))
-            .execute(&mut *tx)
-            .await?;
+            let req = limits::SetLimitRequest {
+                tenant_key: tenant_key.to_string(),
+                customer_id,
+                scope,
+                reference_currency: reference_ccy,
+                limit_amount,
+                effective_from,
+                effective_to,
+                actor: actor.to_string(),
+            };
+            limits::insert_limit_tx(tx, &req).await?;
         }
         "disclosure" => {
             let product_code = payload_opt_str(payload, "product_code")?;
@@ -478,57 +457,18 @@ async fn apply_change(
                     "effective_to must not precede effective_from",
                 ));
             }
-            // WS 2.3: the disclosure write is inlined on the request's
-            // transaction — `tenancy::set_disclosure` remains the
-            // pool-level API for direct callers.
-            let product = product_code
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let res = sqlx::query(
-                "INSERT INTO tenant_disclosures (id, tenant_key, product_code, doc_type, \
-                 jurisdiction, version, text, effective_from, effective_to, actor) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                 ON CONFLICT (tenant_key, doc_type, (coalesce(product_code, '')), \
-                 (coalesce(jurisdiction, '')), version) DO NOTHING",
-            )
-            .bind(Uuid::now_v7())
-            .bind(tenant_key)
-            .bind(product)
-            .bind(doc_type.trim())
-            .bind(jurisdiction.as_deref().map(str::trim))
-            .bind(version)
-            .bind(text.trim())
-            .bind(effective_from)
-            .bind(effective_to)
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
-            if res.rows_affected() == 0 {
-                return Err(Error::refused(format!(
-                    "version {} of '{}' is already set for this tenant (FR-1009)",
-                    version,
-                    doc_type.trim()
-                )));
-            }
-            sqlx::query(
-                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(actor)
-            .bind("disclosure_set")
-            .bind("tenant")
-            .bind(tenant_key)
-            .bind(serde_json::json!({
-                "product_code": product,
-                "doc_type": doc_type.trim(),
-                "jurisdiction": jurisdiction,
-                "version": version,
-                "effective_from": effective_from.to_string(),
-                "effective_to": effective_to.map(|t| t.to_string()),
-            }))
-            .execute(&mut *tx)
-            .await?;
+            let req = tenancy::SetDisclosureRequest {
+                tenant_key: tenant_key.to_string(),
+                product_code,
+                doc_type: doc_type.to_string(),
+                jurisdiction,
+                version,
+                text: text.to_string(),
+                effective_from,
+                effective_to,
+                actor: actor.to_string(),
+            };
+            tenancy::insert_disclosure_tx(tx, &req).await?;
         }
         other => {
             return Err(Error::validation(format!(

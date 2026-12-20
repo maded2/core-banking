@@ -22,6 +22,8 @@ use tower::ServiceExt;
 fn migrations_are_opt_in_by_default() {
     // R9(a): production should migrate via a dedicated job, not every replica.
     // The helper reads the env value exactly as `main` does.
+    // S12: save and restore the env var so parallel tests are not affected.
+    let saved = std::env::var("RUN_MIGRATIONS").ok();
     unsafe { std::env::remove_var("RUN_MIGRATIONS") };
     assert!(
         !db::run_migrations_enabled(),
@@ -31,7 +33,10 @@ fn migrations_are_opt_in_by_default() {
     assert!(db::run_migrations_enabled());
     unsafe { std::env::set_var("RUN_MIGRATIONS", "false") };
     assert!(!db::run_migrations_enabled());
-    unsafe { std::env::remove_var("RUN_MIGRATIONS") }
+    match saved {
+        Some(v) => unsafe { std::env::set_var("RUN_MIGRATIONS", v) },
+        None => unsafe { std::env::remove_var("RUN_MIGRATIONS") },
+    }
 }
 
 #[tokio::test]
@@ -42,10 +47,12 @@ async fn periodic_jobs_run_fee_sweep_and_reconciliation() {
     db.fund_cleared(acct, corebank_backend::money::Currency::Gbp, "100.00")
         .await;
 
+    let mut watermarks = corebank_backend::workers::scheduler::JobWatermarks::default();
     let report = corebank_backend::workers::scheduler::run_periodic_jobs_once(
         &db.pool,
         NaiveDate::from_ymd_opt(2026, 1, 31).unwrap(),
         "test-worker",
+        &mut watermarks,
     )
     .await
     .unwrap();

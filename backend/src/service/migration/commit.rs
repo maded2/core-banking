@@ -29,12 +29,16 @@ struct OpeningRow {
 }
 
 pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<CommitResult> {
+    // S2: start the transaction early and lock the batch row to serialise
+    // concurrent commits — the loser blocks on the lock, then sees the
+    // winner's committed status and refuses cleanly without doing wasted work.
+    let mut tx = pool.begin().await?;
     let batch = sqlx::query(
         "SELECT tenant, source_name, cutover_date, mapping_version, status \
-         FROM migration_batches WHERE id = $1",
+         FROM migration_batches WHERE id = $1 FOR UPDATE",
     )
     .bind(batch_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("migration batch {batch_id}")))?;
     let tenant: String = batch.try_get("tenant")?;
@@ -54,7 +58,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
          ORDER BY source_account_id, currency",
     )
     .bind(batch_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     if opening_rows.is_empty() {
         return Err(Error::refused(
@@ -74,12 +78,12 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
          WHERE batch_id = $1 AND kind = 'declared_exception' AND scope = 'control_totals'",
     )
     .bind(batch_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     let totals_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM migration_control_totals WHERE batch_id = $1")
             .bind(batch_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
     // FR-1111 (WS 2.5 item 5): parity or an explicit A-14 exception
     // scopes the cut-over — a book carrying neither is refused before
@@ -104,7 +108,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
              ORDER BY o.currency",
         )
         .bind(batch_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
         if !uncovered.is_empty() {
             return Err(Error::refused(format!(
@@ -158,7 +162,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     // WS 2.5 / TR-14: the cut-over is one transaction — a mid-book failure
     // rolls back every account, movement, linkage and item; the book stays
     // staged, correctable and retryable.
-    let mut tx = pool.begin().await?;
+    // (Transaction started earlier at line 35 to lock the batch row.)
 
     let mut accounts_created = 0usize;
     let mut openings_committed = 0usize;

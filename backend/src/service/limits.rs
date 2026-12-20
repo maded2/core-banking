@@ -73,6 +73,47 @@ pub struct SetLimitRequest {
 
 /// FR-1002 pattern: limits are effective-dated parameters — append-only
 /// (the table triggers refuse edits), audited, never silently changed.
+/// S5: insert a customer limit row and audit record in an existing transaction.
+/// Used by `set_limit` and `change_authority::apply_change` to avoid duplication.
+pub(crate) async fn insert_limit_tx(
+    tx: &mut sqlx::postgres::PgConnection,
+    req: &SetLimitRequest,
+) -> Result<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO customer_limits (id, tenant_key, customer_id, scope, reference_currency, \
+         limit_amount, conversion_basis, effective_from, effective_to, actor) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'fx_rates', $7, $8, $9)",
+    )
+    .bind(id)
+    .bind(&req.tenant_key)
+    .bind(req.customer_id)
+    .bind(req.scope.as_str())
+    .bind(req.reference_currency.code())
+    .bind(req.limit_amount)
+    .bind(req.effective_from)
+    .bind(req.effective_to)
+    .bind(&req.actor)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'customer_limit_set', 'customer', $2, $3)",
+    )
+    .bind(&req.actor)
+    .bind(req.customer_id.to_string())
+    .bind(serde_json::json!({
+        "scope": req.scope.as_str(),
+        "reference_currency": req.reference_currency.code(),
+        "limit_amount": req.limit_amount.to_string(),
+        "effective_from": req.effective_from.to_string(),
+        "effective_to": req.effective_to.map(|t| t.to_string()),
+    }))
+    .execute(&mut *tx)
+    .await?;
+    Ok(id)
+}
+
 pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
     // R4: validate, write and audit in one transaction — a crash between the
     // limit row and its audit record can no longer leave an un-audited change.
@@ -131,38 +172,7 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
             req.customer_id
         )));
     }
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO customer_limits (id, tenant_key, customer_id, scope, reference_currency, \
-         limit_amount, conversion_basis, effective_from, effective_to, actor) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'fx_rates', $7, $8, $9)",
-    )
-    .bind(id)
-    .bind(&req.tenant_key)
-    .bind(req.customer_id)
-    .bind(req.scope.as_str())
-    .bind(req.reference_currency.code())
-    .bind(req.limit_amount)
-    .bind(req.effective_from)
-    .bind(req.effective_to)
-    .bind(&req.actor)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, 'customer_limit_set', 'customer', $2, $3)",
-    )
-    .bind(&req.actor)
-    .bind(req.customer_id.to_string())
-    .bind(serde_json::json!({
-        "scope": req.scope.as_str(),
-        "reference_currency": req.reference_currency.code(),
-        "limit_amount": req.limit_amount.to_string(),
-        "effective_from": req.effective_from.to_string(),
-        "effective_to": req.effective_to.map(|t| t.to_string()),
-    }))
-    .execute(&mut *tx)
-    .await?;
+    let id = insert_limit_tx(&mut tx, &req).await?;
     tx.commit().await?;
     Ok(id)
 }

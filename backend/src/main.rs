@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pulsar_admin =
         env::var("PULSAR_ADMIN_URL").unwrap_or_else(|_| "http://localhost:8080".into());
     let listen_addr: SocketAddr = env::var("LISTEN_ADDR")
-        .unwrap_or_else(|_| "0.0.0.0:3000".into())
+        .unwrap_or_else(|_| "127.0.0.1:3000".into())
         .parse()?;
 
     // R5: fail closed — a non-loopback listener without a signing secret
@@ -71,7 +71,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    let api_cfg = api::ApiConfig::from_env();
+    // S12: reuse the secret already read for the guard — no second env read.
+    let api_cfg = api::ApiConfig {
+        auth_hmac_secret: auth_secret,
+    };
     let app = api::router_with_config(pool, api_cfg);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))

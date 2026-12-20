@@ -10,7 +10,8 @@ UNIT_TESTS=$(grep -rh '#\[test\]' backend/src | wc -l | tr -d ' ')
 TOTAL=$((INT_TESTS + UNIT_TESTS))
 SUITES=$(ls backend/tests/*.rs | wc -l | tr -d ' ')
 TABLES=$(grep -hc 'CREATE TABLE IF NOT EXISTS' backend/migrations/*.sql | awk '{s+=$1} END {print s}')
-TRIGGER_TABLES=$(grep -c 'CREATE TRIGGER' backend/migrations/0001_initial_schema.sql | awk '{print int($1/2)}')
+# Count distinct tables that have append-only triggers (S12: was triggers/2, fragile).
+TRIGGER_TABLES=$(grep 'CREATE TRIGGER' backend/migrations/0001_initial_schema.sql | sed 's/CREATE TRIGGER \([a-z_]*\)_no_.*/\1/' | sort -u | wc -l | tr -d ' ')
 
 fail=0
 check() { # file, pattern, expected

@@ -85,21 +85,6 @@ impl AuthContext {
     }
 }
 
-/// Compute hex HMAC-SHA256 signature for gateway/test callers (legacy form,
-/// not request-bound — kept for existing tests).
-pub fn compute_auth_signature(
-    secret: &[u8],
-    principal: &str,
-    tenant_key: &str,
-    step_up: bool,
-    timestamp: i64,
-) -> String {
-    hmac_hex(
-        secret,
-        format!("{principal}|{tenant_key}|{step_up}|{timestamp}").as_bytes(),
-    )
-}
-
 /// R5: request-bound signature — binds the signed payload to the HTTP method,
 /// path and a SHA-256 of the body, so a captured signature cannot be replayed
 /// against another endpoint or with a doctored body.
@@ -165,10 +150,11 @@ pub async fn verify_account_tenant(
 ) -> Result<(), ApiError> {
     let owner_tenant = tenancy::tenant_of_account(pool, account_id).await?;
     if owner_tenant != auth.tenant_key {
-        return Err(ApiError::forbidden(format!(
-            "account {account_id} does not belong to tenant '{}'",
-            auth.tenant_key
-        )));
+        // S7: return 404 instead of 403 to avoid disclosing the existence
+        // of resources owned by other tenants.
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "account {account_id}"
+        ))));
     }
     Ok(())
 }
@@ -255,7 +241,9 @@ pub async fn verify_signed_request(
         Some(b) => b,
         None => return ApiError::unauthorized("malformed x-auth-signature").into_response(),
     };
-    let body_bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+    // S12: align with RequestBodyLimitLayer (1 MiB) — the limit layer is
+    // outer, so this cap is belt-and-braces.
+    let body_bytes = match axum::body::to_bytes(body, 1024 * 1024 + 1).await {
         Ok(b) => b,
         Err(_) => return ApiError::unauthorized("unreadable request body").into_response(),
     };

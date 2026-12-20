@@ -88,11 +88,11 @@ pub async fn record_scheme_status(
     // FR-402b: finality is the scheme's, not the status's — a completed
     // (or failed) payment is final. A return would be an event attached to
     // the payment (US-203), never a status change.
+    //
+    // S8: replay-tolerant — if the payment is already in a final state, return
+    // the current state instead of an error, making the endpoint idempotent.
     if current != "pending" {
-        return Err(Error::refused(format!(
-            "payment is {current} and final; returns, recalls and rejections are \
-             events attached to the payment, not status changes"
-        )));
+        return payment_status(pool, req.payment_id).await;
     }
 
     let mut tx = pool.begin().await?;
@@ -110,11 +110,12 @@ pub async fn record_scheme_status(
     let reservation_id: Option<Uuid> = locked_row.try_get("reservation_movement_id")?;
     let funding_reserved: Option<Decimal> = locked_row.try_get("funding_reserved")?;
     let currency: String = locked_row.try_get("currency")?;
+    // S8: replay-tolerant — if the payment is already in a final state (e.g.,
+    // concurrent request changed it), return the current state instead of an
+    // error, making the endpoint idempotent.
     if current != "pending" {
-        return Err(Error::refused(format!(
-            "payment is {current} and final; returns, recalls and rejections are \
-             events attached to the payment, not status changes"
-        )));
+        drop(tx);
+        return payment_status(pool, req.payment_id).await;
     }
 
     // FR-805: screening before release — an unexpired fraud hold defers a

@@ -18,10 +18,6 @@ use corebank_backend::api::{self, ApiConfig};
 use serde_json::json;
 use tower::ServiceExt;
 
-fn hdr(req: Request<Body>) -> Request<Body> {
-    req
-}
-
 #[tokio::test]
 async fn idempotency_key_header_is_accepted_and_empty_header_is_400() {
     let db = TestDb::new().await;
@@ -88,7 +84,6 @@ async fn idempotency_key_header_is_accepted_and_empty_header_is_400() {
         StatusCode::BAD_REQUEST,
         "empty header must 400"
     );
-    let _ = hdr;
 }
 
 #[tokio::test]

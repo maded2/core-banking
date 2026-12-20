@@ -290,6 +290,63 @@ pub struct SetDisclosureRequest {
     pub actor: String,
 }
 
+/// S5: insert a disclosure row and audit record in an existing transaction.
+/// Used by `set_disclosure` and `change_authority::apply_change` to avoid duplication.
+pub(crate) async fn insert_disclosure_tx(
+    tx: &mut sqlx::postgres::PgConnection,
+    req: &SetDisclosureRequest,
+) -> Result<Uuid> {
+    let id = Uuid::now_v7();
+    let product = req
+        .product_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let res = sqlx::query(
+        "INSERT INTO tenant_disclosures (id, tenant_key, product_code, doc_type, \
+         jurisdiction, version, text, effective_from, effective_to, actor) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         ON CONFLICT (tenant_key, doc_type, (coalesce(product_code, '')), \
+         (coalesce(jurisdiction, '')), version) DO NOTHING",
+    )
+    .bind(id)
+    .bind(&req.tenant_key)
+    .bind(product)
+    .bind(req.doc_type.trim())
+    .bind(req.jurisdiction.as_deref().map(str::trim))
+    .bind(req.version)
+    .bind(req.text.trim())
+    .bind(req.effective_from)
+    .bind(req.effective_to)
+    .bind(&req.actor)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(Error::refused(format!(
+            "version {} of '{}' is already set for this tenant (FR-1009)",
+            req.version,
+            req.doc_type.trim()
+        )));
+    }
+    audit(
+        &mut *tx,
+        &req.actor,
+        "disclosure_set",
+        "tenant",
+        &req.tenant_key,
+        serde_json::json!({
+            "product_code": product,
+            "doc_type": req.doc_type.trim(),
+            "jurisdiction": req.jurisdiction.as_deref().map(str::trim),
+            "version": req.version,
+            "effective_from": req.effective_from.to_string(),
+            "effective_to": req.effective_to.map(|t| t.to_string()),
+        }),
+    )
+    .await?;
+    Ok(id)
+}
+
 pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<Uuid> {
     if req.doc_type.trim().is_empty() {
         return Err(Error::validation(
@@ -342,49 +399,7 @@ pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<
             )));
         }
     }
-    let id = Uuid::now_v7();
-    let res = sqlx::query(
-        "INSERT INTO tenant_disclosures (id, tenant_key, product_code, doc_type, \
-         jurisdiction, version, text, effective_from, effective_to, actor) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-         ON CONFLICT (tenant_key, doc_type, (coalesce(product_code, '')), \
-         (coalesce(jurisdiction, '')), version) DO NOTHING",
-    )
-    .bind(id)
-    .bind(&req.tenant_key)
-    .bind(product)
-    .bind(req.doc_type.trim())
-    .bind(req.jurisdiction.as_deref().map(str::trim))
-    .bind(req.version)
-    .bind(req.text.trim())
-    .bind(req.effective_from)
-    .bind(req.effective_to)
-    .bind(&req.actor)
-    .execute(&mut *tx)
-    .await?;
-    if res.rows_affected() == 0 {
-        return Err(Error::refused(format!(
-            "version {} of '{}' is already set for this tenant (FR-1009)",
-            req.version,
-            req.doc_type.trim()
-        )));
-    }
-    audit(
-        &mut *tx,
-        &req.actor,
-        "disclosure_set",
-        "tenant",
-        &req.tenant_key,
-        serde_json::json!({
-            "product_code": product,
-            "doc_type": req.doc_type.trim(),
-            "jurisdiction": req.jurisdiction,
-            "version": req.version,
-            "effective_from": req.effective_from.to_string(),
-            "effective_to": req.effective_to.map(|t| t.to_string()),
-        }),
-    )
-    .await?;
+    let id = insert_disclosure_tx(&mut tx, &req).await?;
     tx.commit().await?;
     Ok(id)
 }

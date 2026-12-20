@@ -138,6 +138,20 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
     req.currency.parse::<Currency>()?;
     req.settlement_currency.parse::<Currency>()?;
 
+    // S3: validate that the product exists in the tenant.
+    let product_exists: Option<String> =
+        sqlx::query_scalar("SELECT code FROM products WHERE code = $1 AND tenant_key = $2")
+            .bind(&req.product_code)
+            .bind(&req.tenant_key)
+            .fetch_optional(pool)
+            .await?;
+    if product_exists.is_none() {
+        return Err(Error::refused(format!(
+            "product '{}' is not offered by tenant '{}' — the field is unmapped (FR-1112)",
+            req.product_code, req.tenant_key
+        )));
+    }
+
     // WS 2.3: the policy and its record commit together.
     let id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
