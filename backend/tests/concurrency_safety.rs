@@ -41,8 +41,8 @@ use corebank_backend::service::reimbursement::{
 };
 use corebank_backend::service::transfers::{self, ReverseTransferRequest, TransferRequest};
 use rust_decimal::Decimal;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
 fn d(s: &str) -> Decimal {
@@ -111,7 +111,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn booked(db: &TestDb, account: Uuid, ccy: Currency) -> Decimal {
@@ -188,7 +190,10 @@ async fn parallel_debits_cannot_overspend() {
     );
     let results = [v1.unwrap(), v2.unwrap(), v3.unwrap()];
     let oks = results.iter().filter(|r| r.is_ok()).count();
-    assert_eq!(oks, 2, "400 × 3 against 1000 — exactly two debits may commit");
+    assert_eq!(
+        oks, 2,
+        "400 × 3 against 1000 — exactly two debits may commit"
+    );
     assert_eq!(booked(&db, a, Currency::Gbp).await, d("200.00"));
     assert_eq!(booked(&db, b, Currency::Gbp).await, d("800.00"));
 }
@@ -232,7 +237,11 @@ async fn parallel_fx_quote_executions_convert_once() {
             }
             conversion::execute_conversion(
                 &pool,
-                ExecuteRequest { idempotency_key: Uuid::now_v7().to_string(), quote_id: quote.id, actor: actor.into() },
+                ExecuteRequest {
+                    idempotency_key: Uuid::now_v7().to_string(),
+                    quote_id: quote.id,
+                    actor: actor.into(),
+                },
             )
             .await
         })
@@ -356,6 +365,26 @@ async fn parallel_claim_payouts_pay_once() {
     .await
     .unwrap()
     .payment_id;
+
+    sqlx::query(
+        "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
+         VALUES ('fps', 'ACSC', 'completed')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    payments::record_scheme_status(
+        &db.pool,
+        payments::RecordSchemeStatusRequest {
+            payment_id: payment,
+            scheme: "fps".into(),
+            scheme_code: "ACSC".into(),
+            occurred_at: Utc::now(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
 
     let claim = reimbursement::file_claim(
         &db.pool,

@@ -32,7 +32,7 @@
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use sqlx::{PgPool, Row, Transaction};
+use sqlx::{Executor, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -42,13 +42,21 @@ use crate::service::outbox;
 // Control parameters (FR-616 pattern: configuration, never hard-coded)
 // ---------------------------------------------------------------------------
 
-async fn get_setting(pool: &PgPool, key: &str) -> Result<Option<serde_json::Value>> {
-    Ok(
-        sqlx::query_scalar("SELECT value FROM fraud_control_settings WHERE setting = $1")
-            .bind(key)
-            .fetch_optional(pool)
-            .await?,
+async fn get_setting<'e, E>(
+    exec: E,
+    tenant_key: &str,
+    key: &str,
+) -> Result<Option<serde_json::Value>>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    Ok(sqlx::query_scalar(
+        "SELECT value FROM fraud_control_settings WHERE tenant_key = $1 AND setting = $2",
     )
+    .bind(tenant_key)
+    .bind(key)
+    .fetch_optional(exec)
+    .await?)
 }
 
 /// Risk configuration is a parameter — every change is audited.
@@ -58,14 +66,26 @@ pub async fn set_fraud_setting(
     value: serde_json::Value,
     actor: &str,
 ) -> Result<()> {
+    set_fraud_setting_in_tenant(pool, "platform", setting, value, actor).await
+}
+
+pub async fn set_fraud_setting_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    setting: &str,
+    value: serde_json::Value,
+    actor: &str,
+) -> Result<()> {
     // WS 2.3: the setting and its record commit together.
     let mut tx = pool.begin().await?;
+    crate::service::tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
-        "INSERT INTO fraud_control_settings (setting, value, updated_at, actor) \
-         VALUES ($1, $2, now(), $3) \
-         ON CONFLICT (setting) DO UPDATE \
-         SET value = $2, updated_at = now(), actor = $3",
+        "INSERT INTO fraud_control_settings (tenant_key, setting, value, updated_at, actor) \
+         VALUES ($1, $2, $3, now(), $4) \
+         ON CONFLICT (tenant_key, setting) DO UPDATE \
+         SET value = $3, updated_at = now(), actor = $4",
     )
+    .bind(tenant_key)
     .bind(setting)
     .bind(&value)
     .bind(actor)
@@ -79,7 +99,7 @@ pub async fn set_fraud_setting(
     .bind("fraud_setting_set")
     .bind("fraud_control")
     .bind(setting)
-    .bind(serde_json::json!({ "setting": setting, "value": value }))
+    .bind(serde_json::json!({ "tenant_key": tenant_key, "setting": setting, "value": value }))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -88,7 +108,11 @@ pub async fn set_fraud_setting(
 
 /// Q-12: the disclosed hold cap — default 72 hours.
 pub async fn hold_expiry_hours(pool: &PgPool) -> Result<i64> {
-    Ok(get_setting(pool, "hold_expiry_hours")
+    hold_expiry_hours_in_tenant(pool, "platform").await
+}
+
+pub async fn hold_expiry_hours_in_tenant(pool: &PgPool, tenant_key: &str) -> Result<i64> {
+    Ok(get_setting(pool, tenant_key, "hold_expiry_hours")
         .await?
         .and_then(|v| v.as_i64())
         .unwrap_or(72))
@@ -115,39 +139,64 @@ pub async fn run_fraud_checks(
     currency: &str,
     amount: Decimal,
 ) -> Result<Vec<FiredCheck>> {
+    let mut conn = pool.acquire().await?;
+    run_fraud_checks_conn(&mut conn, account_id, beneficiary_id, currency, amount).await
+}
+
+pub async fn run_fraud_checks_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+    beneficiary_id: Uuid,
+    currency: &str,
+    amount: Decimal,
+) -> Result<Vec<FiredCheck>> {
+    run_fraud_checks_conn(tx, account_id, beneficiary_id, currency, amount).await
+}
+
+async fn run_fraud_checks_conn(
+    conn: &mut sqlx::PgConnection,
+    account_id: Uuid,
+    beneficiary_id: Uuid,
+    currency: &str,
+    amount: Decimal,
+) -> Result<Vec<FiredCheck>> {
+    let tenant_key =
+        crate::service::tenancy::require_active_account_tenant(&mut *conn, account_id).await?;
     let mut fired: Vec<FiredCheck> = Vec::new();
 
-    let first_time_on = get_setting(pool, "first_time_beneficiary_hold")
+    let first_time_on = get_setting(&mut *conn, &tenant_key, "first_time_beneficiary_hold")
         .await?
         .and_then(|v| v.as_bool())
         == Some(true);
     if first_time_on {
-        let prior: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM payments WHERE beneficiary_id = $1")
-                .bind(beneficiary_id)
-                .fetch_one(pool)
-                .await?;
+        let prior: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM payments WHERE beneficiary_id = $1 AND status <> 'failed'",
+        )
+        .bind(beneficiary_id)
+        .fetch_one(&mut *conn)
+        .await?;
         if prior == 0 {
             fired.push(FiredCheck {
                 kind: "first_time_beneficiary",
-                reason: "first-time beneficiary: no previous payment to this beneficiary \
+                reason:
+                    "first-time beneficiary: no previous non-failed payment to this beneficiary \
                          — held for review (FR-805)"
-                    .into(),
+                        .into(),
             });
         }
     }
 
-    if let Some(max) = get_setting(pool, "velocity_max_payments_per_day")
+    if let Some(max) = get_setting(&mut *conn, &tenant_key, "velocity_max_payments_per_day")
         .await?
         .and_then(|v| v.as_i64())
     {
         let today: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM payments \
-             WHERE account_id = $1 AND submitted_at::date = current_date",
+             WHERE account_id = $1 AND (submitted_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date",
         )
         .bind(account_id)
-        .fetch_one(pool)
-            .await?;
+        .fetch_one(&mut *conn)
+        .await?;
         if today >= max {
             fired.push(FiredCheck {
                 kind: "velocity",
@@ -159,20 +208,38 @@ pub async fn run_fraud_checks(
         }
     }
 
-    if let Some(thresholds) = get_setting(pool, "unusual_amount_thresholds").await?
-        && let Some(cap) = thresholds
-            .get(currency)
-            .and_then(|v| v.as_str())
-            .and_then(|s| Decimal::from_str_exact(s).ok())
-        && amount > cap
+    if let Some(thresholds) =
+        get_setting(&mut *conn, &tenant_key, "unusual_amount_thresholds").await?
+        && let Some(raw_cap) = thresholds.get(currency)
     {
-        fired.push(FiredCheck {
-            kind: "unusual_amount",
-            reason: format!(
-                "unusual amount: {amount} {currency} exceeds the configured \
-                 review threshold {cap} — held (FR-805)"
-            ),
-        });
+        let cap = match raw_cap {
+            serde_json::Value::String(s) => Decimal::from_str_exact(s.trim()).map_err(|_| {
+                Error::refused(format!(
+                    "invalid unusual_amount_thresholds entry for {currency} — failing closed"
+                ))
+            })?,
+            serde_json::Value::Number(n) => {
+                Decimal::from_str_exact(&n.to_string()).map_err(|_| {
+                    Error::refused(format!(
+                        "invalid unusual_amount_thresholds entry for {currency} — failing closed"
+                    ))
+                })?
+            }
+            _ => {
+                return Err(Error::refused(format!(
+                    "invalid unusual_amount_thresholds entry for {currency} — failing closed"
+                )));
+            }
+        };
+        if amount > cap {
+            fired.push(FiredCheck {
+                kind: "unusual_amount",
+                reason: format!(
+                    "unusual amount: {amount} {currency} exceeds the configured \
+                     review threshold {cap} — held (FR-805)"
+                ),
+            });
+        }
     }
 
     Ok(fired)
@@ -245,23 +312,25 @@ pub async fn insert_hold(pool: &PgPool, hold: &NewHold<'_>) -> Result<Uuid> {
 /// can no longer be released, and (by its disclosed expiry) it no longer
 /// blocks (Q-12).
 pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+
     let row = sqlx::query(
-        "SELECT kind, status, expires_at, payment_id FROM hold_details WHERE id = $1",
+        "SELECT kind, status, expires_at, payment_id, movement_id FROM hold_details \
+         WHERE id = $1 FOR UPDATE",
     )
     .bind(hold_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("hold {hold_id}")))?;
     let kind: String = row.try_get("kind")?;
     let status: String = row.try_get("status")?;
     let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
     let payment_id: Option<Uuid> = row.try_get("payment_id")?;
+    let movement_id: Option<Uuid> = row.try_get("movement_id")?;
     if status != "active" {
         return Err(Error::refused(format!("this hold is already {status}")));
     }
     if expires_at <= Utc::now() {
-        // WS 2.3: the lapse and its record commit together.
-        let mut tx = pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE hold_details SET status = 'expired' WHERE id = $1 AND status = 'active'",
         )
@@ -293,10 +362,6 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
              permitted (FR-304, Q-12)",
         ));
     }
-    // WS 2.3: the guarded transition is the gate — a concurrent releaser
-    // sees zero rows and is refused instead of recording a release that
-    // never happened.
-    let mut tx = pool.begin().await?;
     let updated = sqlx::query(
         "UPDATE hold_details SET status = 'released', released_by = $2, released_at = now() \
          WHERE id = $1 AND status = 'active'",
@@ -306,11 +371,10 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
-        let current: String =
-            sqlx::query_scalar("SELECT status FROM hold_details WHERE id = $1")
-                .bind(hold_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let current: String = sqlx::query_scalar("SELECT status FROM hold_details WHERE id = $1")
+            .bind(hold_id)
+            .fetch_one(&mut *tx)
+            .await?;
         return Err(Error::refused(format!("this hold is already {current}")));
     }
     sqlx::query(
@@ -325,25 +389,55 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
     .execute(&mut *tx)
     .await?;
 
-    // WS 2.4 / FR-805: a scheme 'completed' deferred by this hold does
-    // not wait forever — with the hold released and no other active hold
-    // standing, the completion the scheme already reported is finalised
-    // here: the payment completes at the scheme's own timestamp and the
-    // reservation is captured (TR-22). A lapsed hold is not swept (the
-    // skeleton has no sweeper): its deferral waits for the next event.
+    // Movement-linked holds (deposit_hold / migration_hold): update the held
+    // movement so availability is restored (credits clear, debits cancel).
+    if payment_id.is_none()
+        && let Some(mid) = movement_id
+    {
+        let direction: Option<String> =
+            sqlx::query_scalar("SELECT direction FROM movements WHERE id = $1 FOR UPDATE")
+                .bind(mid)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(dir) = direction {
+            let next_status = if dir == "debit" {
+                "cancelled"
+            } else {
+                "cleared"
+            };
+            let upd = sqlx::query(
+                "UPDATE movements SET status = $2, reason = 'hold released' \
+                 WHERE id = $1 AND status = 'held'",
+            )
+            .bind(mid)
+            .bind(next_status)
+            .execute(&mut *tx)
+            .await?;
+            if upd.rows_affected() == 1 {
+                outbox::record(&mut *tx, mid, "movement", serde_json::json!({})).await?;
+            }
+        }
+    }
+
+    // WS 2.4 / FR-805: a scheme 'completed' deferred by any hold on this
+    // payment finalises once the last active hold is released.
     if let Some(payment_id) = payment_id {
+        sqlx::query("SELECT id FROM payments WHERE id = $1 FOR UPDATE")
+            .bind(payment_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         let deferred_at: Option<DateTime<Utc>> = sqlx::query_scalar(
             "SELECT occurred_at FROM payment_events \
              WHERE payment_id = $1 AND event_type = 'scheme_status' \
-               AND detail->'completion_deferred_by_hold'->>'hold_id' = $2 \
+               AND (detail ? 'completion_deferred_by_hold' \
+                    OR coalesce((detail->>'completion_deferred')::boolean, false)) \
+               AND detail->>'customer_state' = 'completed' \
              ORDER BY occurred_at DESC LIMIT 1",
         )
         .bind(payment_id)
-        .bind(hold_id.to_string())
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(occurred_at) = deferred_at {
-            // Another active hold still blocks the completion.
             let others: i64 = sqlx::query_scalar(
                 "SELECT count(*)::bigint FROM hold_details \
                  WHERE payment_id = $1 AND status = 'active' AND expires_at > now()",
@@ -361,7 +455,6 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
                 .execute(&mut *tx)
                 .await?;
                 if completed.rows_affected() > 0 {
-                    // TR-22 capture: the reservation becomes the real debit.
                     let reservation: Option<Uuid> = sqlx::query_scalar(
                         "SELECT reservation_movement_id FROM payments WHERE id = $1",
                     )
@@ -378,13 +471,8 @@ pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<(
                         .execute(&mut *tx)
                         .await?;
                         // WS 2.6 (TR-08): the capture flip rides the stream.
-                        outbox::record(
-                            &mut *tx,
-                            reservation_id,
-                            "movement",
-                            serde_json::json!({}),
-                        )
-                        .await?;
+                        outbox::record(&mut *tx, reservation_id, "movement", serde_json::json!({}))
+                            .await?;
                     }
                     sqlx::query(
                         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
@@ -516,6 +604,33 @@ pub async fn freeze_account(pool: &PgPool, req: FreezeRequest) -> Result<Uuid> {
     // together. (The double-freeze race is lifecycle territory — WS 2.4.)
     let id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
+    let locked_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(req.account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match locked_status.as_deref() {
+        Some("open") => {}
+        Some("frozen") => {
+            return Err(Error::refused("the account is already frozen (FR-807)"));
+        }
+        Some(other) => {
+            return Err(Error::refused(format!(
+                "a {other} account cannot be frozen (FR-807)"
+            )));
+        }
+        None => return Err(Error::NotFound(format!("account {}", req.account_id))),
+    }
+    let upd =
+        sqlx::query("UPDATE accounts SET status = 'frozen' WHERE id = $1 AND status = 'open'")
+            .bind(req.account_id)
+            .execute(&mut *tx)
+            .await?;
+    if upd.rows_affected() != 1 {
+        return Err(Error::refused(
+            "account status changed concurrently; freeze aborted (FR-807)",
+        ));
+    }
     sqlx::query(
         "INSERT INTO account_freezes (id, account_id, reason, scope, requested_by, expires_at) \
          VALUES ($1, $2, $3, $4, $5, now() + make_interval(hours => $6))",
@@ -525,13 +640,9 @@ pub async fn freeze_account(pool: &PgPool, req: FreezeRequest) -> Result<Uuid> {
     .bind(req.reason.trim())
     .bind(&req.scope)
     .bind(&req.actor)
-    .bind(req.duration_hours as i32)
+    .bind(req.duration_hours.min(i32::MAX as i64) as i32)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE accounts SET status = 'frozen' WHERE id = $1")
-        .bind(req.account_id)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -551,11 +662,14 @@ pub async fn freeze_account(pool: &PgPool, req: FreezeRequest) -> Result<Uuid> {
     Ok(id)
 }
 
-pub async fn unfreeze_account(pool: &PgPool, account_id: Uuid, actor: &str, reason: &str) -> Result<()> {
+pub async fn unfreeze_account(
+    pool: &PgPool,
+    account_id: Uuid,
+    actor: &str,
+    reason: &str,
+) -> Result<()> {
     if reason.trim().is_empty() {
-        return Err(Error::validation(
-            "an unfreeze needs a reason (FR-807)",
-        ));
+        return Err(Error::validation("an unfreeze needs a reason (FR-807)"));
     }
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
         .bind(account_id)

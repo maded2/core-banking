@@ -84,7 +84,7 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
          WHERE product_code = $1 AND tenant_key = $2 AND currency = $3 \
            AND effective_from <= $4 \
            AND (effective_to IS NULL OR $4 <= effective_to) \
-         ORDER BY effective_from DESC LIMIT 1",
+         ORDER BY effective_from DESC, id DESC LIMIT 1",
     )
     .bind(&product_code)
     .bind(&product_tenant)
@@ -117,33 +117,31 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
 
     // FR-601 / DR-12: the closing booked balance on the value date — the
     // same canonical basis the statements use (WS 2.1: service::balance).
-    let booked = balance::compute_balance_snapshot(
-        pool,
-        req.account_id,
-        req.currency,
-        Some(req.on_date),
-    )
-    .await?
-    .booked;
+    let booked =
+        balance::compute_balance_snapshot(pool, req.account_id, req.currency, Some(req.on_date))
+            .await?
+            .booked;
 
     // FR-606: the minimum-balance condition, tested on the same basis as
     // accrual (FR-601). Suppression is recorded, never silent.
-    let suppression = min_balance
-        .filter(|min| booked < *min)
-        .map(|min| {
-            format!(
-                "closing booked balance {booked} {} is below the \
+    let suppression = min_balance.filter(|min| booked < *min).map(|min| {
+        format!(
+            "closing booked balance {booked} {} is below the \
                  minimum-balance condition {min} for this currency — no \
                  interest accrued",
-                req.currency
-            )
-        });
+            req.currency
+        )
+    });
 
     // FR-605 / DR-15: Act/365 FIXED — the divisor is 365 in every year,
     // leap years included. Tiered rates (marginal vs whole-balance) or
     // the flat rate. FR-612 launch boundary: no negative interest until
     // a product requires it — a non-positive balance accrues nothing.
-    let basis_amount = if booked > Decimal::ZERO { booked } else { Decimal::ZERO };
+    let basis_amount = if booked > Decimal::ZERO {
+        booked
+    } else {
+        Decimal::ZERO
+    };
     let (accrued, tier_detail, stored_rate) = if suppression.is_some() {
         (Decimal::ZERO, serde_json::json!({}), annual_rate)
     } else {
@@ -239,10 +237,11 @@ fn parse_tiers(tiers: &serde_json::Value) -> Result<Vec<(Option<Decimal>, Decima
     for band in arr {
         let up_to = match band.get("up_to") {
             None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(s)) => Some(
-                Decimal::from_str_exact(s)
-                    .map_err(|_| Error::validation("tier band 'up_to' must be an amount or null"))?,
-            ),
+            Some(serde_json::Value::String(s)) => {
+                Some(Decimal::from_str_exact(s).map_err(|_| {
+                    Error::validation("tier band 'up_to' must be an amount or null")
+                })?)
+            }
             Some(_) => {
                 return Err(Error::validation(
                     "tier band 'up_to' must be an amount or null",
@@ -268,7 +267,12 @@ fn parse_tiers(tiers: &serde_json::Value) -> Result<Vec<(Option<Decimal>, Decima
         match up_to {
             None => unbounded_seen = true,
             Some(u) => {
-                if let Some(p) = prev && u <= p {
+                if u <= Decimal::ZERO {
+                    return Err(Error::validation("tier band 'up_to' must be positive"));
+                }
+                if let Some(p) = prev
+                    && u <= p
+                {
                     return Err(Error::validation("tier bands must ascend by threshold"));
                 }
                 prev = Some(u);
@@ -314,7 +318,10 @@ fn tier_base(
                 break;
             }
         }
-        return Ok((base, serde_json::json!({"mode": "marginal", "bands": applied})));
+        return Ok((
+            base,
+            serde_json::json!({"mode": "marginal", "bands": applied}),
+        ));
     }
     // whole_balance: the matched band's rate applies to everything.
     let matched = bands
@@ -444,8 +451,18 @@ pub async fn settle_accrued_on_closure(
     pool: &PgPool,
     req: SettleRequest,
 ) -> Result<Option<Posting>> {
-    post_accrued(
-        pool,
+    let mut tx = pool.begin().await?;
+    let out = settle_accrued_on_closure_tx(&mut tx, req).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+pub(crate) async fn settle_accrued_on_closure_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    req: SettleRequest,
+) -> Result<Option<Posting>> {
+    post_accrued_tx(
+        tx,
         req.account_id,
         req.currency,
         req.on_date,
@@ -504,6 +521,20 @@ async fn post_accrued(
     mode: PostingMode,
     actor: &str,
 ) -> Result<Option<Posting>> {
+    let mut tx = pool.begin().await?;
+    let out = post_accrued_tx(&mut tx, account_id, currency, period_end, mode, actor).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+async fn post_accrued_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: Uuid,
+    currency: Currency,
+    period_end: NaiveDate,
+    mode: PostingMode,
+    actor: &str,
+) -> Result<Option<Posting>> {
     // FR-608: capitalisation happens monthly — on the last calendar day.
     if mode.enforce_month_end && !is_month_end(period_end) {
         return Err(Error::refused(format!(
@@ -511,6 +542,15 @@ async fn post_accrued(
              (FR-608, DR-13); {period_end} is not a month end"
         )));
     }
+
+    // Serialize concurrent capitalisations / settlements on the balance row.
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM balances WHERE account_id = $1 AND currency = $2 FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(currency.code())
+    .fetch_optional(&mut **tx)
+    .await?;
 
     // The rail first: a replayed period returns the existing posting
     // marked `created: false` — never a second payment (FR-411 spirit,
@@ -523,7 +563,7 @@ async fn post_accrued(
     .bind(account_id)
     .bind(currency.code())
     .bind(period_end)
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await?;
     if let Some(row) = existing {
         return Ok(Some(Posting {
@@ -549,7 +589,7 @@ async fn post_accrued(
     )
     .bind(account_id)
     .bind(currency.code())
-    .fetch_one(pool)
+    .fetch_one(&mut **tx)
     .await?;
 
     // The unposted accruals in the window — plus any restatement
@@ -579,7 +619,7 @@ async fn post_accrued(
     .bind(currency.code())
     .bind(period_end)
     .bind(covered_until)
-    .fetch_one(pool)
+    .fetch_one(&mut **tx)
     .await?;
     let total: Decimal = row.try_get("total")?;
     let count: i64 = row.try_get("n")?;
@@ -596,20 +636,20 @@ async fn post_accrued(
          JOIN products p ON p.id = a.product_id WHERE a.id = $1",
     )
     .bind(account_id)
-    .fetch_one(pool)
+    .fetch_one(&mut **tx)
     .await?;
     let withholding_rate: Decimal = sqlx::query_scalar(
         "SELECT withholding_rate FROM interest_terms \
          WHERE product_code = $1 AND tenant_key = $2 AND currency = $3 \
            AND effective_from <= $4 \
            AND (effective_to IS NULL OR $4 <= effective_to) \
-         ORDER BY effective_from DESC LIMIT 1",
+         ORDER BY effective_from DESC, id DESC LIMIT 1",
     )
     .bind(&product_code)
     .bind(&product_tenant)
     .bind(currency.code())
     .bind(period_end)
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await?
     .unwrap_or(Decimal::ZERO);
 
@@ -627,8 +667,6 @@ async fn post_accrued(
         .map(|c| c + chrono::Duration::days(1))
         .unwrap_or_else(|| first_day_of_month(period_end));
 
-    let mut tx = pool.begin().await?;
-
     // Paid into the balance as principal (FR-608).
     if let Some(mid) = movement_id {
         sqlx::query(
@@ -645,13 +683,13 @@ async fn post_accrued(
         .bind(mode.channel)
         .bind(format!("Interest {period_start}..{period_end}"))
         .bind(actor)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         // WS 2.6 (TR-08): the posting rides the stream — the withholding
         // tax the GL books rides with it.
         outbox::record(
-            &mut *tx,
+            &mut **tx,
             mid,
             "movement",
             serde_json::json!({"withholding_tax": withholding.to_string()}),
@@ -677,13 +715,37 @@ async fn post_accrued(
     .bind(withholding)
     .bind(net)
     .bind(movement_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
+    // TR-08: a fully withheld posting has no principal movement, but the
+    // GL still owes the tax liability — it rides the stream on its own event.
+    if res.rows_affected() == 1 && movement_id.is_none() && withholding > Decimal::ZERO {
+        sqlx::query(
+            "INSERT INTO event_outbox (event_id, tenant_key, account_id, currency, \
+             event_type, schema_version, payload) \
+             SELECT $1, p.tenant_key, a.id, $3, 'interest-withholding', $4, $5 \
+             FROM accounts a JOIN products p ON p.id = a.product_id WHERE a.id = $2",
+        )
+        .bind(Uuid::now_v7())
+        .bind(account_id)
+        .bind(currency.code())
+        .bind(outbox::SCHEMA_VERSION)
+        .bind(serde_json::json!({
+            "posting_id": posting_id.to_string(),
+            "currency": currency.code(),
+            "gross": gross.to_string(),
+            "net": net.to_string(),
+            "withholding_tax": withholding.to_string(),
+            "period_end": period_end.to_string(),
+        }))
+        .execute(&mut **tx)
+        .await?;
+    }
+
     if res.rows_affected() == 0 {
-        // Already posted: roll back — the movement goes with it — and
-        // return the existing posting marked as a replay.
-        tx.rollback().await?;
+        // Already posted: return the existing posting marked as a replay
+        // (balance row lock guarantees no concurrent insertion in this tx).
         let existing = sqlx::query(
             "SELECT id, period_start, period_end, accrued_total, gross, withholding_rate, \
              withholding, net, movement_id FROM interest_postings \
@@ -692,7 +754,7 @@ async fn post_accrued(
         .bind(account_id)
         .bind(currency.code())
         .bind(period_end)
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await?;
         return Ok(Some(Posting {
             id: existing.try_get("id")?,
@@ -728,10 +790,8 @@ async fn post_accrued(
         "net": net.to_string(),
         "movement_id": movement_id.map(|m| m.to_string()),
     }))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-
-    tx.commit().await?;
 
     Ok(Some(Posting {
         id: posting_id,
@@ -825,6 +885,26 @@ pub async fn restate_accrual(pool: &PgPool, req: RestateRequest) -> Result<Uuid>
 
     let adjustment_id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
+    // A restatement inside a month that has been capitalised would change
+    // interest already paid: refuse until reverse_posting unwinds it.
+    let capitalised: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT ip.id FROM interest_postings ip \
+         WHERE ip.account_id = $1 AND ip.currency = $2 AND ip.period_end >= $3 \
+           AND NOT EXISTS (SELECT 1 FROM interest_adjustments ia \
+                           WHERE ia.kind = 'posting_reversal' AND ia.target_id = ip.id) \
+         FOR UPDATE OF ip",
+    )
+    .bind(req.account_id)
+    .bind(req.currency.code())
+    .bind(effective_date)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !capitalised.is_empty() {
+        return Err(Error::refused(
+            "the accrual lies in an already-capitalised period; reverse the posting before \
+             restating it (FR-613)",
+        ));
+    }
     sqlx::query(
         "INSERT INTO interest_adjustments (id, account_id, currency, kind, target_id, delta, \
          effective_date, reason, actor) \
@@ -862,26 +942,29 @@ pub async fn restate_accrual(pool: &PgPool, req: RestateRequest) -> Result<Uuid>
 /// adjustment. The posting and its movement are never edited — a new
 /// movement pays the net back out and the reversal is recorded beside it.
 /// The rail: one reversal per posting; a second would pay twice.
-pub async fn reverse_posting(
-    pool: &PgPool,
-    req: ReversePostingRequest,
-) -> Result<ReversalResult> {
+pub async fn reverse_posting(pool: &PgPool, req: ReversePostingRequest) -> Result<ReversalResult> {
     if req.reason.trim().is_empty() {
         return Err(Error::validation(
             "a reversal must carry a reason — corrections are auditable by definition",
         ));
     }
 
+    let adjustment_id = Uuid::now_v7();
+    let movement_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
     let posting = sqlx::query(
-        "SELECT account_id, currency, net FROM interest_postings WHERE id = $1",
+        "SELECT account_id, currency, net, movement_id FROM interest_postings \
+         WHERE id = $1 FOR UPDATE",
     )
     .bind(req.posting_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("posting {}", req.posting_id)))?;
     let account_id: Uuid = posting.try_get("account_id")?;
     let currency = Currency::parse(&posting.try_get::<String, _>("currency")?)?;
     let net: Decimal = posting.try_get("net")?;
+    let orig_movement_id: Option<Uuid> = posting.try_get("movement_id")?;
 
     // WS 2.2: a posting that paid nothing net has nothing to reverse — a
     // clean refusal, never a CHECK (amount > 0) constraint violation.
@@ -896,7 +979,7 @@ pub async fn reverse_posting(
          WHERE kind = 'posting_reversal' AND target_id = $1",
     )
     .bind(req.posting_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if already > 0 {
         return Err(Error::refused(
@@ -904,16 +987,12 @@ pub async fn reverse_posting(
         ));
     }
 
-    let adjustment_id = Uuid::now_v7();
-    let movement_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
-
     // Pay back exactly what was paid in: a new debit movement.
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, reason, reference, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'interest-reversal', $6, $7, $8)",
+         value_date, booking_date, status, channel, reason, counterpart_movement_id, \
+         reference, initiated_by) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'interest-reversal', $6, $7, $8, $9)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -921,6 +1000,7 @@ pub async fn reverse_posting(
     .bind(net)
     .bind(req.value_date)
     .bind(req.reason.trim())
+    .bind(orig_movement_id)
     .bind(format!("reversal of posting {}", req.posting_id))
     .bind(&req.actor)
     .execute(&mut *tx)

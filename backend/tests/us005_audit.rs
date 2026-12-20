@@ -98,9 +98,15 @@ async fn trail_reproduces_the_complete_population_of_changes() {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "clearing-sys").await.unwrap();
-    deposits::hold_deposit(&db.pool, m.id, "cheque review", "risk-2").await.unwrap();
-    deposits::release_hold(&db.pool, m.id, "risk-2").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "clearing-sys")
+        .await
+        .unwrap();
+    deposits::hold_deposit(&db.pool, m.id, "cheque review", "risk-2")
+        .await
+        .unwrap();
+    deposits::release_hold(&db.pool, m.id, "risk-2")
+        .await
+        .unwrap();
 
     transfers::transfer(
         &db.pool,
@@ -278,14 +284,14 @@ async fn the_database_refuses_edits_and_deletions_of_money_records() {
     assert!(audit_edit.is_err(), "audit edits must be refused");
 
     // Deleting the audit trail: refused.
-    let audit_delete = sqlx::query("DELETE FROM audit_log")
-        .execute(&db.pool)
-        .await;
+    let audit_delete = sqlx::query("DELETE FROM audit_log").execute(&db.pool).await;
     assert!(audit_delete.is_err(), "audit deletion must be refused");
 
     // A lifecycle status change is *not* an edit — it is permitted
     // (FR-302), and the money fields are untouched.
-    deposits::clear_deposit(&db.pool, m.id, "clearing-sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "clearing-sys")
+        .await
+        .unwrap();
     let row = sqlx::query("SELECT amount, status FROM movements WHERE id = $1")
         .bind(m.id)
         .fetch_one(&db.pool)
@@ -322,13 +328,12 @@ async fn a_correction_is_a_new_record_leaving_the_original_untouched() {
     .await
     .unwrap();
 
-    let before: (Decimal, String) = sqlx::query_as(
-        "SELECT amount, status FROM movements WHERE id = $1",
-    )
-    .bind(m.id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let before: (Decimal, String) =
+        sqlx::query_as("SELECT amount, status FROM movements WHERE id = $1")
+            .bind(m.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
 
     deposits::reverse_deposit(
         &db.pool,
@@ -344,13 +349,12 @@ async fn a_correction_is_a_new_record_leaving_the_original_untouched() {
     .unwrap();
 
     // The original is byte-identical after the correction.
-    let after: (Decimal, String) = sqlx::query_as(
-        "SELECT amount, status FROM movements WHERE id = $1",
-    )
-    .bind(m.id)
-    .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let after: (Decimal, String) =
+        sqlx::query_as("SELECT amount, status FROM movements WHERE id = $1")
+            .bind(m.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(before, after);
 
     // The correction exists as its own movement, linked to the original.
@@ -399,8 +403,14 @@ async fn every_refusal_carries_an_actionable_reason() {
     .await
     .unwrap_err();
     let msg = format!("{err}");
-    assert!(msg.len() > 10, "refusal must be a real sentence, got: {msg}");
-    assert!(msg.to_lowercase().contains("closed"), "names the problem: {msg}");
+    assert!(
+        msg.len() > 10,
+        "refusal must be a real sentence, got: {msg}"
+    );
+    assert!(
+        msg.to_lowercase().contains("closed"),
+        "names the problem: {msg}"
+    );
 
     // Refusal 2: transfer beyond the available balance — the account is
     // empty, so the refusal names the funds problem (FR-806). Note: US-301

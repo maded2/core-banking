@@ -65,6 +65,13 @@ async fn harness_enforces_append_only_movements() {
     .await
     .unwrap();
     sqlx::query(
+        "INSERT INTO balances (account_id, currency, created_on) \
+         VALUES ('22222222-2222-2222-2222-222222222222', 'GBP', '2026-01-01')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
                                 value_date, booking_date) \
          VALUES ('33333333-3333-3333-3333-333333333333', \
@@ -80,8 +87,43 @@ async fn harness_enforces_append_only_movements() {
         .await;
     assert!(update.is_err(), "UPDATE on movements must be rejected");
 
-    let delete = sqlx::query("DELETE FROM movements")
-        .execute(&db.pool)
-        .await;
+    let delete = sqlx::query("DELETE FROM movements").execute(&db.pool).await;
     assert!(delete.is_err(), "DELETE on movements must be rejected");
+}
+
+#[tokio::test]
+async fn harness_handles_database_url_with_existing_query_params_and_cleans_up_schema() {
+    let probe = TestDb::new().await;
+    let base_with_query = format!("{}?sslmode=prefer", probe.url());
+    drop(probe);
+
+    let db = TestDb::from_url_with_max_connections(&base_with_query, 4).await;
+    let schema = db.schema_name().to_string();
+    let url = db.url();
+
+    let current: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(current, schema);
+    drop(db);
+
+    // After Drop, yield to let pooled connections close and wait briefly
+    // for the background cleanup thread to drop the isolated schema.
+    let check_pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut remaining = 1i64;
+    for _ in 0..20 {
+        remaining = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM information_schema.schemata WHERE schema_name = $1",
+        )
+        .bind(&schema)
+        .fetch_one(&check_pool)
+        .await
+        .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(remaining, 0, "TestDb::drop must remove {schema}");
 }

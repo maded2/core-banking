@@ -208,12 +208,58 @@ pub struct ClosureResult {
     pub schedules_cancelled: i64,
 }
 
+#[tracing::instrument(skip(pool, req), fields(account_id = %req.account_id))]
 pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<ClosureResult> {
+    // Open the disposition transaction first and lock the closing account
+    // (plus any receiving account, sorted by UUID) FOR UPDATE so concurrent
+    // closures, freezes, and payouts serialize cleanly.
+    let mut tx = pool.begin().await?;
+
+    if let Some(r) = req.residual_account {
+        if r == req.account_id {
+            return Err(Error::refused(
+                "the receiving account cannot be the account itself (FR-1004)",
+            ));
+        }
+        let t1 = crate::service::tenancy::require_active_account_tenant(&mut *tx, req.account_id)
+            .await?;
+        let t2 = crate::service::tenancy::require_active_account_tenant(&mut *tx, r).await?;
+        if t1 != t2 {
+            return Err(Error::refused(
+                "the residual cannot be paid across tenant boundaries (FR-1008)",
+            ));
+        }
+        let (first, second) = if req.account_id < r {
+            (req.account_id, r)
+        } else {
+            (r, req.account_id)
+        };
+        sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(first)
+            .fetch_optional(&mut *tx)
+            .await?;
+        sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(second)
+            .fetch_optional(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(req.account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    }
+
+    // Lock all balance rows for this account in deterministic currency order.
+    sqlx::query("SELECT currency FROM balances WHERE account_id = $1 ORDER BY currency FOR UPDATE")
+        .bind(req.account_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
     // FR-107: the lifecycle matrix decides — a frozen account is unfrozen
     // first; closure is terminal until Q-33 is answered.
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
         .bind(req.account_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
     match status.as_deref() {
         Some("open") | Some("dormant") => {}
@@ -234,30 +280,29 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         None => return Err(Error::NotFound(format!("account {}", req.account_id))),
     }
 
-    // The currencies the account holds.
+    // The currencies the account holds (including 0-balance migrated openings
+    // that may carry opening_accrued).
     let currencies: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT currency FROM movements WHERE account_id = $1 ORDER BY currency",
+        "SELECT DISTINCT currency FROM ( \
+           SELECT currency FROM movements WHERE account_id = $1 \
+           UNION \
+           SELECT currency FROM balances WHERE account_id = $1 \
+           UNION \
+           SELECT currency FROM migration_openings WHERE account_id = $1 \
+         ) c ORDER BY currency",
     )
     .bind(req.account_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
 
-    // WS 2.4 / FR-1004: closure safety guards — refuse before anything
-    // moves (the interest settlement below is the first mutation).
-    //
-    // (1) A negative booked balance at the closure date means money left
-    // that should not have; closing would bury the correction.
+    // WS 2.4 / FR-1004: closure safety guards — all evaluated inside tx.
     let mut negatives: Vec<String> = Vec::new();
     for code in &currencies {
         let ccy: Currency = code.parse()?;
-        let booked = balance::compute_balance_snapshot(
-            pool,
-            req.account_id,
-            ccy,
-            Some(req.on_date),
-        )
-        .await?
-        .booked;
+        let booked =
+            balance::compute_balance_snapshot(&mut *tx, req.account_id, ccy, Some(req.on_date))
+                .await?
+                .booked;
         if booked < Decimal::ZERO {
             negatives.push(format!("{code} {booked}"));
         }
@@ -269,19 +314,15 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             negatives.join(", ")
         )));
     }
-    // (2) Movements dated after the closure date would land on a closed
-    // account — close as of a later date, or reverse them first. Only
-    // landed or pending activity counts: 'held' placeholders are resolved
-    // by the disposition itself (reservations cancelled, holds released)
-    // and 'failed'/'cancelled' are terminal.
     let future_dated: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM movements \
-         WHERE account_id = $1 AND status IN ('cleared', 'received') \
+         WHERE account_id = $1 \
+           AND (status IN ('cleared', 'received') OR (status = 'held' AND direction = 'credit')) \
            AND (value_date > $2 OR booking_date > $2)",
     )
     .bind(req.account_id)
     .bind(req.on_date)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if future_dated > 0 {
         return Err(Error::refused(format!(
@@ -291,14 +332,13 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             req.on_date
         )));
     }
-    // (3) Held suspense entries are unresolved obligations on the account.
     let held_suspense: Vec<(String, i64, Decimal)> = sqlx::query_as(
         "SELECT currency, count(*)::bigint, sum(amount) FROM suspense \
          WHERE account_id = $1 AND status = 'held' \
          GROUP BY currency ORDER BY currency",
     )
     .bind(req.account_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     if !held_suspense.is_empty() {
         let listing: Vec<String> = held_suspense
@@ -312,20 +352,13 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         )));
     }
 
-    // FR-1004: the receiving account must be able to take every currency —
-    // an unpayable currency refuses closure rather than strands money.
     if let Some(r) = req.residual_account {
-        if r == req.account_id {
-            return Err(Error::refused(
-                "the receiving account cannot be the account itself (FR-1004)",
-            ));
-        }
         let rrow = sqlx::query(
             "SELECT a.status, p.eligible_currencies FROM accounts a \
              JOIN products p ON p.id = a.product_id WHERE a.id = $1",
         )
         .bind(r)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::NotFound(format!("receiving account {r}")))?;
         let rstatus: String = rrow.try_get("status")?;
@@ -336,7 +369,18 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             )));
         }
         let eligible: Vec<String> = rrow.try_get("eligible_currencies")?;
-        let missing: Vec<&str> = currencies
+        // Check eligibility only for currencies that actually have non-zero residual or settled interest.
+        let mut non_zero_ccies: Vec<String> = Vec::new();
+        for code in &currencies {
+            let ccy: Currency = code.parse()?;
+            let figs =
+                balance::compute_balance_snapshot(&mut *tx, req.account_id, ccy, Some(req.on_date))
+                    .await?;
+            if figs.booked != Decimal::ZERO {
+                non_zero_ccies.push(code.clone());
+            }
+        }
+        let missing: Vec<&str> = non_zero_ccies
             .iter()
             .filter(|c| !eligible.contains(*c))
             .map(|c| c.as_str())
@@ -350,12 +394,11 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         }
     }
 
-    // FR-608: settle the accrual per currency, mid-month. The posting rail
-    // (unique account, currency, period_end) makes a retried closure safe.
+    // FR-608: settle the accrual per currency inside the same closure tx.
     let mut settled: Vec<(String, Decimal)> = Vec::new();
     for code in &currencies {
-        let posting = interest::settle_accrued_on_closure(
-            pool,
+        let posting = interest::settle_accrued_on_closure_tx(
+            &mut tx,
             SettleRequest {
                 account_id: req.account_id,
                 currency: code.parse()?,
@@ -369,14 +412,11 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         }
     }
 
-    // The disposition — one transaction.
-    let mut tx = pool.begin().await?;
-
     // FR-1004 / TR-22: pending payments fail with a stated reason; their
-    // capacity reservations are released.
+    // capacity reservations and confirmed funding positions are restored.
     let pending_rows = sqlx::query(
-        "SELECT id, reservation_movement_id FROM payments \
-         WHERE account_id = $1 AND status = 'pending' ORDER BY id",
+        "SELECT id, reservation_movement_id, funding_reserved, currency FROM payments \
+         WHERE account_id = $1 AND status = 'pending' ORDER BY id FOR UPDATE",
     )
     .bind(req.account_id)
     .fetch_all(&mut *tx)
@@ -389,6 +429,8 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
     for prow in pending_rows {
         let payment_id: Uuid = prow.try_get("id")?;
         let reservation: Option<Uuid> = prow.try_get("reservation_movement_id")?;
+        let funding_reserved: Option<Decimal> = prow.try_get("funding_reserved")?;
+        let currency: String = prow.try_get("currency")?;
         sqlx::query(
             "UPDATE payments SET status = 'failed', failed_at = now(), failure_reason = $2 \
              WHERE id = $1 AND status = 'pending'",
@@ -398,7 +440,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         .execute(&mut *tx)
         .await?;
         if let Some(res) = reservation {
-            sqlx::query(
+            let rel = sqlx::query(
                 "UPDATE movements SET status = 'cancelled', reason = $2 \
                  WHERE id = $1 AND status = 'held'",
             )
@@ -406,43 +448,67 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .bind("account closed; capacity reservation released")
             .execute(&mut *tx)
             .await?;
-            // WS 2.6 (TR-08): the release flip rides the stream.
-            outbox::record(
-                &mut *tx,
-                res,
-                "movement",
-                serde_json::json!({}),
+            if rel.rows_affected() == 1 {
+                // WS 2.6 (TR-08): the release flip rides the stream.
+                outbox::record(&mut *tx, res, "movement", serde_json::json!({})).await?;
+            }
+        }
+        if let Some(reserved) = funding_reserved {
+            sqlx::query(
+                "UPDATE funding_positions SET available = available + $1, updated_at = now() \
+                 WHERE currency = $2 AND tenant_key = (SELECT pr.tenant_key \
+                   FROM accounts a JOIN products pr ON pr.id = a.product_id \
+                   WHERE a.id = $3)",
             )
+            .bind(reserved)
+            .bind(&currency)
+            .bind(req.account_id)
+            .execute(&mut *tx)
             .await?;
         }
+        sqlx::query(
+            "INSERT INTO payment_events (id, payment_id, event_type, occurred_at, detail) \
+             VALUES ($1, $2, 'closure_failure', now(), $3)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(payment_id)
+        .bind(serde_json::json!({ "reason": failure_reason }))
+        .execute(&mut *tx)
+        .await?;
         payments_failed += 1;
     }
 
-    // FR-304 / FR-1004: holds are released — their funds enter the residual.
-    let held_movements: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT movement_id FROM hold_details \
-         WHERE account_id = $1 AND status = 'active' AND movement_id IS NOT NULL",
+    // FR-304 / FR-1004: holds are released — held credits (deposit holds)
+    // clear into the residual, while held debits (migration holds) are
+    // cancelled so they do not subtract from booked funds!
+    let held_movements: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT hd.movement_id, m.direction FROM hold_details hd \
+         JOIN movements m ON m.id = hd.movement_id \
+         WHERE hd.account_id = $1 AND hd.status = 'active' AND hd.movement_id IS NOT NULL \
+         FOR UPDATE OF m",
     )
     .bind(req.account_id)
     .fetch_all(&mut *tx)
     .await?;
-    for mid in held_movements {
-        sqlx::query(
-            "UPDATE movements SET status = 'cleared', reason = $2 \
+    for (mid, direction) in held_movements {
+        let target_status = if direction == "debit" {
+            "cancelled"
+        } else {
+            "cleared"
+        };
+        let upd = sqlx::query(
+            "UPDATE movements SET status = $2, reason = $3 \
              WHERE id = $1 AND status = 'held'",
         )
         .bind(mid)
+        .bind(target_status)
         .bind("hold released at account closure")
         .execute(&mut *tx)
         .await?;
-        // WS 2.6 (TR-08): the hold release rides the stream.
-        outbox::record(
-            &mut *tx,
-            mid,
-            "movement",
-            serde_json::json!({}),
-        )
-        .await?;
+        if upd.rows_affected() == 1 {
+            // WS 2.6 (TR-08): the hold release rides the stream.
+            outbox::record(&mut *tx, mid, "movement", serde_json::json!({})).await?;
+        }
     }
     let holds = sqlx::query(
         "UPDATE hold_details SET status = 'released', released_by = $2, released_at = now() \
@@ -480,18 +546,11 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
     let mut per_currency = Vec::with_capacity(residual_ccies.len());
     for code in residual_ccies {
         let ccy: Currency = code.parse()?;
-        let residual = balance::compute_balance_snapshot(
-            &mut *tx,
-            req.account_id,
-            ccy,
-            Some(req.on_date),
-        )
-        .await?
-        .booked;
-        let interest_settled = settled
-            .iter()
-            .find(|(c, _)| c == &code)
-            .map(|(_, n)| *n);
+        let residual =
+            balance::compute_balance_snapshot(&mut *tx, req.account_id, ccy, Some(req.on_date))
+                .await?
+                .booked;
+        let interest_settled = settled.iter().find(|(c, _)| c == &code).map(|(_, n)| *n);
         if residual == Decimal::ZERO {
             // FR-216 stated rule: no movement for nothing — the closure
             // record documents the zero, and statement continuity holds
@@ -591,6 +650,17 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         }
         let debit_id = Uuid::now_v7();
         let credit_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+             VALUES ($1, $2, 'auto_created', $3, $4) \
+             ON CONFLICT (account_id, currency) DO NOTHING",
+        )
+        .bind(receiving)
+        .bind(&code)
+        .bind(req.on_date)
+        .bind(crate::service::accounts::market_marker(ccy))
+        .execute(&mut *tx)
+        .await?;
         for (id, account, direction, counterpart) in [
             (debit_id, req.account_id, "debit", credit_id),
             (credit_id, receiving, "credit", debit_id),
@@ -635,12 +705,17 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
     }
 
     // FR-107: the account becomes closed — no further operation is permitted.
-    sqlx::query(
+    let closed = sqlx::query(
         "UPDATE accounts SET status = 'closed' WHERE id = $1 AND status IN ('open', 'dormant')",
     )
     .bind(req.account_id)
     .execute(&mut *tx)
     .await?;
+    if closed.rows_affected() != 1 {
+        return Err(Error::refused(
+            "account status changed concurrently; closure aborted",
+        ));
+    }
 
     // FR-901 (definition of done): closure is recorded and reproducible —
     // the audit carries the whole disposition.
@@ -692,12 +767,24 @@ pub async fn set_dormancy_setting(
     value: serde_json::Value,
     actor: &str,
 ) -> Result<()> {
+    set_dormancy_setting_in_tenant(pool, "platform", setting, value, actor).await
+}
+
+pub async fn set_dormancy_setting_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    setting: &str,
+    value: serde_json::Value,
+    actor: &str,
+) -> Result<()> {
+    crate::service::tenancy::require_active_tenant(pool, tenant_key).await?;
     sqlx::query(
-        "INSERT INTO dormancy_settings (setting, value, updated_at, actor) \
-         VALUES ($1, $2, now(), $3) \
-         ON CONFLICT (setting) DO UPDATE \
-         SET value = $2, updated_at = now(), actor = $3",
+        "INSERT INTO dormancy_settings (tenant_key, setting, value, updated_at, actor) \
+         VALUES ($1, $2, $3, now(), $4) \
+         ON CONFLICT (tenant_key, setting) DO UPDATE \
+         SET value = $3, updated_at = now(), actor = $4",
     )
+    .bind(tenant_key)
     .bind(setting)
     .bind(&value)
     .bind(actor)
@@ -715,12 +802,14 @@ pub async fn set_dormancy_setting(
     Ok(())
 }
 
-async fn get_dormancy_int(pool: &PgPool, key: &str) -> Result<Option<i64>> {
-    let value: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM dormancy_settings WHERE setting = $1")
-            .bind(key)
-            .fetch_optional(pool)
-            .await?;
+async fn get_dormancy_int(pool: &PgPool, tenant_key: &str, key: &str) -> Result<Option<i64>> {
+    let value: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value FROM dormancy_settings WHERE tenant_key = $1 AND setting = $2",
+    )
+    .bind(tenant_key)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
     Ok(value.and_then(|v| v.as_i64()))
 }
 
@@ -746,6 +835,31 @@ pub async fn scan_dormancy(
     as_of: NaiveDate,
     actor: &str,
 ) -> Result<DormancyScanResult> {
+    let tenants: Vec<String> = sqlx::query_scalar(
+        "SELECT tenant_key FROM tenants WHERE status = 'active' ORDER BY tenant_key",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut merged = DormancyScanResult {
+        noticed: Vec::new(),
+        made_dormant: Vec::new(),
+        escheat_candidates: Vec::new(),
+    };
+    for tenant in tenants {
+        let r = scan_dormancy_tenant(pool, &tenant, as_of, actor).await?;
+        merged.noticed.extend(r.noticed);
+        merged.made_dormant.extend(r.made_dormant);
+        merged.escheat_candidates.extend(r.escheat_candidates);
+    }
+    Ok(merged)
+}
+
+async fn scan_dormancy_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    as_of: NaiveDate,
+    actor: &str,
+) -> Result<DormancyScanResult> {
     let mut result = DormancyScanResult {
         noticed: Vec::new(),
         made_dormant: Vec::new(),
@@ -755,17 +869,19 @@ pub async fn scan_dormancy(
     // The policy must be disclosed and complete — inert otherwise
     // (the A-17 precedent: never a silent platform default).
     let (Some(trigger), Some(notice_days)) = (
-        get_dormancy_int(pool, "trigger_inactive_months").await?,
-        get_dormancy_int(pool, "notice_period_days").await?,
+        get_dormancy_int(pool, tenant_key, "trigger_inactive_months").await?,
+        get_dormancy_int(pool, tenant_key, "notice_period_days").await?,
     ) else {
         return Ok(result);
     };
-    let escheat_months = get_dormancy_int(pool, "escheat_after_months").await?;
+    let escheat_months = get_dormancy_int(pool, tenant_key, "escheat_after_months").await?;
 
     let accounts = sqlx::query(
-        "SELECT id, status, opened_on, dormant_since FROM accounts \
-         WHERE status IN ('open', 'dormant') ORDER BY id",
+        "SELECT a.id, a.status, a.opened_on, a.dormant_since, a.reactivated_on FROM accounts a \
+         JOIN products p ON p.id = a.product_id \
+         WHERE a.status IN ('open', 'dormant') AND p.tenant_key = $1 ORDER BY a.id",
     )
+    .bind(tenant_key)
     .fetch_all(pool)
     .await?;
     for acct in accounts {
@@ -790,7 +906,13 @@ pub async fn scan_dormancy(
         .bind(id)
         .fetch_one(pool)
         .await?;
-        let last_activity = last_activity.unwrap_or(opened_on);
+        let reactivated_on: Option<NaiveDate> = acct.try_get("reactivated_on")?;
+        // FR-1005: a reactivation counts as the start of a fresh episode.
+        let last_activity = [Some(last_activity.unwrap_or(opened_on)), reactivated_on]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(opened_on);
 
         match status.as_str() {
             "open" => {
@@ -935,9 +1057,7 @@ pub struct ReactivateRequest {
 /// open, the notice closes, and the episode clock restarts honestly.
 pub async fn reactivate_account(pool: &PgPool, req: ReactivateRequest) -> Result<()> {
     if req.reason.trim().is_empty() {
-        return Err(Error::validation(
-            "a reactivation needs a reason (FR-1005)",
-        ));
+        return Err(Error::validation("a reactivation needs a reason (FR-1005)"));
     }
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
         .bind(req.account_id)
@@ -953,10 +1073,11 @@ pub async fn reactivate_account(pool: &PgPool, req: ReactivateRequest) -> Result
         None => return Err(Error::NotFound(format!("account {}", req.account_id))),
     }
     sqlx::query(
-        "UPDATE accounts SET status = 'open', dormant_since = NULL \
+        "UPDATE accounts SET status = 'open', dormant_since = NULL, reactivated_on = $2 \
          WHERE id = $1 AND status = 'dormant'",
     )
     .bind(req.account_id)
+    .bind(req.on_date)
     .execute(pool)
     .await?;
     sqlx::query(

@@ -74,12 +74,11 @@ pub struct SetLimitRequest {
 /// FR-1002 pattern: limits are effective-dated parameters — append-only
 /// (the table triggers refuse edits), audited, never silently changed.
 pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
-    let tenant_exists: Option<String> = sqlx::query_scalar(
-        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
-    )
-    .bind(&req.tenant_key)
-    .fetch_optional(pool)
-    .await?;
+    let tenant_exists: Option<String> =
+        sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
+            .bind(&req.tenant_key)
+            .fetch_optional(pool)
+            .await?;
     if tenant_exists.is_none() {
         return Err(Error::refused(format!(
             "tenant '{}' is not registered (FR-1008)",
@@ -89,7 +88,9 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
     if req.limit_amount <= Decimal::ZERO {
         return Err(Error::validation("limit amount must be positive"));
     }
-    if let Some(to) = req.effective_to && to < req.effective_from {
+    if let Some(to) = req.effective_to
+        && to < req.effective_from
+    {
         return Err(Error::validation(
             "effective_to must not precede effective_from",
         ));
@@ -136,14 +137,37 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
 /// FR-804: the customer is an owner party, not an account — limits scope
 /// to the party, so every account and channel of theirs shares the pool.
 pub async fn legal_owner(pool: &PgPool, account_id: Uuid) -> Result<Option<Uuid>> {
-    Ok(
-        sqlx::query_scalar(
-            "SELECT party_id FROM account_owners WHERE account_id = $1 AND role = 'legal_owner'",
-        )
-        .bind(account_id)
-        .fetch_optional(pool)
-        .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT party_id FROM account_owners WHERE account_id = $1 AND role = 'legal_owner'",
     )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// FR-803: every legal owner of the account — a joint account answers to
+/// each co-owner's limits, sorted so lock order is deterministic.
+pub async fn legal_owners(pool: &PgPool, account_id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT party_id FROM account_owners \
+         WHERE account_id = $1 AND role = 'legal_owner' ORDER BY party_id",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+async fn legal_owners_exec<'e, E>(exec: E, account_id: Uuid) -> Result<Vec<Uuid>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    Ok(sqlx::query_scalar(
+        "SELECT party_id FROM account_owners \
+         WHERE account_id = $1 AND role = 'legal_owner' ORDER BY party_id",
+    )
+    .bind(account_id)
+    .fetch_all(exec)
+    .await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -153,21 +177,26 @@ pub async fn legal_owner(pool: &PgPool, account_id: Uuid) -> Result<Option<Uuid>
 /// Convert on the defined basis: the directional `fx_rates` pair. A missing
 /// rate fails closed — the refusal names the problem instead of treating
 /// the amount as zero.
-async fn to_reference(
-    pool: &PgPool,
+async fn to_reference<'e, E>(
+    exec: E,
+    tenant_key: &str,
     amount: Decimal,
     from: Currency,
     to: Currency,
-) -> Result<Decimal> {
+) -> Result<Decimal>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     if from.code() == to.code() {
         return Ok(amount);
     }
     let rate: Option<Decimal> = sqlx::query_scalar(
-        "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+        "SELECT rate FROM fx_rates WHERE tenant_key = $1 AND from_ccy = $2 AND to_ccy = $3",
     )
+    .bind(tenant_key)
     .bind(from.code())
     .bind(to.code())
-    .fetch_optional(pool)
+    .fetch_optional(exec)
     .await?;
     rate.map(|r| amount * r).ok_or_else(|| {
         Error::refused(format!(
@@ -191,23 +220,28 @@ pub async fn check_transfer_outflow(
     amount: Decimal,
     value_date: NaiveDate,
 ) -> Result<()> {
-    let (from_owner, to_owner) = (legal_owner(pool, from).await?, legal_owner(pool, to).await?);
-    match (from_owner, to_owner) {
-        (Some(a), Some(b)) if a == b => Ok(()),
-        (Some(customer), _) => {
-            // FR-1008: limits resolve within the account's product tenant.
-            let tenant: String = sqlx::query_scalar(
-                "SELECT p.tenant_key FROM accounts a \
-                 JOIN products p ON p.id = a.product_id WHERE a.id = $1",
-            )
-            .bind(from)
-            .fetch_optional(pool)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("account {from}")))?;
-            check_outflow(pool, customer, currency, amount, value_date, &tenant).await
-        }
-        (None, _) => Ok(()),
+    let from_owners = legal_owners(pool, from).await?;
+    let to_owners = legal_owners(pool, to).await?;
+    if from_owners.is_empty() {
+        return Ok(());
     }
+    // FR-1008: limits resolve within the account's product tenant.
+    let tenant: String = sqlx::query_scalar(
+        "SELECT p.tenant_key FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(from)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("account {from}")))?;
+    for customer in from_owners {
+        // An internal leg (same customer both sides) consumes nothing.
+        if to_owners.contains(&customer) {
+            continue;
+        }
+        check_outflow(pool, customer, currency, amount, value_date, &tenant).await?;
+    }
+    Ok(())
 }
 
 /// Evaluate the attempt against every limit layer in force for the
@@ -229,7 +263,7 @@ pub async fn check_outflow(
          WHERE customer_id = $1 AND tenant_key = $3 \
            AND effective_from <= $2 \
            AND (effective_to IS NULL OR effective_to >= $2) \
-         ORDER BY scope, effective_from DESC",
+         ORDER BY scope, effective_from DESC, id DESC",
     )
     .bind(customer_id)
     .bind(value_date)
@@ -245,17 +279,12 @@ pub async fn check_outflow(
         let scope: String = row.try_get("scope")?;
         let ref_ccy: Currency = row.try_get::<String, _>("reference_currency")?.parse()?;
         let limit: Decimal = row.try_get("limit_amount")?;
-        let converted = to_reference(pool, amount, currency, ref_ccy).await?;
+        let converted = to_reference(pool, tenant_key, amount, currency, ref_ccy).await?;
 
         if scope == "per_transaction" {
             if converted > limit {
                 return Err(per_transaction_refusal(
-                    amount,
-                    currency,
-                    converted,
-                    ref_ccy,
-                    limit,
-                    value_date,
+                    amount, currency, converted, ref_ccy, limit, value_date,
                 ));
             }
             continue;
@@ -278,20 +307,13 @@ pub async fn check_outflow(
         for u in usage {
             let ccy: Currency = u.try_get::<String, _>("ccy")?.parse()?;
             let total: Decimal = u.try_get("total")?;
-            used += to_reference(pool, total, ccy, ref_ccy).await?;
+            used += to_reference(pool, tenant_key, total, ccy, ref_ccy).await?;
         }
         let projected = used + converted;
         if projected > limit {
             // FR-806: the refusal carries what staff can act on.
             return Err(daily_out_refusal(
-                used,
-                ref_ccy,
-                value_date,
-                limit,
-                amount,
-                currency,
-                converted,
-                projected,
+                used, ref_ccy, value_date, limit, amount, currency, converted, projected,
             ));
         }
     }
@@ -315,7 +337,8 @@ const DAILY_OUT_USAGE_SQL: &str = "SELECT m.currency AS ccy, coalesce(sum(m.amou
        AND (m.channel IS NULL OR m.channel NOT IN \
             ('transfer-reversal', 'interest-reversal')) \
        AND EXISTS (SELECT 1 FROM account_owners o \
-                   WHERE o.account_id = m.account_id AND o.party_id = $1) \
+                   WHERE o.account_id = m.account_id AND o.party_id = $1 \
+                         AND o.role = 'legal_owner') \
        AND EXISTS (SELECT 1 FROM accounts a \
                    JOIN products p ON p.id = a.product_id \
                    WHERE a.id = m.account_id AND p.tenant_key = $3) \
@@ -367,45 +390,6 @@ fn daily_out_refusal(
     ))
 }
 
-async fn to_reference_tx(
-    tx: &mut sqlx::postgres::PgConnection,
-    amount: Decimal,
-    from: Currency,
-    to: Currency,
-) -> Result<Decimal> {
-    if from.code() == to.code() {
-        return Ok(amount);
-    }
-    let rate: Option<Decimal> = sqlx::query_scalar(
-        "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
-    )
-    .bind(from.code())
-    .bind(to.code())
-    .fetch_optional(&mut *tx)
-    .await?;
-    rate.map(|r| amount * r).ok_or_else(|| {
-        Error::refused(format!(
-            "cannot evaluate limits: no {from}→{to} conversion rate on the \
-             fx_rates basis (FR-208)"
-        ))
-    })
-}
-
-async fn legal_owner_tx(
-    tx: &mut sqlx::postgres::PgConnection,
-    account_id: Uuid,
-) -> Result<Option<Uuid>> {
-    Ok(
-        sqlx::query_scalar(
-            "SELECT party_id FROM account_owners \
-             WHERE account_id = $1 AND role = 'legal_owner'",
-        )
-        .bind(account_id)
-        .fetch_optional(&mut *tx)
-        .await?,
-    )
-}
-
 /// WS 2.3 / FR-803: the owner-scoped lock — every legal_owner row of the
 /// customer, locked in a deterministic order and held until the enclosing
 /// transaction commits. Concurrent outflows for one customer serialise on
@@ -445,7 +429,7 @@ pub async fn recheck_outflow(
          WHERE customer_id = $1 AND tenant_key = $3 \
            AND effective_from <= $2 \
            AND (effective_to IS NULL OR effective_to >= $2) \
-         ORDER BY scope, effective_from DESC",
+         ORDER BY scope, effective_from DESC, id DESC",
     )
     .bind(customer_id)
     .bind(value_date)
@@ -461,17 +445,12 @@ pub async fn recheck_outflow(
         let scope: String = row.try_get("scope")?;
         let ref_ccy: Currency = row.try_get::<String, _>("reference_currency")?.parse()?;
         let limit: Decimal = row.try_get("limit_amount")?;
-        let converted = to_reference_tx(&mut *tx, amount, currency, ref_ccy).await?;
+        let converted = to_reference(&mut *tx, tenant_key, amount, currency, ref_ccy).await?;
 
         if scope == "per_transaction" {
             if converted > limit {
                 return Err(per_transaction_refusal(
-                    amount,
-                    currency,
-                    converted,
-                    ref_ccy,
-                    limit,
-                    value_date,
+                    amount, currency, converted, ref_ccy, limit, value_date,
                 ));
             }
             continue;
@@ -487,19 +466,12 @@ pub async fn recheck_outflow(
         for u in usage {
             let ccy: Currency = u.try_get::<String, _>("ccy")?.parse()?;
             let total: Decimal = u.try_get("total")?;
-            used += to_reference_tx(&mut *tx, total, ccy, ref_ccy).await?;
+            used += to_reference(&mut *tx, tenant_key, total, ccy, ref_ccy).await?;
         }
         let projected = used + converted;
         if projected > limit {
             return Err(daily_out_refusal(
-                used,
-                ref_ccy,
-                value_date,
-                limit,
-                amount,
-                currency,
-                converted,
-                projected,
+                used, ref_ccy, value_date, limit, amount, currency, converted, projected,
             ));
         }
     }
@@ -518,24 +490,29 @@ pub async fn recheck_transfer_outflow(
     amount: Decimal,
     value_date: NaiveDate,
 ) -> Result<()> {
-    let (from_owner, to_owner) = (
-        legal_owner_tx(&mut *tx, from).await?,
-        legal_owner_tx(&mut *tx, to).await?,
-    );
-    match (from_owner, to_owner) {
-        (Some(a), Some(b)) if a == b => Ok(()),
-        (Some(customer), _) => {
-            // FR-1008: limits resolve within the account's product tenant.
-            let tenant: String = sqlx::query_scalar(
-                "SELECT p.tenant_key FROM accounts a \
-                 JOIN products p ON p.id = a.product_id WHERE a.id = $1",
-            )
-            .bind(from)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("account {from}")))?;
-            recheck_outflow(&mut *tx, customer, &tenant, currency, amount, value_date).await
-        }
-        (None, _) => Ok(()),
+    let from_owners = legal_owners_exec(&mut *tx, from).await?;
+    let to_owners = legal_owners_exec(&mut *tx, to).await?;
+    if from_owners.is_empty() {
+        return Ok(());
     }
+    // FR-1008: limits resolve within the account's product tenant.
+    let tenant: String = sqlx::query_scalar(
+        "SELECT p.tenant_key FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(from)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("account {from}")))?;
+    // Lock every co-owner first, in sorted order, then re-read usage.
+    for customer in &from_owners {
+        lock_owner_rows(&mut *tx, *customer).await?;
+    }
+    for customer in from_owners {
+        if to_owners.contains(&customer) {
+            continue;
+        }
+        recheck_outflow(&mut *tx, customer, &tenant, currency, amount, value_date).await?;
+    }
+    Ok(())
 }

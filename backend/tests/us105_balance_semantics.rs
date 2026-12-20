@@ -96,19 +96,30 @@ async fn every_distinguishable_figure_is_exposed_per_currency() {
     deposit(&db, account, "100.00", "2026-02-01", "2026-02-01").await;
     let m2 = deposit(&db, account, "200.00", "2026-02-01", "2026-02-01").await;
     deposits::clear_deposit(&db.pool, m2, "sys").await.unwrap();
-    deposits::hold_deposit(&db.pool, m2, "review", "risk-1").await.unwrap();
+    deposits::hold_deposit(&db.pool, m2, "review", "risk-1")
+        .await
+        .unwrap();
     let m3 = deposit(&db, account, "50.00", "2026-02-01", "2026-02-01").await;
     deposits::clear_deposit(&db.pool, m3, "sys").await.unwrap();
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
 
     assert_eq!(view.booked, d("350.00"));
     assert_eq!(view.held, d("200.00"));
     assert_eq!(view.pending, d("100.00"), "pending credits");
-    assert_eq!(view.pending_debits, Decimal::ZERO, "no pending debits exist");
+    assert_eq!(
+        view.pending_debits,
+        Decimal::ZERO,
+        "no pending debits exist"
+    );
     assert_eq!(view.available, d("50.00"));
     // Consistency: available is booked minus what is not spendable.
-    assert_eq!(view.available, view.booked - view.held - view.pending - view.pending_debits);
+    assert_eq!(
+        view.available,
+        view.booked - view.held - view.pending - view.pending_debits
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +170,11 @@ async fn back_valued_movement_lands_on_its_value_date() {
     )
     .await
     .unwrap();
-    assert_eq!(february.lines.len(), 0, "booking date does not place a movement");
+    assert_eq!(
+        february.lines.len(),
+        0,
+        "booking date does not place a movement"
+    );
     // Opening of February carries it forward.
     assert_eq!(february.opening.booked, d("80.00"));
     assert_eq!(february.closing.booked, d("80.00"));
@@ -226,6 +241,8 @@ async fn temporal_view_reproduces_the_past_including_imported_dates() {
     assert_eq!(as_of.booked, d("500.00"));
 
     // And today's view still carries it.
-    let today = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let today = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(today.booked, d("500.00"));
 }

@@ -40,8 +40,8 @@ mod common;
 use chrono::{NaiveDate, Utc};
 use common::TestDb;
 use corebank_backend::error::Error;
-use corebank_backend::money::{Currency, Money};
 use corebank_backend::model::Direction;
+use corebank_backend::money::{Currency, Money};
 use corebank_backend::service::accounts::{self, OpenAccountRequest};
 use corebank_backend::service::deposits::{self, DepositRequest};
 use corebank_backend::service::interest::{self, AccrualRequest, CapitaliseRequest};
@@ -110,7 +110,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     m.id
 }
 
@@ -388,7 +390,9 @@ async fn search_and_export_transactions() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let t = xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-15", "alice").await.unwrap();
+    let t = xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-15", "alice")
+        .await
+        .unwrap();
 
     // Search: every filter optional; outcomes omitted by nothing.
     let all = statements::search_transactions(
@@ -496,7 +500,9 @@ async fn statement_shows_corrections_without_editing_history() {
     let b = open_acct(&db, "SAVINGS", Uuid::now_v7()).await;
     fund(&db, a, Currency::Gbp, "1000.00").await;
 
-    let t = xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-10", "alice").await.unwrap();
+    let t = xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-10", "alice")
+        .await
+        .unwrap();
     let rev = transfers::reverse_transfer(
         &db.pool,
         transfers::ReverseTransferRequest {

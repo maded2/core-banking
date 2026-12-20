@@ -52,9 +52,7 @@ impl Currency {
             "JPY" => Ok(Currency::Jpy),
             "AUD" => Ok(Currency::Aud),
             "CNY" => Ok(Currency::Cny),
-            other => Err(Error::validation(format!(
-                "unsupported currency '{other}'"
-            ))),
+            other => Err(Error::validation(format!("unsupported currency '{other}'"))),
         }
     }
 }

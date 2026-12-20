@@ -103,11 +103,19 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     m.id
 }
 
-async fn xfer(db: &TestDb, from: Uuid, to: Uuid, amount: &str, on: &str) -> transfers::TransferResult {
+async fn xfer(
+    db: &TestDb,
+    from: Uuid,
+    to: Uuid,
+    amount: &str,
+    on: &str,
+) -> transfers::TransferResult {
     transfers::transfer(
         &db.pool,
         TransferRequest {
@@ -234,7 +242,11 @@ async fn submit(db: &TestDb, account: Uuid, benef: Uuid, amount: &str) -> Uuid {
 }
 
 async fn seed_scheme_mappings(db: &TestDb) {
-    for (code, state) in [("ACSP", "pending"), ("ACSC", "completed"), ("RJCT", "failed")] {
+    for (code, state) in [
+        ("ACSP", "pending"),
+        ("ACSC", "completed"),
+        ("RJCT", "failed"),
+    ] {
         sqlx::query(
             "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
              VALUES ('fps', $1, $2)",
@@ -271,7 +283,11 @@ async fn scheme_event(db: &TestDb, payment: Uuid, code: &str) -> String {
 async fn dispute_links_claim_movement_investigation_and_outcome() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS").await;
-    seed_clocks(&db, &[("investigation_days", 5), ("reimbursement_days", 10)]).await;
+    seed_clocks(
+        &db,
+        &[("investigation_days", 5), ("reimbursement_days", 10)],
+    )
+    .await;
     let x = Uuid::now_v7();
     let y = Uuid::now_v7();
     let a = open_acct(&db, "SAVINGS", x).await;
@@ -292,7 +308,9 @@ async fn dispute_links_claim_movement_investigation_and_outcome() {
     )
     .await
     .unwrap();
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-12")).await.unwrap();
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-12"))
+        .await
+        .unwrap();
     assert_eq!(view.movement_id, t.debit_movement_id);
     assert_eq!(view.amount, d("200.00"));
     assert_eq!(view.currency, "GBP");
@@ -319,8 +337,16 @@ async fn dispute_links_claim_movement_investigation_and_outcome() {
     );
 
     // The investigation is recorded and linked.
-    note(&db, dispute_id, "investigator", "asked the merchant for proof").await;
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-13")).await.unwrap();
+    note(
+        &db,
+        dispute_id,
+        "investigator",
+        "asked the merchant for proof",
+    )
+    .await;
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-13"))
+        .await
+        .unwrap();
     assert_eq!(view.status, "investigating");
     assert!(
         view.events
@@ -329,24 +355,35 @@ async fn dispute_links_claim_movement_investigation_and_outcome() {
     );
 
     // The outcome resolves the dispute and is linked.
-    resolve(&db, dispute_id, Outcome::Upheld, "ops", "merchant could not confirm delivery").await;
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-20")).await.unwrap();
+    resolve(
+        &db,
+        dispute_id,
+        Outcome::Upheld,
+        "ops",
+        "merchant could not confirm delivery",
+    )
+    .await;
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-20"))
+        .await
+        .unwrap();
     assert_eq!(view.status, "resolved_upheld");
     assert!(view.resolved_at.is_some());
     assert!(view.events.iter().any(|e| e.kind == "outcome"));
 
     // Resolving twice is refused — the outcome stands.
-    assert!(disputes::resolve_dispute(
-        &db.pool,
-        ResolveDisputeRequest {
-            dispute_id,
-            outcome: Outcome::Rejected,
-            actor: "ops".into(),
-            reason: "changed mind".into(),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        disputes::resolve_dispute(
+            &db.pool,
+            ResolveDisputeRequest {
+                dispute_id,
+                outcome: Outcome::Rejected,
+                actor: "ops".into(),
+                reason: "changed mind".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -357,42 +394,74 @@ async fn dispute_links_claim_movement_investigation_and_outcome() {
 async fn multiple_deadlines_are_tracked_separately() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS").await;
-    seed_clocks(&db, &[("investigation_days", 5), ("reimbursement_days", 10)]).await;
+    seed_clocks(
+        &db,
+        &[("investigation_days", 5), ("reimbursement_days", 10)],
+    )
+    .await;
     let a = open_acct(&db, "SAVINGS", Uuid::now_v7()).await;
-    let m1 = fund(&db, a, Currency::Gbp, "1000.00").await;
-    let dispute_id = raise(&db, a, m1, "2026-01-10").await;
+    let b = open_acct(&db, "SAVINGS", Uuid::now_v7()).await;
+    fund(&db, a, Currency::Gbp, "1000.00").await;
+    let t1 = xfer(&db, a, b, "100.00", "2026-01-09").await;
+    let dispute_id = raise(&db, a, t1.debit_movement_id, "2026-01-10").await;
 
     // Two concurrent deadlines, from the configured clocks: due +5 and +10.
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-12")).await.unwrap();
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-12"))
+        .await
+        .unwrap();
     assert_eq!(view.deadlines.len(), 2);
-    let inv = view.deadlines.iter().find(|x| x.kind == "investigation_days").unwrap();
-    let reb = view.deadlines.iter().find(|x| x.kind == "reimbursement_days").unwrap();
+    let inv = view
+        .deadlines
+        .iter()
+        .find(|x| x.kind == "investigation_days")
+        .unwrap();
+    let reb = view
+        .deadlines
+        .iter()
+        .find(|x| x.kind == "reimbursement_days")
+        .unwrap();
     assert_eq!(inv.due_on, date("2026-01-15"));
     assert_eq!(reb.due_on, date("2026-01-20"));
     assert_eq!(inv.status, "open");
     assert_eq!(reb.status, "open");
 
     // Mid-window: both still open.
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-14")).await.unwrap();
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-14"))
+        .await
+        .unwrap();
     assert!(view.deadlines.iter().all(|x| x.status == "open"));
 
     // After the investigation deadline but before the reimbursement one:
     // the first is breached, the second is still open — separately.
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-17")).await.unwrap();
-    let inv = view.deadlines.iter().find(|x| x.kind == "investigation_days").unwrap();
-    let reb = view.deadlines.iter().find(|x| x.kind == "reimbursement_days").unwrap();
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-17"))
+        .await
+        .unwrap();
+    let inv = view
+        .deadlines
+        .iter()
+        .find(|x| x.kind == "investigation_days")
+        .unwrap();
+    let reb = view
+        .deadlines
+        .iter()
+        .find(|x| x.kind == "reimbursement_days")
+        .unwrap();
     assert_eq!(inv.status, "breached");
     assert_eq!(reb.status, "open");
 
     // Past both: both breached.
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-25")).await.unwrap();
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-25"))
+        .await
+        .unwrap();
     assert!(view.deadlines.iter().all(|x| x.status == "breached"));
 
     // Resolving settles the open deadlines — and tells the truth: both
     // due dates (2026-01-15/20) lie before any real resolution date, so
     // both record their breach (FR-911 / WS 2.4).
     resolve(&db, dispute_id, Outcome::Upheld, "ops", "refund agreed").await;
-    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-26")).await.unwrap();
+    let view = disputes::dispute_view(&db.pool, dispute_id, date("2026-01-26"))
+        .await
+        .unwrap();
     assert!(view.deadlines.iter().all(|x| x.status == "breached"));
     assert!(view.deadlines.iter().all(|x| x.settled_at.is_some()));
 }
@@ -445,11 +514,16 @@ async fn provisional_credit_moves_money_and_links() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(row.try_get::<String, _>("channel").unwrap(), "dispute-provisional-credit");
+    assert_eq!(
+        row.try_get::<String, _>("channel").unwrap(),
+        "dispute-provisional-credit"
+    );
     assert_eq!(row.try_get::<String, _>("direction").unwrap(), "credit");
     assert_eq!(row.try_get::<String, _>("status").unwrap(), "cleared");
     assert_eq!(
-        row.try_get::<Option<String>, _>("initiated_by").unwrap().as_deref(),
+        row.try_get::<Option<String>, _>("initiated_by")
+            .unwrap()
+            .as_deref(),
         Some("ops")
     );
 
@@ -466,22 +540,27 @@ async fn provisional_credit_moves_money_and_links() {
     )
     .await
     .unwrap_err();
-    assert!(format!("{err}").to_lowercase().contains("exceed"), "the cap is explained: {err}");
+    assert!(
+        format!("{err}").to_lowercase().contains("exceed"),
+        "the cap is explained: {err}"
+    );
     assert_eq!(booked(&db, a).await, d("1000.00"));
 
     // A resolved dispute takes no more provisional credit.
     resolve(&db, dispute_id, Outcome::Upheld, "ops", "done").await;
-    assert!(disputes::issue_provisional_credit(
-        &db.pool,
-        ProvisionalCreditRequest {
-            dispute_id,
-            amount: d("50.00"),
-            actor: "ops".into(),
-            on_date: date("2026-01-17"),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        disputes::issue_provisional_credit(
+            &db.pool,
+            ProvisionalCreditRequest {
+                dispute_id,
+                amount: d("50.00"),
+                actor: "ops".into(),
+                on_date: date("2026-01-17"),
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -494,14 +573,22 @@ async fn dispute_clocks_are_configurable() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS").await;
     let a = open_acct(&db, "SAVINGS", Uuid::now_v7()).await;
-    let m1 = fund(&db, a, Currency::Gbp, "1000.00").await;
-    let m2 = fund(&db, a, Currency::Gbp, "500.00").await;
+    let b = open_acct(&db, "SAVINGS", Uuid::now_v7()).await;
+    fund(&db, a, Currency::Gbp, "2000.00").await;
+    let m1 = xfer(&db, a, b, "100.00", "2026-01-09")
+        .await
+        .debit_movement_id;
+    let m2 = xfer(&db, a, b, "200.00", "2026-01-10")
+        .await
+        .debit_movement_id;
 
     disputes::set_dispute_clock(&db.pool, "investigation_days", 3, "risk-team")
         .await
         .unwrap();
     let d1 = raise(&db, a, m1, "2026-01-10").await;
-    let view = disputes::dispute_view(&db.pool, d1, date("2026-01-10")).await.unwrap();
+    let view = disputes::dispute_view(&db.pool, d1, date("2026-01-10"))
+        .await
+        .unwrap();
     assert_eq!(view.deadlines.len(), 1);
     assert_eq!(view.deadlines[0].due_on, date("2026-01-13"));
 
@@ -510,22 +597,27 @@ async fn dispute_clocks_are_configurable() {
         .await
         .unwrap();
     let d2 = raise(&db, a, m2, "2026-01-11").await;
-    let v1 = disputes::dispute_view(&db.pool, d1, date("2026-01-11")).await.unwrap();
+    let v1 = disputes::dispute_view(&db.pool, d1, date("2026-01-11"))
+        .await
+        .unwrap();
     assert_eq!(v1.deadlines[0].due_on, date("2026-01-13"));
-    let v2 = disputes::dispute_view(&db.pool, d2, date("2026-01-11")).await.unwrap();
+    let v2 = disputes::dispute_view(&db.pool, d2, date("2026-01-11"))
+        .await
+        .unwrap();
     assert_eq!(v2.deadlines[0].due_on, date("2026-02-10"));
 
     // Every change is audited; nonsense durations are refused.
-    let audited: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'dispute_clock_set'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'dispute_clock_set'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(audited >= 2);
-    assert!(disputes::set_dispute_clock(&db.pool, "investigation_days", 0, "risk-team")
-        .await
-        .is_err());
+    assert!(
+        disputes::set_dispute_clock(&db.pool, "investigation_days", 0, "risk-team")
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -571,13 +663,18 @@ async fn reconciliation_surfaces_breaks_with_context() {
     let as_of: DateTime<Utc> = Utc::now() + chrono::Duration::days(2);
     let breaks: Vec<DisputeBreak> = reconciliation::reconcile(&db.pool, as_of).await.unwrap();
 
-    let kinds: Vec<(Uuid, &str)> =
-        breaks.iter().map(|b| (b.payment_id, b.kind.as_str())).collect();
+    let kinds: Vec<(Uuid, &str)> = breaks
+        .iter()
+        .map(|b| (b.payment_id, b.kind.as_str()))
+        .collect();
     assert!(
         kinds.contains(&(p2, "reservation_not_captured")),
         "{kinds:?}"
     );
-    assert!(kinds.contains(&(p3, "reservation_not_released")), "{kinds:?}");
+    assert!(
+        kinds.contains(&(p3, "reservation_not_released")),
+        "{kinds:?}"
+    );
     assert!(kinds.contains(&(p4, "overdue_pending")), "{kinds:?}");
     assert!(
         !kinds.iter().any(|(id, _)| *id == p1),
@@ -587,5 +684,9 @@ async fn reconciliation_surfaces_breaks_with_context() {
     // Every break carries the context support needs.
     let b2 = breaks.iter().find(|b| b.payment_id == p2).unwrap();
     assert_eq!(b2.currency, "GBP");
-    assert!(b2.context.contains("50"), "the amount is in the context: {}", b2.context);
+    assert!(
+        b2.context.contains("50"),
+        "the amount is in the context: {}",
+        b2.context
+    );
 }

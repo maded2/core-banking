@@ -71,16 +71,15 @@ fn payload_decimal(payload: &serde_json::Value, field: &str, positive: bool) -> 
 
 fn payload_date(payload: &serde_json::Value, field: &str) -> Result<NaiveDate> {
     let s = payload_str(payload, field)?;
-    NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
-        Error::validation(format!("'{field}' must be a date (FR-1112)"))
-    })
+    NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+        .map_err(|_| Error::validation(format!("'{field}' must be a date (FR-1112)")))
 }
 
 fn payload_opt_date(payload: &serde_json::Value, field: &str) -> Result<Option<NaiveDate>> {
     match payload_opt_str(payload, field) {
-        Ok(Some(s)) => Ok(Some(NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
-            Error::validation(format!("'{field}' must be a date (FR-1112)"))
-        })?)),
+        Ok(Some(s)) => Ok(Some(NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(
+            |_| Error::validation(format!("'{field}' must be a date (FR-1112)")),
+        )?)),
         Ok(None) => Ok(None),
         Err(e) => Err(e),
     }
@@ -96,13 +95,13 @@ fn payload_i32(payload: &serde_json::Value, field: &str, positive: bool) -> Resu
     let v = payload
         .get(field)
         .and_then(|v| v.as_i64())
-        .ok_or_else(|| {
-            Error::validation(format!("'{field}' must be a whole number (FR-1112)"))
-        })?;
+        .ok_or_else(|| Error::validation(format!("'{field}' must be a whole number (FR-1112)")))?;
     let i = i32::try_from(v)
         .map_err(|_| Error::validation(format!("'{field}' is out of range (FR-1112)")))?;
     if positive && i <= 0 {
-        return Err(Error::validation(format!("'{field}' must be positive (FR-1112)")));
+        return Err(Error::validation(format!(
+            "'{field}' must be positive (FR-1112)"
+        )));
     }
     Ok(i)
 }
@@ -122,6 +121,7 @@ pub struct SetAuthorityRequest {
 }
 
 pub async fn set_change_authority(pool: &PgPool, req: &SetAuthorityRequest) -> Result<()> {
+    crate::service::tenancy::require_active_tenant(pool, &req.tenant_key).await?;
     if !matches!(
         req.mode.as_str(),
         "automatic" | "single" | "maker_checker" | "committee"
@@ -138,28 +138,25 @@ pub async fn set_change_authority(pool: &PgPool, req: &SetAuthorityRequest) -> R
             _ => {
                 return Err(Error::validation(
                     "a committee needs a quorum of at least one (Q-31)",
-                ))
+                ));
             }
         }
     }
     if let Some(approvers) = req.rules.get("approvers") {
-        let arr = approvers.as_array().ok_or_else(|| {
-            Error::validation("rules.approvers must be a list of names (Q-31)")
-        })?;
+        let arr = approvers
+            .as_array()
+            .ok_or_else(|| Error::validation("rules.approvers must be a list of names (Q-31)"))?;
         for a in arr {
             a.as_str()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::validation("approvers must be named (Q-31)")
-                })?;
+                .ok_or_else(|| Error::validation("approvers must be named (Q-31)"))?;
         }
     }
-    let tenant_exists: Option<String> = sqlx::query_scalar(
-        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
-    )
-    .bind(&req.tenant_key)
-    .fetch_optional(pool)
-    .await?;
+    let tenant_exists: Option<String> =
+        sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
+            .bind(&req.tenant_key)
+            .fetch_optional(pool)
+            .await?;
     if tenant_exists.is_none() {
         return Err(Error::refused(format!(
             "tenant '{}' is not registered (FR-1008)",
@@ -195,16 +192,11 @@ pub async fn set_change_authority(pool: &PgPool, req: &SetAuthorityRequest) -> R
     Ok(())
 }
 
-async fn load_authority(
-    pool: &PgPool,
-    tenant_key: &str,
-) -> Result<(String, serde_json::Value)> {
-    let row = sqlx::query(
-        "SELECT mode, rules FROM tenant_change_authority WHERE tenant_key = $1",
-    )
-    .bind(tenant_key)
-    .fetch_optional(pool)
-    .await?;
+async fn load_authority(pool: &PgPool, tenant_key: &str) -> Result<(String, serde_json::Value)> {
+    let row = sqlx::query("SELECT mode, rules FROM tenant_change_authority WHERE tenant_key = $1")
+        .bind(tenant_key)
+        .fetch_optional(pool)
+        .await?;
     Ok(match row {
         Some(r) => (r.try_get("mode")?, r.try_get("rules")?),
         // Until a tenant chooses, changes pass through automatically —
@@ -239,24 +231,26 @@ async fn validate_payload(
         "interest_terms" => {
             let product_code = payload_str(payload, "product_code")?;
             let currency = payload_str(payload, "currency")?;
-            Currency::parse(&currency)
-                .map_err(|_| Error::validation(format!("unknown currency '{currency}' (FR-1112)")))?;
+            Currency::parse(&currency).map_err(|_| {
+                Error::validation(format!("unknown currency '{currency}' (FR-1112)"))
+            })?;
             let annual_rate = payload_decimal(payload, "annual_rate", false)?;
             let effective_from = payload_date(payload, "effective_from")?;
             let effective_to = payload_opt_date(payload, "effective_to")?;
-            if let Some(to) = effective_to && to < effective_from {
+            if let Some(to) = effective_to
+                && to < effective_from
+            {
                 return Err(Error::validation(
                     "effective_to must not precede effective_from",
                 ));
             }
             // FR-1112: the product must exist within the tenant.
-            let product_exists: Option<String> = sqlx::query_scalar(
-                "SELECT code FROM products WHERE code = $1 AND tenant_key = $2",
-            )
-            .bind(&product_code)
-            .bind(tenant_key)
-            .fetch_optional(pool)
-            .await?;
+            let product_exists: Option<String> =
+                sqlx::query_scalar("SELECT code FROM products WHERE code = $1 AND tenant_key = $2")
+                    .bind(&product_code)
+                    .bind(tenant_key)
+                    .fetch_optional(pool)
+                    .await?;
             if product_exists.is_none() {
                 return Err(Error::refused(format!(
                     "product '{product_code}' is not offered by tenant '{tenant_key}' \
@@ -280,12 +274,15 @@ async fn validate_payload(
                 ));
             }
             let currency = payload_str(payload, "reference_currency")?;
-            Currency::parse(&currency)
-                .map_err(|_| Error::validation(format!("unknown currency '{currency}' (FR-1112)")))?;
+            Currency::parse(&currency).map_err(|_| {
+                Error::validation(format!("unknown currency '{currency}' (FR-1112)"))
+            })?;
             let limit_amount = payload_decimal(payload, "limit_amount", true)?;
             let effective_from = payload_date(payload, "effective_from")?;
             let effective_to = payload_opt_date(payload, "effective_to")?;
-            if let Some(to) = effective_to && to < effective_from {
+            if let Some(to) = effective_to
+                && to < effective_from
+            {
                 return Err(Error::validation(
                     "effective_to must not precede effective_from",
                 ));
@@ -307,7 +304,9 @@ async fn validate_payload(
             let text = payload_str(payload, "text")?;
             let effective_from = payload_date(payload, "effective_from")?;
             let effective_to = payload_opt_date(payload, "effective_to")?;
-            if let Some(to) = effective_to && to < effective_from {
+            if let Some(to) = effective_to
+                && to < effective_from
+            {
                 return Err(Error::validation(
                     "effective_to must not precede effective_from",
                 ));
@@ -351,11 +350,9 @@ async fn apply_change(
             let currency = payload_str(payload, "currency")?;
             let annual_rate = Decimal::from_str_exact(&payload_str(payload, "annual_rate")?)
                 .map_err(|_| Error::validation("stored rate is malformed (FR-1112)"))?;
-            let effective_from = NaiveDate::parse_from_str(
-                &payload_str(payload, "effective_from")?,
-                "%Y-%m-%d",
-            )
-            .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
+            let effective_from =
+                NaiveDate::parse_from_str(&payload_str(payload, "effective_from")?, "%Y-%m-%d")
+                    .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
             let effective_to = match payload_opt_str(payload, "effective_to") {
                 Ok(Some(s)) => Some(
                     NaiveDate::parse_from_str(&s, "%Y-%m-%d")
@@ -389,16 +386,13 @@ async fn apply_change(
                 .map_err(|_| Error::validation("stored currency is malformed (FR-1112)"))?;
             let limit_amount = Decimal::from_str_exact(&payload_str(payload, "limit_amount")?)
                 .map_err(|_| Error::validation("stored amount is malformed (FR-1112)"))?;
-            let effective_from = NaiveDate::parse_from_str(
-                &payload_str(payload, "effective_from")?,
-                "%Y-%m-%d",
-            )
-            .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
+            let effective_from =
+                NaiveDate::parse_from_str(&payload_str(payload, "effective_from")?, "%Y-%m-%d")
+                    .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
             let effective_to = match payload_opt_str(payload, "effective_to") {
                 Ok(Some(s)) => Some(
-                    NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
-                        Error::validation("stored date is malformed (FR-1112)")
-                    })?,
+                    NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+                        .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?,
                 ),
                 Ok(None) => None,
                 Err(e) => return Err(e),
@@ -406,7 +400,9 @@ async fn apply_change(
             if limit_amount <= Decimal::ZERO {
                 return Err(Error::validation("limit amount must be positive"));
             }
-            if let Some(to) = effective_to && to < effective_from {
+            if let Some(to) = effective_to
+                && to < effective_from
+            {
                 return Err(Error::validation(
                     "effective_to must not precede effective_from",
                 ));
@@ -451,16 +447,13 @@ async fn apply_change(
             let jurisdiction = payload_opt_str(payload, "jurisdiction")?;
             let version = payload_i32(payload, "version", true)?;
             let text = payload_str(payload, "text")?;
-            let effective_from = NaiveDate::parse_from_str(
-                &payload_str(payload, "effective_from")?,
-                "%Y-%m-%d",
-            )
-            .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
+            let effective_from =
+                NaiveDate::parse_from_str(&payload_str(payload, "effective_from")?, "%Y-%m-%d")
+                    .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?;
             let effective_to = match payload_opt_str(payload, "effective_to") {
                 Ok(Some(s)) => Some(
-                    NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(|_| {
-                        Error::validation("stored date is malformed (FR-1112)")
-                    })?,
+                    NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+                        .map_err(|_| Error::validation("stored date is malformed (FR-1112)"))?,
                 ),
                 Ok(None) => None,
                 Err(e) => return Err(e),
@@ -471,16 +464,16 @@ async fn apply_change(
                 ));
             }
             if text.trim().is_empty() {
-                return Err(Error::validation(
-                    "a disclosure carries its text (FR-1009)",
-                ));
+                return Err(Error::validation("a disclosure carries its text (FR-1009)"));
             }
             if version <= 0 {
                 return Err(Error::validation(
                     "a disclosure version is positive (FR-1009)",
                 ));
             }
-            if let Some(to) = effective_to && to < effective_from {
+            if let Some(to) = effective_to
+                && to < effective_from
+            {
                 return Err(Error::validation(
                     "effective_to must not precede effective_from",
                 ));
@@ -488,12 +481,16 @@ async fn apply_change(
             // WS 2.3: the disclosure write is inlined on the request's
             // transaction — `tenancy::set_disclosure` remains the
             // pool-level API for direct callers.
-            let product = product_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let product = product_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let res = sqlx::query(
                 "INSERT INTO tenant_disclosures (id, tenant_key, product_code, doc_type, \
                  jurisdiction, version, text, effective_from, effective_to, actor) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                 ON CONFLICT (tenant_key, doc_type, version) DO NOTHING",
+                 ON CONFLICT (tenant_key, doc_type, (coalesce(product_code, '')), \
+                 (coalesce(jurisdiction, '')), version) DO NOTHING",
             )
             .bind(Uuid::now_v7())
             .bind(tenant_key)
@@ -543,29 +540,26 @@ async fn apply_change(
 }
 
 pub async fn submit_change(pool: &PgPool, req: &SubmitChangeRequest) -> Result<Uuid> {
+    crate::service::tenancy::require_active_tenant(pool, &req.tenant_key).await?;
     if req.maker.trim().is_empty() {
-        return Err(Error::validation(
-            "a change names its maker (FR-901)",
-        ));
+        return Err(Error::validation("a change names its maker (FR-901)"));
     }
     if req.why.trim().is_empty() {
-        return Err(Error::validation(
-            "a change carries its why (FR-901)",
-        ));
+        return Err(Error::validation("a change carries its why (FR-901)"));
     }
-    let tenant_exists: Option<String> = sqlx::query_scalar(
-        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
-    )
-    .bind(&req.tenant_key)
-    .fetch_optional(pool)
-    .await?;
+    let tenant_exists: Option<String> =
+        sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
+            .bind(&req.tenant_key)
+            .fetch_optional(pool)
+            .await?;
     if tenant_exists.is_none() {
         return Err(Error::refused(format!(
             "tenant '{}' is not registered (FR-1008)",
             req.tenant_key
         )));
     }
-    let normalized = validate_payload(pool, &req.tenant_key, &req.change_class, &req.payload).await?;
+    let normalized =
+        validate_payload(pool, &req.tenant_key, &req.change_class, &req.payload).await?;
     // WS 2.3: the authority mode is read before the transaction opens —
     // request, change and record commit together.
     let (mode, _) = load_authority(pool, &req.tenant_key).await?;
@@ -586,8 +580,14 @@ pub async fn submit_change(pool: &PgPool, req: &SubmitChangeRequest) -> Result<U
     .await?;
 
     if mode == "automatic" {
-        apply_change(&mut tx, &req.tenant_key, &req.change_class, &normalized, req.maker.trim())
-            .await?;
+        apply_change(
+            &mut tx,
+            &req.tenant_key,
+            &req.change_class,
+            &normalized,
+            req.maker.trim(),
+        )
+        .await?;
         sqlx::query(
             "UPDATE tenant_change_requests \
              SET status = 'applied', decided_at = now(), decided_by = $2, applied_at = now() \
@@ -650,12 +650,20 @@ pub struct ApproveChangeRequest {
 }
 
 pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result<()> {
+    let approver = req.approver.trim();
+    if approver.is_empty() {
+        return Err(Error::validation("approver must not be empty (Q-31)"));
+    }
+
+    // Lock the change request FOR UPDATE at the start of the transaction so
+    // concurrent committee quorum completions and rejections serialize cleanly.
+    let mut tx = pool.begin().await?;
     let row = sqlx::query(
         "SELECT tenant_key, change_class, payload, maker, why, status \
-         FROM tenant_change_requests WHERE id = $1",
+         FROM tenant_change_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(req.request_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("change request {}", req.request_id)))?;
     let tenant_key: String = row.try_get("tenant_key")?;
@@ -670,7 +678,7 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
              again (Q-31)"
         )));
     }
-    if req.approver == maker {
+    if approver == maker.trim() {
         return Err(Error::refused(
             "the maker cannot approve their own change (Q-31)",
         ));
@@ -684,18 +692,14 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
         let authorized = approvers
             .iter()
             .filter_map(|v| v.as_str())
-            .any(|a| a == req.approver);
+            .any(|a| a.trim() == approver);
         if !authorized {
             return Err(Error::refused(format!(
-                "'{}' is not an approved approver for this tenant (Q-31)",
-                req.approver
+                "'{approver}' is not an approved approver for this tenant (Q-31)"
             )));
         }
     }
 
-    // WS 2.3: the approval, its record and — at quorum — the change and
-    // its mark commit together.
-    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         "INSERT INTO tenant_change_approvals (id, request_id, approver) \
          VALUES ($1, $2, $3) \
@@ -703,7 +707,7 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
     )
     .bind(Uuid::now_v7())
     .bind(req.request_id)
-    .bind(&req.approver)
+    .bind(approver)
     .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
@@ -715,13 +719,13 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
          VALUES ($1, $2, $3, $4, $5)",
     )
-    .bind(&req.approver)
+    .bind(approver)
     .bind("change_approved")
     .bind("change_request")
     .bind(req.request_id.to_string())
     .bind(serde_json::json!({
         "request_id": req.request_id.to_string(),
-        "approver": req.approver,
+        "approver": approver,
         "maker": maker,
         "why": why,
     }))
@@ -732,23 +736,19 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
         "committee" => rules.get("quorum").and_then(|v| v.as_i64()).unwrap_or(2),
         _ => 1,
     };
-    let approvals: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tenant_change_approvals WHERE request_id = $1",
-    )
-    .bind(req.request_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let approvals: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tenant_change_approvals WHERE request_id = $1")
+            .bind(req.request_id)
+            .fetch_one(&mut *tx)
+            .await?;
     if approvals >= threshold {
-        // Gate first: only the approver that flips 'pending' applies the
-        // change — a concurrent quorum completion is recorded, not
-        // re-applied.
         let updated = sqlx::query(
             "UPDATE tenant_change_requests \
              SET status = 'applied', decided_at = now(), decided_by = $2, applied_at = now() \
              WHERE id = $1 AND status = 'pending'",
         )
         .bind(req.request_id)
-        .bind(&req.approver)
+        .bind(approver)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() > 0 {
@@ -757,7 +757,7 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
                 "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
                  VALUES ($1, $2, $3, $4, $5)",
             )
-            .bind(&req.approver)
+            .bind(approver)
             .bind("change_applied")
             .bind("change_request")
             .bind(req.request_id.to_string())
@@ -767,7 +767,7 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
                 "maker": maker,
                 "why": why,
                 "payload": payload,
-                "applied_by": req.approver,
+                "applied_by": approver,
                 "approvals": approvals,
             }))
             .execute(&mut *tx)
@@ -784,13 +784,23 @@ pub async fn reject_change(
     rejector: &str,
     reason: &str,
 ) -> Result<()> {
+    let rejector = rejector.trim();
+    if rejector.is_empty() {
+        return Err(Error::validation("rejector must not be empty (Q-31)"));
+    }
+    if reason.trim().is_empty() {
+        return Err(Error::validation("a rejection carries its reason (FR-901)"));
+    }
+
+    let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT maker, why, status FROM tenant_change_requests WHERE id = $1",
+        "SELECT tenant_key, maker, why, status FROM tenant_change_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(request_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("change request {request_id}")))?;
+    let tenant_key: String = row.try_get("tenant_key")?;
     let maker: String = row.try_get("maker")?;
     let why: String = row.try_get("why")?;
     let status: String = row.try_get("status")?;
@@ -799,20 +809,28 @@ pub async fn reject_change(
             "the request is already {status} (Q-31)"
         )));
     }
-    if rejector == maker {
+    if rejector == maker.trim() {
         return Err(Error::refused(
             "the maker cannot reject their own request (Q-31)",
         ));
     }
-    if reason.trim().is_empty() {
-        return Err(Error::validation(
-            "a rejection carries its reason (FR-901)",
-        ));
+
+    let (mode, rules) = load_authority(pool, &tenant_key).await?;
+    if mode != "automatic"
+        && let Some(approvers) = rules.get("approvers").and_then(|v| v.as_array())
+        && !approvers.is_empty()
+    {
+        let authorized = approvers
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|a| a.trim() == rejector);
+        if !authorized {
+            return Err(Error::refused(format!(
+                "'{rejector}' is not an approved approver for this tenant (Q-31)"
+            )));
+        }
     }
-    // WS 2.3: the guarded transition is the gate — a concurrent decision
-    // sees zero rows and is refused instead of rewriting the outcome. The
-    // rejection and its record commit together.
-    let mut tx = pool.begin().await?;
+
     let updated = sqlx::query(
         "UPDATE tenant_change_requests \
          SET status = 'rejected', decided_at = now(), decided_by = $2, reject_reason = $3 \
@@ -878,13 +896,11 @@ pub async fn set_tenant_jurisdiction_scope(
     }
     // WS 2.3: the scope change and its record commit together.
     let mut tx = pool.begin().await?;
-    let res = sqlx::query(
-        "UPDATE tenants SET jurisdiction_scope = $2 WHERE tenant_key = $1",
-    )
-    .bind(tenant_key)
-    .bind(serde_json::json!(cleaned))
-    .execute(&mut *tx)
-    .await?;
+    let res = sqlx::query("UPDATE tenants SET jurisdiction_scope = $2 WHERE tenant_key = $1")
+        .bind(tenant_key)
+        .bind(serde_json::json!(cleaned))
+        .execute(&mut *tx)
+        .await?;
     if res.rows_affected() == 0 {
         return Err(Error::NotFound(format!("tenant {tenant_key}")));
     }

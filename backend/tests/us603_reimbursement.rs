@@ -104,7 +104,9 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     (account, m.id)
 }
 
@@ -122,7 +124,7 @@ async fn app_payment(db: &TestDb, account: Uuid, amount: &str) -> Uuid {
     .await
     .unwrap()
     .id;
-    payments::submit_payment(
+    let payment_id = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
             idempotency_key: Uuid::now_v7().to_string(),
@@ -138,7 +140,27 @@ async fn app_payment(db: &TestDb, account: Uuid, amount: &str) -> Uuid {
     )
     .await
     .unwrap()
-    .payment_id
+    .payment_id;
+    sqlx::query(
+        "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
+         VALUES ('fps', 'ACSC', 'completed') ON CONFLICT (scheme, scheme_code) DO NOTHING",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    payments::record_scheme_status(
+        &db.pool,
+        payments::RecordSchemeStatusRequest {
+            payment_id,
+            scheme: "fps".into(),
+            scheme_code: "ACSC".into(),
+            occurred_at: chrono::Utc::now(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    payment_id
 }
 
 async fn set_market(db: &TestDb, cfg: MarketConfig) {
@@ -214,7 +236,10 @@ async fn claim_decision_payout_deadline_clock() {
     assert_eq!(view.deadline, date("2026-02-09"), "filed + 30 days");
     assert_eq!(
         view.vulnerability_indicators,
-        vec!["elderly customer".to_string(), "recent payee change".to_string()],
+        vec![
+            "elderly customer".to_string(),
+            "recent payee change".to_string()
+        ],
         "FR-910: the indicators are recorded with the claim"
     );
 
@@ -252,15 +277,21 @@ async fn claim_decision_payout_deadline_clock() {
     assert_eq!(view.status, "paid");
     assert_eq!(view.paid_movement_id, Some(movement_id));
     assert!(view.paid_at.is_some());
-    let row = sqlx::query(
-        "SELECT channel, initiated_by, amount FROM movements WHERE id = $1",
-    )
-    .bind(movement_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(row.try_get::<String, _>("channel").unwrap(), "fraud-reimbursement");
-    assert_eq!(row.try_get::<Option<String>, _>("initiated_by").unwrap().as_deref(), Some("fraud-ops"));
+    let row = sqlx::query("SELECT channel, initiated_by, amount FROM movements WHERE id = $1")
+        .bind(movement_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        row.try_get::<String, _>("channel").unwrap(),
+        "fraud-reimbursement"
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("initiated_by")
+            .unwrap()
+            .as_deref(),
+        Some("fraud-ops")
+    );
     assert_eq!(row.try_get::<Decimal, _>("amount").unwrap(), d("800.00"));
 }
 
@@ -276,7 +307,9 @@ async fn excess_and_refusal_record_their_basis() {
     let small = app_payment(&db, account, "200.00").await;
 
     // Excess: the claim outruns the cap — a basis is required...
-    let claim_a = file(&db, "uk", account, big, "1500.00", "2026-01-10").await.unwrap();
+    let claim_a = file(&db, "uk", account, big, "1500.00", "2026-01-10")
+        .await
+        .unwrap();
     let err = reimbursement::decide_claim(
         &db.pool,
         DecideClaimRequest {
@@ -314,18 +347,22 @@ async fn excess_and_refusal_record_their_basis() {
     );
 
     // Refusal: a basis is required, always.
-    let claim_b = file(&db, "uk", account, small, "200.00", "2026-01-11").await.unwrap();
-    assert!(reimbursement::decide_claim(
-        &db.pool,
-        DecideClaimRequest {
-            claim_id: claim_b,
-            outcome: Decision::Refused,
-            decision_basis: None,
-            actor: "fraud-ops".into(),
-        },
-    )
-    .await
-    .is_err());
+    let claim_b = file(&db, "uk", account, small, "200.00", "2026-01-11")
+        .await
+        .unwrap();
+    assert!(
+        reimbursement::decide_claim(
+            &db.pool,
+            DecideClaimRequest {
+                claim_id: claim_b,
+                outcome: Decision::Refused,
+                decision_basis: None,
+                actor: "fraud-ops".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
     reimbursement::decide_claim(
         &db.pool,
         DecideClaimRequest {
@@ -339,14 +376,23 @@ async fn excess_and_refusal_record_their_basis() {
     .unwrap();
     let view = reimbursement::claim_view(&db.pool, claim_b).await.unwrap();
     assert_eq!(view.status, "decided_refused");
-    assert_eq!(view.decision_basis.as_deref(), Some("insufficient evidence of fraud"));
+    assert_eq!(
+        view.decision_basis.as_deref(),
+        Some("insufficient evidence of fraud")
+    );
     // A refused claim is never paid.
-    assert!(reimbursement::pay_claim(
-        &db.pool,
-        PayClaimRequest { claim_id: claim_b, actor: "fraud-ops".into(), on_date: date("2026-01-20") },
-    )
-    .await
-    .is_err());
+    assert!(
+        reimbursement::pay_claim(
+            &db.pool,
+            PayClaimRequest {
+                claim_id: claim_b,
+                actor: "fraud-ops".into(),
+                on_date: date("2026-01-20")
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +428,11 @@ async fn unconfigured_market_carries_no_obligation() {
         },
     )
     .await;
-    assert!(file(&db, "fr", account, payment, "300.00", "2026-01-10").await.is_err());
+    assert!(
+        file(&db, "fr", account, payment, "300.00", "2026-01-10")
+            .await
+            .is_err()
+    );
 
     // Enabled: the obligation exists.
     set_market(
@@ -396,23 +446,43 @@ async fn unconfigured_market_carries_no_obligation() {
         },
     )
     .await;
-    assert!(file(&db, "fr", account, payment, "300.00", "2026-01-10").await.is_ok());
+    assert!(
+        file(&db, "fr", account, payment, "300.00", "2026-01-10")
+            .await
+            .is_ok()
+    );
 
     // Nonsense durations and rates are refused.
-    assert!(reimbursement::set_reimbursement_market(
-        &db.pool,
-        &MarketConfig { market: "de".into(), enabled: true, cap: None, deadline_days: 0, interest_rate: Decimal::ZERO },
-        "policy-team",
-    )
-    .await
-    .is_err());
-    assert!(reimbursement::set_reimbursement_market(
-        &db.pool,
-        &MarketConfig { market: "de".into(), enabled: true, cap: None, deadline_days: 30, interest_rate: d("-0.1") },
-        "policy-team",
-    )
-    .await
-    .is_err());
+    assert!(
+        reimbursement::set_reimbursement_market(
+            &db.pool,
+            &MarketConfig {
+                market: "de".into(),
+                enabled: true,
+                cap: None,
+                deadline_days: 0,
+                interest_rate: Decimal::ZERO
+            },
+            "policy-team",
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        reimbursement::set_reimbursement_market(
+            &db.pool,
+            &MarketConfig {
+                market: "de".into(),
+                enabled: true,
+                cap: None,
+                deadline_days: 30,
+                interest_rate: d("-0.1")
+            },
+            "policy-team",
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -436,13 +506,22 @@ async fn overdue_claims_surface_and_late_payment_is_audited() {
     .await;
     let payment = app_payment(&db, account, "500.00").await;
     // Filed 2026-01-01 with a 5-day clock: deadline 2026-01-06.
-    let claim_id = file(&db, "uk", account, payment, "500.00", "2026-01-01").await.unwrap();
+    let claim_id = file(&db, "uk", account, payment, "500.00", "2026-01-01")
+        .await
+        .unwrap();
 
     // Before the deadline: nothing overdue.
-    assert!(reimbursement::overdue_claims(&db.pool, date("2026-01-03")).await.unwrap().is_empty());
+    assert!(
+        reimbursement::overdue_claims(&db.pool, date("2026-01-03"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Past it: the unresolved claim surfaces.
-    let overdue = reimbursement::overdue_claims(&db.pool, date("2026-01-10")).await.unwrap();
+    let overdue = reimbursement::overdue_claims(&db.pool, date("2026-01-10"))
+        .await
+        .unwrap();
     assert_eq!(overdue.len(), 1);
     assert_eq!(overdue[0].id, claim_id);
 
@@ -458,16 +537,31 @@ async fn overdue_claims_surface_and_late_payment_is_audited() {
     )
     .await
     .unwrap();
-    assert_eq!(reimbursement::overdue_claims(&db.pool, date("2026-01-10")).await.unwrap().len(), 1);
+    assert_eq!(
+        reimbursement::overdue_claims(&db.pool, date("2026-01-10"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Paid late — and the lateness is in the audit (14 days).
     reimbursement::pay_claim(
         &db.pool,
-        PayClaimRequest { claim_id, actor: "fraud-ops".into(), on_date: date("2026-01-20") },
+        PayClaimRequest {
+            claim_id,
+            actor: "fraud-ops".into(),
+            on_date: date("2026-01-20"),
+        },
     )
     .await
     .unwrap();
-    assert!(reimbursement::overdue_claims(&db.pool, date("2026-01-25")).await.unwrap().is_empty());
+    assert!(
+        reimbursement::overdue_claims(&db.pool, date("2026-01-25"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let detail: serde_json::Value = sqlx::query_scalar(
         "SELECT detail FROM audit_log WHERE action = 'reimbursement_claim_paid'",
     )
@@ -488,7 +582,9 @@ async fn decisions_are_auditable_and_immutable() {
     let (account, _) = setup(&db).await;
     set_market(&db, uk_market()).await;
     let payment = app_payment(&db, account, "400.00").await;
-    let claim_id = file(&db, "uk", account, payment, "400.00", "2026-01-10").await.unwrap();
+    let claim_id = file(&db, "uk", account, payment, "400.00", "2026-01-10")
+        .await
+        .unwrap();
     reimbursement::decide_claim(
         &db.pool,
         DecideClaimRequest {
@@ -502,7 +598,11 @@ async fn decisions_are_auditable_and_immutable() {
     .unwrap();
     reimbursement::pay_claim(
         &db.pool,
-        PayClaimRequest { claim_id, actor: "fraud-ops".into(), on_date: date("2026-01-15") },
+        PayClaimRequest {
+            claim_id,
+            actor: "fraud-ops".into(),
+            on_date: date("2026-01-15"),
+        },
     )
     .await
     .unwrap();
@@ -524,23 +624,31 @@ async fn decisions_are_auditable_and_immutable() {
 
     // S-13: immutable evidence — the decision stands; nothing re-decides
     // or re-pays.
-    assert!(reimbursement::decide_claim(
-        &db.pool,
-        DecideClaimRequest {
-            claim_id,
-            outcome: Decision::Refused,
-            decision_basis: Some("second thoughts".into()),
-            actor: "fraud-ops".into(),
-        },
-    )
-    .await
-    .is_err());
-    assert!(reimbursement::pay_claim(
-        &db.pool,
-        PayClaimRequest { claim_id, actor: "fraud-ops".into(), on_date: date("2026-01-16") },
-    )
-    .await
-    .is_err());
+    assert!(
+        reimbursement::decide_claim(
+            &db.pool,
+            DecideClaimRequest {
+                claim_id,
+                outcome: Decision::Refused,
+                decision_basis: Some("second thoughts".into()),
+                actor: "fraud-ops".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        reimbursement::pay_claim(
+            &db.pool,
+            PayClaimRequest {
+                claim_id,
+                actor: "fraud-ops".into(),
+                on_date: date("2026-01-16")
+            },
+        )
+        .await
+        .is_err()
+    );
     let view = reimbursement::claim_view(&db.pool, claim_id).await.unwrap();
     assert_eq!(view.status, "paid");
 }

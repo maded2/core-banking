@@ -100,7 +100,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn xfer(
@@ -215,7 +217,10 @@ async fn movement_actors(db: &TestDb, id: Uuid) -> (Option<String>, Option<Strin
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    (row.try_get("initiated_by").unwrap(), row.try_get("approved_by").unwrap())
+    (
+        row.try_get("initiated_by").unwrap(),
+        row.try_get("approved_by").unwrap(),
+    )
 }
 
 async fn approval_status(db: &TestDb, id: Uuid) -> String {
@@ -239,10 +244,46 @@ async fn mandate_roles_gate_who_can_act() {
     fund(&db, a, Currency::Gbp, "10000.00").await;
 
     // Activation: the first mandate is open to the setup staff, audited.
-    grant(&db, a, "carol", MandateRole::Administer, serde_json::json!({}), "2026-01-01", "ops").await;
-    grant(&db, a, "alice", MandateRole::Initiate, serde_json::json!({}), "2026-01-05", "carol").await;
-    grant(&db, a, "bob", MandateRole::View, serde_json::json!({}), "2026-01-05", "carol").await;
-    grant(&db, b, "alice", MandateRole::Initiate, serde_json::json!({}), "2026-01-05", "carol").await;
+    grant(
+        &db,
+        a,
+        "carol",
+        MandateRole::Administer,
+        serde_json::json!({}),
+        "2026-01-01",
+        "ops",
+    )
+    .await;
+    grant(
+        &db,
+        a,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
+    grant(
+        &db,
+        a,
+        "bob",
+        MandateRole::View,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
+    grant(
+        &db,
+        b,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
 
     // View cannot initiate.
     let err = xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-15", "bob")
@@ -255,19 +296,25 @@ async fn mandate_roles_gate_who_can_act() {
     );
 
     // A principal with no mandate at all cannot initiate.
-    assert!(xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-16", "dave")
-        .await
-        .is_err());
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-16", "dave")
+            .await
+            .is_err()
+    );
 
     // Administer does not imply initiate — one role per principal.
-    assert!(xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-17", "carol")
-        .await
-        .is_err());
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-17", "carol")
+            .await
+            .is_err()
+    );
 
     // Initiate can.
-    assert!(xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-15", "alice")
-        .await
-        .is_ok());
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
 
     // Only an administer mandate holder can grant.
     let err = authority::grant_mandate(
@@ -289,12 +336,29 @@ async fn mandate_roles_gate_who_can_act() {
     );
 
     // Carol grants Erin; Erin acts; Carol revokes; Erin is out.
-    grant(&db, a, "erin", MandateRole::Initiate, serde_json::json!({}), "2026-01-10", "carol").await;
-    assert!(xfer(&db, a, b, Currency::Gbp, "50.00", "2026-01-15", "erin").await.is_ok());
+    grant(
+        &db,
+        a,
+        "erin",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-10",
+        "carol",
+    )
+    .await;
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "50.00", "2026-01-15", "erin")
+            .await
+            .is_ok()
+    );
     authority::revoke_mandate(&db.pool, a, "erin", date("2026-01-20"), "carol")
         .await
         .unwrap();
-    assert!(xfer(&db, a, b, Currency::Gbp, "50.00", "2026-01-25", "erin").await.is_err());
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "50.00", "2026-01-25", "erin")
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -310,26 +374,60 @@ async fn mandate_limits_refuse_with_actionable_reason() {
     fund(&db, a, Currency::Gbp, "10000.00").await;
     fund(&db, a, Currency::Eur, "10000.00").await;
 
-    grant(&db, a, "carol", MandateRole::Administer, serde_json::json!({}), "2026-01-01", "ops").await;
     grant(
-        &db, a, "alice", MandateRole::Initiate,
-        serde_json::json!({"GBP": "1000.00"}), "2026-01-05", "carol",
+        &db,
+        a,
+        "carol",
+        MandateRole::Administer,
+        serde_json::json!({}),
+        "2026-01-01",
+        "ops",
     )
     .await;
-    grant(&db, b, "alice", MandateRole::Initiate, serde_json::json!({}), "2026-01-05", "carol").await;
+    grant(
+        &db,
+        a,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({"GBP": "1000.00"}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
+    grant(
+        &db,
+        b,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
 
     // Over the cap: refused, and the reason carries the numbers.
     let err = xfer(&db, a, b, Currency::Gbp, "1500.00", "2026-01-15", "alice")
         .await
         .unwrap_err();
     let msg = format!("{err}").to_lowercase();
-    assert!(msg.contains("1000") && msg.contains("1500"), "actionable reason: {err}");
+    assert!(
+        msg.contains("1000") && msg.contains("1500"),
+        "actionable reason: {err}"
+    );
 
     // Under the cap: fine — the cap is per operation, not yet aggregated.
-    assert!(xfer(&db, a, b, Currency::Gbp, "800.00", "2026-01-16", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "800.00", "2026-01-16", "alice")
+            .await
+            .is_ok()
+    );
 
     // A currency absent from the limits map is uncapped for this mandate.
-    assert!(xfer(&db, a, b, Currency::Eur, "9000.00", "2026-01-17", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, b, Currency::Eur, "9000.00", "2026-01-17", "alice")
+            .await
+            .is_ok()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -346,12 +444,43 @@ async fn revocation_binds_at_the_moment_of_action() {
     let b = open_savings(&db, "SAVINGS").await;
     fund(&db, a, Currency::Gbp, "10000.00").await;
 
-    grant(&db, a, "carol", MandateRole::Administer, serde_json::json!({}), "2026-01-01", "ops").await;
-    grant(&db, a, "alice", MandateRole::Initiate, serde_json::json!({}), "2026-01-05", "carol").await;
-    grant(&db, b, "alice", MandateRole::Initiate, serde_json::json!({}), "2026-01-05", "carol").await;
+    grant(
+        &db,
+        a,
+        "carol",
+        MandateRole::Administer,
+        serde_json::json!({}),
+        "2026-01-01",
+        "ops",
+    )
+    .await;
+    grant(
+        &db,
+        a,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
+    grant(
+        &db,
+        b,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
 
     // A committed movement stands.
-    assert!(xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "100.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
     assert_eq!(booked(&db, a, Currency::Gbp).await, d("9900.00"));
 
     // Revocation binds the next moment of action — nothing retroactive.
@@ -361,7 +490,10 @@ async fn revocation_binds_at_the_moment_of_action() {
     let err = xfer(&db, a, b, Currency::Gbp, "100.00", "2026-02-02", "alice")
         .await
         .unwrap_err();
-    assert!(format!("{err}").to_lowercase().contains("mandate"), "reason: {err}");
+    assert!(
+        format!("{err}").to_lowercase().contains("mandate"),
+        "reason: {err}"
+    );
     assert_eq!(booked(&db, a, Currency::Gbp).await, d("9900.00"));
 
     // A pending approval whose initiator is revoked before the point of
@@ -371,9 +503,36 @@ async fn revocation_binds_at_the_moment_of_action() {
     authority::set_operating_instructions(&db.pool, c, "all", "ops")
         .await
         .unwrap();
-    grant(&db, c, "carol", MandateRole::Administer, serde_json::json!({}), "2026-01-01", "ops").await;
-    grant(&db, c, "alice", MandateRole::Initiate, serde_json::json!({}), "2026-01-05", "carol").await;
-    grant(&db, c, "bob", MandateRole::Approve, serde_json::json!({}), "2026-01-05", "carol").await;
+    grant(
+        &db,
+        c,
+        "carol",
+        MandateRole::Administer,
+        serde_json::json!({}),
+        "2026-01-01",
+        "ops",
+    )
+    .await;
+    grant(
+        &db,
+        c,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
+    grant(
+        &db,
+        c,
+        "bob",
+        MandateRole::Approve,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
 
     let req_id = submit_approval(&db, c, b, Currency::Gbp, "100.00", "2026-01-15", "alice").await;
     authority::revoke_mandate(&db.pool, c, "alice", date("2026-01-20"), "carol")
@@ -404,7 +563,11 @@ async fn joint_instructions_all_require_a_second_holder() {
     fund(&db, j, Currency::Gbp, "5000.00").await;
 
     // Under 'any' (the default), a single holder moves money directly.
-    assert!(xfer(&db, j, k, Currency::Gbp, "100.00", "2026-01-10", "alice").await.is_ok());
+    assert!(
+        xfer(&db, j, k, Currency::Gbp, "100.00", "2026-01-10", "alice")
+            .await
+            .is_ok()
+    );
     assert_eq!(booked(&db, j, Currency::Gbp).await, d("4900.00"));
 
     // The instruction changes — setup staff, audited.
@@ -471,7 +634,11 @@ async fn self_approval_is_refused() {
     assert_eq!(booked(&db, j, Currency::Gbp).await, d("1000.00"));
 
     // Someone else can.
-    assert!(decide(&db, req_id, Decision::Approved, "bob", "2026-01-16").await.is_ok());
+    assert!(
+        decide(&db, req_id, Decision::Approved, "bob", "2026-01-16")
+            .await
+            .is_ok()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -486,12 +653,39 @@ async fn approval_requires_the_approve_role_when_mandates_exist() {
     let k = open_savings(&db, "SAVINGS").await;
     fund(&db, j, Currency::Gbp, "1000.00").await;
 
-    grant(&db, j, "carol", MandateRole::Administer, serde_json::json!({}), "2026-01-01", "ops").await;
+    grant(
+        &db,
+        j,
+        "carol",
+        MandateRole::Administer,
+        serde_json::json!({}),
+        "2026-01-01",
+        "ops",
+    )
+    .await;
     authority::set_operating_instructions(&db.pool, j, "all", "carol")
         .await
         .unwrap();
-    grant(&db, j, "alice", MandateRole::Initiate, serde_json::json!({}), "2026-01-05", "carol").await;
-    grant(&db, j, "bob", MandateRole::Approve, serde_json::json!({}), "2026-01-05", "carol").await;
+    grant(
+        &db,
+        j,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
+    grant(
+        &db,
+        j,
+        "bob",
+        MandateRole::Approve,
+        serde_json::json!({}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
 
     let req_id = submit_approval(&db, j, k, Currency::Gbp, "100.00", "2026-01-15", "alice").await;
 
@@ -499,14 +693,25 @@ async fn approval_requires_the_approve_role_when_mandates_exist() {
     let err = decide(&db, req_id, Decision::Approved, "carol", "2026-01-16")
         .await
         .unwrap_err();
-    assert!(format!("{err}").to_lowercase().contains("approve"), "names the role: {err}");
+    assert!(
+        format!("{err}").to_lowercase().contains("approve"),
+        "names the role: {err}"
+    );
     assert_eq!(approval_status(&db, req_id).await, "pending");
 
     // The initiator cannot approve their own request.
-    assert!(decide(&db, req_id, Decision::Approved, "alice", "2026-01-16").await.is_err());
+    assert!(
+        decide(&db, req_id, Decision::Approved, "alice", "2026-01-16")
+            .await
+            .is_err()
+    );
 
     // The approve role can.
-    assert!(decide(&db, req_id, Decision::Approved, "bob", "2026-01-16").await.is_ok());
+    assert!(
+        decide(&db, req_id, Decision::Approved, "bob", "2026-01-16")
+            .await
+            .is_ok()
+    );
     assert_eq!(approval_status(&db, req_id).await, "approved");
 }
 
@@ -540,8 +745,16 @@ async fn movements_record_initiator_and_approver() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(row.try_get::<Option<String>, _>("initiated_by").unwrap().as_deref(), Some("ops-opener"));
-    assert_eq!(row.try_get::<Option<String>, _>("approved_by").unwrap(), None);
+    assert_eq!(
+        row.try_get::<Option<String>, _>("initiated_by")
+            .unwrap()
+            .as_deref(),
+        Some("ops-opener")
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("approved_by").unwrap(),
+        None
+    );
 
     // A deposit: the depositor is identified.
     let a = open_savings(&db, "SAVINGS").await;
@@ -562,7 +775,9 @@ async fn movements_record_initiator_and_approver() {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     let (initiator, approver) = movement_actors(&db, m.id).await;
     assert_eq!(initiator.as_deref(), Some("alice"));
     assert_eq!(approver, None);
@@ -607,7 +822,11 @@ async fn lifecycle_states_define_permitted_operations() {
     fund(&db, l, Currency::Gbp, "1000.00").await;
 
     // Open: everything.
-    assert!(xfer(&db, l, l2, Currency::Gbp, "100.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, l, l2, Currency::Gbp, "100.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
 
     async fn set_status(db: &TestDb, account: Uuid, status: &str) {
         sqlx::query("UPDATE accounts SET status = $2 WHERE id = $1")
@@ -639,7 +858,10 @@ async fn lifecycle_states_define_permitted_operations() {
     let err = xfer(&db, l, l2, Currency::Gbp, "100.00", "2026-01-21", "alice")
         .await
         .unwrap_err();
-    assert!(format!("{err}").contains("dormant"), "reason names the state: {err}");
+    assert!(
+        format!("{err}").contains("dormant"),
+        "reason names the state: {err}"
+    );
     // Administering a dormant account is not permitted.
     assert!(
         authority::grant_mandate(
@@ -659,43 +881,55 @@ async fn lifecycle_states_define_permitted_operations() {
 
     // Frozen: nothing.
     set_status(&db, l, "frozen").await;
-    assert!(deposits::deposit(
-        &db.pool,
-        DepositRequest {
-            idempotency_key: Uuid::now_v7().to_string(),
-            account_id: l,
-            money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
-            channel: "branch".into(),
-            counterparty: None,
-            value_date: date("2026-01-25"),
-            booking_date: date("2026-01-25"),
-            source_of_funds: None,
-            actor: "alice".into(),
-        },
-    )
-    .await
-    .is_err());
-    assert!(xfer(&db, l, l2, Currency::Gbp, "100.00", "2026-01-26", "alice").await.is_err());
+    assert!(
+        deposits::deposit(
+            &db.pool,
+            DepositRequest {
+                idempotency_key: Uuid::now_v7().to_string(),
+                account_id: l,
+                money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
+                channel: "branch".into(),
+                counterparty: None,
+                value_date: date("2026-01-25"),
+                booking_date: date("2026-01-25"),
+                source_of_funds: None,
+                actor: "alice".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        xfer(&db, l, l2, Currency::Gbp, "100.00", "2026-01-26", "alice")
+            .await
+            .is_err()
+    );
 
     // Closed: nothing.
     set_status(&db, l, "closed").await;
-    assert!(xfer(&db, l, l2, Currency::Gbp, "100.00", "2026-01-27", "alice").await.is_err());
-    assert!(deposits::deposit(
-        &db.pool,
-        DepositRequest {
-            idempotency_key: Uuid::now_v7().to_string(),
-            account_id: l,
-            money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
-            channel: "branch".into(),
-            counterparty: None,
-            value_date: date("2026-01-28"),
-            booking_date: date("2026-01-28"),
-            source_of_funds: None,
-            actor: "alice".into(),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        xfer(&db, l, l2, Currency::Gbp, "100.00", "2026-01-27", "alice")
+            .await
+            .is_err()
+    );
+    assert!(
+        deposits::deposit(
+            &db.pool,
+            DepositRequest {
+                idempotency_key: Uuid::now_v7().to_string(),
+                account_id: l,
+                money: Money::new(d("50.00"), Currency::Gbp).unwrap(),
+                channel: "branch".into(),
+                counterparty: None,
+                value_date: date("2026-01-28"),
+                booking_date: date("2026-01-28"),
+                source_of_funds: None,
+                actor: "alice".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -711,15 +945,44 @@ async fn list_mandates_shows_the_register_and_revocation_stamps() {
     let b = open_savings(&db, "SAVINGS").await;
 
     // An account without mandates lists empty — not an error.
-    assert!(authority::list_mandates(&db.pool, b)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        authority::list_mandates(&db.pool, b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Activation grant, then carol grants two more on different days.
-    grant(&db, a, "carol", MandateRole::Administer, serde_json::json!({}), "2026-01-01", "ops").await;
-    grant(&db, a, "bob", MandateRole::View, serde_json::json!({}), "2026-01-03", "carol").await;
-    grant(&db, a, "alice", MandateRole::Initiate, serde_json::json!({"per_transaction": "500.00"}), "2026-01-05", "carol").await;
+    grant(
+        &db,
+        a,
+        "carol",
+        MandateRole::Administer,
+        serde_json::json!({}),
+        "2026-01-01",
+        "ops",
+    )
+    .await;
+    grant(
+        &db,
+        a,
+        "bob",
+        MandateRole::View,
+        serde_json::json!({}),
+        "2026-01-03",
+        "carol",
+    )
+    .await;
+    grant(
+        &db,
+        a,
+        "alice",
+        MandateRole::Initiate,
+        serde_json::json!({"per_transaction": "500.00"}),
+        "2026-01-05",
+        "carol",
+    )
+    .await;
 
     let mandates = authority::list_mandates(&db.pool, a).await.unwrap();
     // Ordered by granted_on, then principal.

@@ -85,10 +85,14 @@ pub(crate) fn market_marker(currency: Currency) -> Option<&'static str> {
     }
 }
 
-/// Issue a counterparty-usable identifier (FR-1003). Deterministic prefix +
-/// random suffix; uniqueness enforced by the database.
+/// Issue a counterparty-usable identifier (FR-1003). Uses 64 bits of
+/// CSPRNG entropy (`Uuid::new_v4`) so concurrent same-millisecond opens
+/// never collide; uniqueness enforced by the database.
 fn issue_identifier() -> String {
-    format!("CB-{}", Uuid::now_v7().simple().to_string()[..12].to_uppercase())
+    format!(
+        "CB-{}",
+        Uuid::new_v4().simple().to_string()[..16].to_uppercase()
+    )
 }
 
 pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<OpenedAccount> {
@@ -103,6 +107,7 @@ pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<Open
 /// US-901 / FR-1008: open inside a registered tenant — the product code
 /// resolves within that tenant, and the terms snapshot records the
 /// tenant's convention.
+#[tracing::instrument(skip(pool, req), fields(tenant_key = %tenant_key, product_code = %req.product_code))]
 pub async fn open_account_in_tenant(
     pool: &PgPool,
     tenant_key: &str,
@@ -157,11 +162,11 @@ pub(crate) async fn open_account_as(
     .await?
     .ok_or_else(|| Error::refused(format!("no product '{}' is offered", req.product_code)))?;
 
-    let product_id: Uuid = product.try_get("id").unwrap();
-    let pays_interest: bool = product.try_get("pays_interest").unwrap();
-    let eligible: Vec<String> = product.try_get("eligible_currencies").unwrap();
-    let fee_schedule: serde_json::Value = product.try_get("fee_schedule").unwrap();
-    let min_balance: serde_json::Value = product.try_get("min_balance").unwrap();
+    let product_id: Uuid = product.try_get("id")?;
+    let pays_interest: bool = product.try_get("pays_interest")?;
+    let eligible: Vec<String> = product.try_get("eligible_currencies")?;
+    let fee_schedule: serde_json::Value = product.try_get("fee_schedule")?;
+    let min_balance: serde_json::Value = product.try_get("min_balance")?;
 
     // 2. Eligibility is closed by default (FR-204): no currencies, no opening.
     if eligible.is_empty() {
@@ -171,16 +176,19 @@ pub(crate) async fn open_account_as(
         )));
     }
 
-    // 3. Initial funding, if any, must be in an eligible currency.
-    if let Some(funding) = req.initial_funding
-        && !eligible.contains(&funding.currency.code().to_string())
-    {
-        return Err(Error::refused(format!(
-            "{} is not eligible for product '{}'; eligible currencies: {}",
-            funding.currency,
-            req.product_code,
-            eligible.join(", ")
-        )));
+    // 3. Initial funding, if any, must be positive and in an eligible currency.
+    if let Some(funding) = req.initial_funding {
+        if funding.amount <= rust_decimal::Decimal::ZERO {
+            return Err(Error::validation("initial funding amount must be positive"));
+        }
+        if !eligible.contains(&funding.currency.code().to_string()) {
+            return Err(Error::refused(format!(
+                "{} is not eligible for product '{}'; eligible currencies: {}",
+                funding.currency,
+                req.product_code,
+                eligible.join(", ")
+            )));
+        }
     }
 
     // 4. Terms snapshot in force at opening (FR-109): what the customer saw
@@ -221,15 +229,19 @@ pub(crate) async fn open_account_as(
     .bind(req.legal_owner)
     .execute(&mut *exec)
     .await?;
+    let mut unique_beneficial_owners = Vec::with_capacity(req.beneficial_owners.len());
     for beneficiary in &req.beneficial_owners {
-        sqlx::query(
-            "INSERT INTO account_owners (account_id, party_id, role) \
-             VALUES ($1, $2, 'beneficial_owner')",
-        )
-        .bind(account_id)
-        .bind(beneficiary)
-        .execute(&mut *exec)
-        .await?;
+        if !unique_beneficial_owners.contains(beneficiary) {
+            unique_beneficial_owners.push(*beneficiary);
+            sqlx::query(
+                "INSERT INTO account_owners (account_id, party_id, role) \
+                 VALUES ($1, $2, 'beneficial_owner')",
+            )
+            .bind(account_id)
+            .bind(beneficiary)
+            .execute(&mut *exec)
+            .await?;
+        }
     }
 
     // 6. A zero balance in each eligible currency (FR-201, DR-01).
@@ -284,7 +296,7 @@ pub(crate) async fn open_account_as(
 
     let mut owners = vec![(req.legal_owner, OwnerRole::LegalOwner)];
     owners.extend(
-        req.beneficial_owners
+        unique_beneficial_owners
             .iter()
             .map(|p| (*p, OwnerRole::BeneficialOwner)),
     );

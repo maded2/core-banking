@@ -186,7 +186,9 @@ async fn terminal_movement_states_are_not_exited() {
             .bind(to)
             .execute(&db.pool)
             .await;
-        let err = r.expect_err(&format!("{from} → {to} must be refused — terminal states are dead ends"));
+        let err = r.expect_err(&format!(
+            "{from} → {to} must be refused — terminal states are dead ends"
+        ));
         assert!(
             err.to_string().contains("cannot move to"),
             "the refusal names the transition: {err}"
@@ -196,7 +198,9 @@ async fn terminal_movement_states_are_not_exited() {
     // Positive controls — the permitted lifecycle still works, and reason
     // stays editable at any state (the ledger's only mutable fields).
     let m_ok = deposit_raw(&db, a, "70.00", "branch-cash").await;
-    deposits::clear_deposit(&db.pool, m_ok, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m_ok, "sys")
+        .await
+        .unwrap();
     sqlx::query("UPDATE movements SET reason = 'annotated' WHERE id = $1")
         .bind(m_ok)
         .execute(&db.pool)

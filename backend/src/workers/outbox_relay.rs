@@ -1,0 +1,237 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use sqlx::PgPool;
+use tokio::sync::watch;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::error::{Error, Result};
+use crate::service::outbox::OutboxEvent;
+
+/// Async publisher contract for the outbox relay (TR-06, TR-09).
+pub trait AsyncEventPublisher: Send {
+    fn publish<'a>(
+        &'a mut self,
+        event: &'a OutboxEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
+/// Pulsar WebSocket producer relay (`TR-06`, `TR-09`).
+///
+/// Keyed by `{tenant_key}:{account_id}` so per-account ordering survives
+/// partitioned topics, with `event_id` attached for GL consumer deduplication.
+pub struct PulsarEventPublisher {
+    ws_url: String,
+    stream: Option<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >,
+}
+
+impl PulsarEventPublisher {
+    /// Build from `PULSAR_ADMIN_URL` (e.g. `http://localhost:8080`) and topic
+    /// (e.g. `public/default/ledger-events`).
+    pub fn from_admin_url(admin_url: &str, topic: &str) -> Self {
+        let base = admin_url.trim_end_matches('/');
+        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            base.to_string()
+        };
+        Self {
+            ws_url: format!("{ws_base}/ws/v2/producer/persistent/{topic}"),
+            stream: None,
+        }
+    }
+
+    async fn ensure_connected(&mut self) -> Result<()> {
+        if self.stream.is_none() {
+            let (ws, _) = connect_async(&self.ws_url)
+                .await
+                .map_err(|e| Error::refused(format!("pulsar websocket connect failed: {e}")))?;
+            self.stream = Some(ws);
+        }
+        Ok(())
+    }
+}
+
+impl AsyncEventPublisher for PulsarEventPublisher {
+    fn publish<'a>(
+        &'a mut self,
+        event: &'a OutboxEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.ensure_connected().await?;
+            let payload_bytes = serde_json::to_vec(&json!({
+                "event_id": event.event_id,
+                "tenant_key": event.tenant_key,
+                "account_id": event.account_id,
+                "currency": event.currency,
+                "event_type": event.event_type,
+                "schema_version": event.schema_version,
+                "payload": event.payload,
+            }))
+            .map_err(|e| Error::validation(format!("outbox serialize failed: {e}")))?;
+
+            let partition_key = format!("{}:{}", event.tenant_key, event.account_id);
+            let frame = json!({
+                "payload": encode_base64(&payload_bytes),
+                "key": partition_key,
+                "sequenceId": event.seq,
+                "properties": {
+                    "event_id": event.event_id.to_string(),
+                    "event_type": event.event_type,
+                    "schema_version": event.schema_version.to_string(),
+                }
+            });
+
+            let ws = self.stream.as_mut().expect("connected above");
+            if let Err(e) = ws.send(Message::Text(frame.to_string().into())).await {
+                self.stream = None;
+                return Err(Error::refused(format!("pulsar send failed: {e}")));
+            }
+            match ws.next().await {
+                Some(Ok(Message::Text(ack))) => {
+                    let v: serde_json::Value = serde_json::from_str(&ack).unwrap_or_default();
+                    if v.get("result").and_then(|r| r.as_str()) == Some("ok") {
+                        Ok(())
+                    } else {
+                        self.stream = None;
+                        Err(Error::refused(format!("pulsar nack: {ack}")))
+                    }
+                }
+                other => {
+                    self.stream = None;
+                    Err(Error::refused(format!("pulsar ack failed: {other:?}")))
+                }
+            }
+        })
+    }
+}
+
+type OutboxRow = (
+    i64,
+    uuid::Uuid,
+    String,
+    uuid::Uuid,
+    Option<String>,
+    String,
+    i32,
+    String,
+);
+
+/// Drain up to `limit` unpublished outbox rows in `seq` order.
+pub async fn drain_outbox_once<P: AsyncEventPublisher>(
+    pool: &PgPool,
+    publisher: &mut P,
+    limit: i64,
+) -> Result<usize> {
+    let mut tx = pool.begin().await?;
+    let rows: Vec<OutboxRow> = sqlx::query_as(
+        "SELECT seq, event_id, tenant_key, account_id, currency, event_type, \
+         schema_version, payload::text \
+         FROM event_outbox WHERE published_at IS NULL ORDER BY seq LIMIT $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut seqs = Vec::with_capacity(rows.len());
+    for (
+        seq,
+        event_id,
+        tenant_key,
+        account_id,
+        currency,
+        event_type,
+        schema_version,
+        payload_text,
+    ) in rows
+    {
+        let payload: serde_json::Value = serde_json::from_str(&payload_text)
+            .map_err(|e| Error::validation(format!("corrupt outbox payload seq {seq}: {e}")))?;
+        let event = OutboxEvent {
+            seq,
+            event_id,
+            tenant_key,
+            account_id,
+            currency,
+            event_type,
+            schema_version,
+            payload,
+        };
+        publisher.publish(&event).await?;
+        seqs.push(event.seq);
+    }
+    if !seqs.is_empty() {
+        sqlx::query("UPDATE event_outbox SET published_at = now() WHERE seq = ANY($1)")
+            .bind(&seqs)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(seqs.len())
+}
+
+/// Continuously drain `event_outbox` until `shutdown` signals `true`.
+pub async fn run_outbox_relay<P: AsyncEventPublisher>(
+    pool: PgPool,
+    mut publisher: P,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        match drain_outbox_once(&pool, &mut publisher, 100).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(published = n, "outbox relay drained events");
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "outbox relay cycle failed");
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(poll_interval) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}

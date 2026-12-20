@@ -16,10 +16,10 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
-use rust_decimal::Decimal;
 use crate::service::deposits::{self, DepositRequest};
 use crate::service::outbox;
 use crate::service::tenancy;
+use rust_decimal::Decimal;
 
 pub struct CreditRequest {
     pub account_id: Uuid,
@@ -76,9 +76,7 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
     // FR-411 / TR-14: a replayed credit returns the original outcome —
     // the credit applied once, or the suspense entry exists once; the
     // replay never re-parks value and never re-asks the lifecycle.
-    if let Some(stored) =
-        tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
-    {
+    if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await? {
         return parse_outcome(&stored);
     }
 
@@ -120,33 +118,25 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
         return Ok(outcome);
     }
 
-    // DR-04 / FR-207b: eligible credit — the balance exists or is created
-    // *before* the credit applies (FR-312).
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT origin FROM balances WHERE account_id = $1 AND currency = $2",
+    // DR-04 / FR-207b: eligible credit — ensure the balance exists
+    // atomically (`ON CONFLICT DO NOTHING`) so concurrent credits never
+    // collide on the primary key.
+    let mut tx = pool.begin().await?;
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+         VALUES ($1, $2, 'auto_created', $3, $4) \
+         ON CONFLICT (account_id, currency) DO NOTHING \
+         RETURNING account_id",
     )
     .bind(req.account_id)
     .bind(req.money.currency.code())
-    .fetch_optional(pool)
+    .bind(req.value_date)
+    .bind(crate::service::accounts::market_marker(req.money.currency))
+    .fetch_optional(&mut *tx)
     .await?;
 
-    let balance_created = existing.is_none();
+    let balance_created = inserted.is_some();
     if balance_created {
-        // WS 2.3: the balance and its creation record commit together.
-        let mut tx = pool.begin().await?;
-        // FR-214 / DR-11: an auto-created CNY balance carries the CNH
-        // market marker internally; display remains CNY.
-        sqlx::query(
-            "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
-             VALUES ($1, $2, 'auto_created', $3, $4)",
-        )
-        .bind(req.account_id)
-        .bind(req.money.currency.code())
-        .bind(req.value_date)
-        .bind(crate::service::accounts::market_marker(req.money.currency))
-        .execute(&mut *tx)
-        .await?;
-
         // FR-201c: a recorded, notified creation event.
         sqlx::query(
             "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
@@ -161,12 +151,12 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
         .bind(Option::<&str>::None)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
     }
+    tx.commit().await?;
 
     // Apply the credit as a movement through the deposit path — one rule,
     // one implementation (received → cleared lifecycle, FR-302).
-    let movement = deposits::deposit(
+    let movement = deposits::deposit_with_reference(
         pool,
         DepositRequest {
             account_id: req.account_id,
@@ -181,6 +171,7 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
             idempotency_key: format!("{}:deposit", req.idempotency_key),
             actor: req.actor.clone(),
         },
+        req.reference.as_deref(),
     )
     .await?;
 
@@ -219,8 +210,8 @@ async fn suspend(
     let mut tx = pool.begin().await?;
 
     sqlx::query(
-        "INSERT INTO suspense (id, account_id, currency, amount, value_date, reason) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO suspense (id, account_id, currency, amount, value_date, reason, reference) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(suspense_id)
     .bind(req.account_id)
@@ -228,6 +219,7 @@ async fn suspend(
     .bind(req.money.amount)
     .bind(req.value_date)
     .bind(&reason)
+    .bind(&req.reference)
     .execute(&mut *tx)
     .await?;
 
@@ -256,9 +248,8 @@ async fn suspend(
 
 /// FR-411 / TR-14: reconstruct the stored outcome of a replayed credit.
 fn parse_outcome(v: &serde_json::Value) -> Result<CreditOutcome> {
-    let malformed = |field: &str| {
-        Error::validation(format!("stored credit result is malformed: {field}"))
-    };
+    let malformed =
+        |field: &str| Error::validation(format!("stored credit result is malformed: {field}"));
     match v["kind"].as_str() {
         Some("applied") => Ok(CreditOutcome::Applied {
             movement_id: v["movement_id"]
@@ -385,13 +376,11 @@ pub async fn resolve_suspense(
     // record commit together or not at all.
     let mut tx = pool.begin().await?;
     let new_status = if req.apply { "resolved" } else { "returned" };
-    let claimed = sqlx::query(
-        "UPDATE suspense SET status = $2 WHERE id = $1 AND status = 'held'",
-    )
-    .bind(req.suspense_id)
-    .bind(new_status)
-    .execute(&mut *tx)
-    .await?;
+    let claimed = sqlx::query("UPDATE suspense SET status = $2 WHERE id = $1 AND status = 'held'")
+        .bind(req.suspense_id)
+        .bind(new_status)
+        .execute(&mut *tx)
+        .await?;
     if claimed.rows_affected() == 0 {
         let current: String = sqlx::query_scalar("SELECT status FROM suspense WHERE id = $1")
             .bind(req.suspense_id)

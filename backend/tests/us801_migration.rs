@@ -41,8 +41,8 @@ use corebank_backend::error::Error;
 use corebank_backend::money::Currency;
 use corebank_backend::service::interest;
 use corebank_backend::service::migration::{self, ReceiveBookRequest, StageOpeningRequest};
-use corebank_backend::service::tenancy;
 use corebank_backend::service::statements::{self, StatementRequest};
+use corebank_backend::service::tenancy;
 use rust_decimal::Decimal;
 use sqlx::Row;
 use uuid::Uuid;
@@ -70,12 +70,7 @@ async fn seed_product(db: &TestDb, code: &str, currencies: &[&str]) {
     .unwrap();
 }
 
-async fn seed_tenant_product(
-    db: &TestDb,
-    tenant: &str,
-    code: &str,
-    currencies: &[&str],
-) {
+async fn seed_tenant_product(db: &TestDb, tenant: &str, code: &str, currencies: &[&str]) {
     let eligible: Vec<String> = currencies.iter().map(|s| s.to_string()).collect();
     sqlx::query(
         "INSERT INTO products (id, tenant_key, code, name, pays_interest, \
@@ -91,13 +86,7 @@ async fn seed_tenant_product(
     .unwrap();
 }
 
-async fn receive(
-    db: &TestDb,
-    tenant: &str,
-    source: &str,
-    cutover: &str,
-    mapping: &str,
-) -> Uuid {
+async fn receive(db: &TestDb, tenant: &str, source: &str, cutover: &str, mapping: &str) -> Uuid {
     let batch = migration::receive_book(
         &db.pool,
         ReceiveBookRequest {
@@ -191,13 +180,22 @@ async fn a_book_arrives_and_just_works() {
     let batch = receive(&db, "platform", "legacy-bank", "2026-03-01", "v1").await;
 
     stage(
-        &db, batch, "SRC-1", "SAVINGS", x, "GBP", "1000.50",
-        Some("2.25"), Some("source-stated simple monthly accrual"),
+        &db,
+        batch,
+        "SRC-1",
+        "SAVINGS",
+        x,
+        "GBP",
+        "1000.50",
+        Some("2.25"),
+        Some("source-stated simple monthly accrual"),
     )
     .await
     .unwrap();
 
-    let result = migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
     assert_eq!(result.accounts_created, 1);
     assert_eq!(result.openings_committed, 1);
 
@@ -214,9 +212,10 @@ async fn a_book_arrives_and_just_works() {
 
     // FR-1102: the accrued-to-date is an opening figure — reported, not
     // recomputed under the new convention.
-    let at_cutover = interest::accrued_interest(&db.pool, account, Currency::Gbp, date("2026-03-01"))
-        .await
-        .unwrap();
+    let at_cutover =
+        interest::accrued_interest(&db.pool, account, Currency::Gbp, date("2026-03-01"))
+            .await
+            .unwrap();
     assert_eq!(at_cutover, d("2.25"));
     let before = interest::accrued_interest(&db.pool, account, Currency::Gbp, date("2026-02-28"))
         .await
@@ -244,10 +243,18 @@ async fn a_book_arrives_and_just_works() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(row.try_get::<String, _>("channel").unwrap(), "migration-opening");
-    assert_eq!(row.try_get::<NaiveDate, _>("value_date").unwrap(), date("2026-03-01"));
     assert_eq!(
-        row.try_get::<Option<String>, _>("initiated_by").unwrap().as_deref(),
+        row.try_get::<String, _>("channel").unwrap(),
+        "migration-opening"
+    );
+    assert_eq!(
+        row.try_get::<NaiveDate, _>("value_date").unwrap(),
+        date("2026-03-01")
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("initiated_by")
+            .unwrap()
+            .as_deref(),
         Some("migration-lead")
     );
     assert_eq!(row.try_get::<Decimal, _>("amount").unwrap(), d("1000.50"));
@@ -264,12 +271,25 @@ async fn each_currency_is_carried_separately() {
     let x = Uuid::now_v7();
     let batch = receive(&db, "platform", "legacy-bank", "2026-03-01", "v1").await;
 
-    stage(&db, batch, "SRC-1", "MULTI", x, "GBP", "1000.00", None, None).await.unwrap();
-    stage(&db, batch, "SRC-1", "MULTI", x, "EUR", "500.00", None, None).await.unwrap();
-    stage(&db, batch, "SRC-1", "MULTI", x, "USD", "100.00", None, None).await.unwrap();
+    stage(
+        &db, batch, "SRC-1", "MULTI", x, "GBP", "1000.00", None, None,
+    )
+    .await
+    .unwrap();
+    stage(&db, batch, "SRC-1", "MULTI", x, "EUR", "500.00", None, None)
+        .await
+        .unwrap();
+    stage(&db, batch, "SRC-1", "MULTI", x, "USD", "100.00", None, None)
+        .await
+        .unwrap();
 
-    let result = migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
-    assert_eq!(result.accounts_created, 1, "one source account is one account");
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.accounts_created, 1,
+        "one source account is one account"
+    );
     assert_eq!(result.openings_committed, 3);
 
     let account = committed_account(&db, batch, "SRC-1").await;
@@ -292,8 +312,15 @@ async fn opening_accrual_declared_or_zero() {
 
     // Declared but not disclosed: refused.
     let err = stage(
-        &db, batch, "SRC-D", "SAVINGS", x, "GBP", "100.00",
-        Some("3.00"), None,
+        &db,
+        batch,
+        "SRC-D",
+        "SAVINGS",
+        x,
+        "GBP",
+        "100.00",
+        Some("3.00"),
+        None,
     )
     .await
     .unwrap_err();
@@ -304,15 +331,28 @@ async fn opening_accrual_declared_or_zero() {
 
     // Declared and disclosed: carried.
     stage(
-        &db, batch, "SRC-D", "SAVINGS", x, "GBP", "100.00",
-        Some("2.25"), Some("source-stated monthly simple"),
+        &db,
+        batch,
+        "SRC-D",
+        "SAVINGS",
+        x,
+        "GBP",
+        "100.00",
+        Some("2.25"),
+        Some("source-stated monthly simple"),
     )
     .await
     .unwrap();
     // No declaration: zero, and that is fine (A-15).
-    stage(&db, batch, "SRC-Z", "SAVINGS", x, "GBP", "50.00", None, None).await.unwrap();
+    stage(
+        &db, batch, "SRC-Z", "SAVINGS", x, "GBP", "50.00", None, None,
+    )
+    .await
+    .unwrap();
 
-    migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
 
     let declared = committed_account(&db, batch, "SRC-D").await;
     let zeroed = committed_account(&db, batch, "SRC-Z").await;
@@ -362,24 +402,39 @@ async fn repeatable_per_tenant_and_isolated() {
 
     // tenant-a: two books, at different times — repeatable.
     let a1 = receive(&db, "tenant-a", "legacy-one", "2026-03-01", "v1").await;
-    stage(&db, a1, "SRC-A1", "SAVINGS", x, "GBP", "100.00", None, None).await.unwrap();
-    migration::commit_batch(&db.pool, a1, "migration-lead").await.unwrap();
+    stage(&db, a1, "SRC-A1", "SAVINGS", x, "GBP", "100.00", None, None)
+        .await
+        .unwrap();
+    migration::commit_batch(&db.pool, a1, "migration-lead")
+        .await
+        .unwrap();
 
     let a2 = receive(&db, "tenant-a", "legacy-two", "2026-06-01", "v2").await;
-    stage(&db, a2, "SRC-A2", "SAVINGS", x, "GBP", "200.00", None, None).await.unwrap();
-    migration::commit_batch(&db.pool, a2, "migration-lead").await.unwrap();
+    stage(&db, a2, "SRC-A2", "SAVINGS", x, "GBP", "200.00", None, None)
+        .await
+        .unwrap();
+    migration::commit_batch(&db.pool, a2, "migration-lead")
+        .await
+        .unwrap();
 
     // tenant-b: its own book.
     let b1 = receive(&db, "tenant-b", "other-bank", "2026-04-01", "v1").await;
-    stage(&db, b1, "SRC-B1", "SAVINGS", y, "EUR", "300.00", None, None).await.unwrap();
-    migration::commit_batch(&db.pool, b1, "migration-lead").await.unwrap();
+    stage(&db, b1, "SRC-B1", "SAVINGS", y, "EUR", "300.00", None, None)
+        .await
+        .unwrap();
+    migration::commit_batch(&db.pool, b1, "migration-lead")
+        .await
+        .unwrap();
 
     // The batch views are tenant-scoped and carry their provenance.
     let ta = migration::list_batches(&db.pool, "tenant-a").await.unwrap();
     assert_eq!(ta.len(), 2);
     assert!(ta.iter().all(|b| b.tenant == "tenant-a"));
     assert!(ta.iter().all(|b| b.status == "committed"));
-    assert!(ta.iter().any(|b| b.source_name == "legacy-one" && b.mapping_version == "v1"));
+    assert!(
+        ta.iter()
+            .any(|b| b.source_name == "legacy-one" && b.mapping_version == "v1")
+    );
     let tb = migration::list_batches(&db.pool, "tenant-b").await.unwrap();
     assert_eq!(tb.len(), 1);
     assert_eq!(tb[0].cutover_date, date("2026-04-01"));
@@ -406,45 +461,88 @@ async fn commit_rules_and_validation() {
     let x = Uuid::now_v7();
 
     // An empty tenant is refused at reception.
-    assert!(migration::receive_book(
-        &db.pool,
-        ReceiveBookRequest {
-            tenant: "  ".into(),
-            source_name: "legacy".into(),
-            cutover_date: date("2026-03-01"),
-            mapping_version: "v1".into(),
-            actor: "migration-lead".into(),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        migration::receive_book(
+            &db.pool,
+            ReceiveBookRequest {
+                tenant: "  ".into(),
+                source_name: "legacy".into(),
+                cutover_date: date("2026-03-01"),
+                mapping_version: "v1".into(),
+                actor: "migration-lead".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
 
     let batch = receive(&db, "platform", "legacy", "2026-03-01", "v1").await;
 
     // An unknown product fails the stage.
-    assert!(stage(&db, batch, "SRC-1", "NOPE", x, "GBP", "10.00", None, None).await.is_err());
-    // A currency the mapped product does not offer fails — never defaulted.
-    let err = stage(&db, batch, "SRC-1", "SAVINGS", x, "CHF", "10.00", None, None).await.unwrap_err();
     assert!(
-        format!("{err}").to_lowercase().contains("offer") || format!("{err}").to_lowercase().contains("chf"),
+        stage(&db, batch, "SRC-1", "NOPE", x, "GBP", "10.00", None, None)
+            .await
+            .is_err()
+    );
+    // A currency the mapped product does not offer fails — never defaulted.
+    let err = stage(
+        &db, batch, "SRC-1", "SAVINGS", x, "CHF", "10.00", None, None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err}").to_lowercase().contains("offer")
+            || format!("{err}").to_lowercase().contains("chf"),
         "names the unoffered currency: {err}"
     );
     // The same source account in two currencies is fine; the same
     // currency twice is not.
-    stage(&db, batch, "SRC-1", "SAVINGS", x, "GBP", "10.00", None, None).await.unwrap();
-    assert!(stage(&db, batch, "SRC-1", "SAVINGS", x, "GBP", "99.00", None, None).await.is_err());
+    stage(
+        &db, batch, "SRC-1", "SAVINGS", x, "GBP", "10.00", None, None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        stage(
+            &db, batch, "SRC-1", "SAVINGS", x, "GBP", "99.00", None, None
+        )
+        .await
+        .is_err()
+    );
     // One source account, one product and owner — a split mapping fails.
     let y = Uuid::now_v7();
-    assert!(stage(&db, batch, "SRC-1", "SAVINGS", y, "EUR", "10.00", None, None).await.is_err());
+    assert!(
+        stage(
+            &db, batch, "SRC-1", "SAVINGS", y, "EUR", "10.00", None, None
+        )
+        .await
+        .is_err()
+    );
 
-    migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
 
     // Committing is once.
-    assert!(migration::commit_batch(&db.pool, batch, "migration-lead").await.is_err());
+    assert!(
+        migration::commit_batch(&db.pool, batch, "migration-lead")
+            .await
+            .is_err()
+    );
     // Staging is only while staged.
-    assert!(stage(&db, batch, "SRC-2", "SAVINGS", x, "GBP", "10.00", None, None).await.is_err());
+    assert!(
+        stage(
+            &db, batch, "SRC-2", "SAVINGS", x, "GBP", "10.00", None, None
+        )
+        .await
+        .is_err()
+    );
 
     // An empty book does not commit.
     let empty = receive(&db, "platform", "legacy-empty", "2026-03-01", "v1").await;
-    assert!(migration::commit_batch(&db.pool, empty, "migration-lead").await.is_err());
+    assert!(
+        migration::commit_batch(&db.pool, empty, "migration-lead")
+            .await
+            .is_err()
+    );
 }

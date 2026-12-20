@@ -54,7 +54,9 @@ fn date(s: &str) -> NaiveDate {
 }
 
 async fn register(db: &TestDb, key: &str) {
-    tenancy::register_tenant(&db.pool, key, key, "ops").await.unwrap();
+    tenancy::register_tenant(&db.pool, key, key, "ops")
+        .await
+        .unwrap();
 }
 
 async fn authority(db: &TestDb, tenant: &str, mode: &str, rules: serde_json::Value) {
@@ -101,7 +103,13 @@ fn terms_payload(product: &str, ccy: &str, rate: &str, from: &str) -> serde_json
     })
 }
 
-async fn seed_tenant_product(db: &TestDb, tenant: &str, code: &str, ccy: &str, pays_interest: bool) {
+async fn seed_tenant_product(
+    db: &TestDb,
+    tenant: &str,
+    code: &str,
+    ccy: &str,
+    pays_interest: bool,
+) {
     sqlx::query(
         "INSERT INTO products (id, tenant_key, code, name, pays_interest, \
          eligible_currencies, fee_schedule, min_balance) \
@@ -175,26 +183,30 @@ async fn automatic_passthrough_applies_and_records_why() {
     assert_eq!(detail["change_class"], serde_json::json!("interest_terms"));
 
     // Malformed payloads fail; so do reasonless changes.
-    assert!(submit(
-        &db,
-        "alpha",
-        "interest_terms",
-        terms_payload("SAVINGS", "GBP", "abc", "2026-03-01"),
-        "alice",
-        "why",
-    )
-    .await
-    .is_err());
-    assert!(submit(
-        &db,
-        "alpha",
-        "interest_terms",
-        terms_payload("SAVINGS", "GBP", "0.07", "2026-03-01"),
-        "alice",
-        "   ",
-    )
-    .await
-    .is_err());
+    assert!(
+        submit(
+            &db,
+            "alpha",
+            "interest_terms",
+            terms_payload("SAVINGS", "GBP", "abc", "2026-03-01"),
+            "alice",
+            "why",
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        submit(
+            &db,
+            "alpha",
+            "interest_terms",
+            terms_payload("SAVINGS", "GBP", "0.07", "2026-03-01"),
+            "alice",
+            "   ",
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -228,25 +240,32 @@ async fn single_approver_needs_a_second_pair_of_eyes() {
     assert_eq!(request_status(&db, req).await, "pending");
 
     // Nothing applied yet.
-    let terms: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM interest_terms WHERE tenant_key = 'beta'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let terms: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM interest_terms WHERE tenant_key = 'beta'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(terms, 0);
 
     // The maker cannot approve their own change...
-    assert!(change_authority::approve_change(
-        &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "alice".into() },
-    )
-    .await
-    .is_err());
+    assert!(
+        change_authority::approve_change(
+            &db.pool,
+            &ApproveChangeRequest {
+                request_id: req,
+                approver: "alice".into()
+            },
+        )
+        .await
+        .is_err()
+    );
     // ...nor can an unauthorized approver.
     let err = change_authority::approve_change(
         &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "dave".into() },
+        &ApproveChangeRequest {
+            request_id: req,
+            approver: "dave".into(),
+        },
     )
     .await
     .unwrap_err();
@@ -259,28 +278,35 @@ async fn single_approver_needs_a_second_pair_of_eyes() {
     // One authorized approval applies it.
     change_authority::approve_change(
         &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "carol".into() },
+        &ApproveChangeRequest {
+            request_id: req,
+            approver: "carol".into(),
+        },
     )
     .await
     .unwrap();
     assert_eq!(request_status(&db, req).await, "applied");
-    let terms: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM interest_terms WHERE tenant_key = 'beta'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let terms: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM interest_terms WHERE tenant_key = 'beta'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(terms, 1);
     assert!(audit_count(&db, "change_approved").await >= 1);
     assert!(audit_count(&db, "change_applied").await >= 1);
 
     // A decided request is not approvable again.
-    assert!(change_authority::approve_change(
-        &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "carol".into() },
-    )
-    .await
-    .is_err());
+    assert!(
+        change_authority::approve_change(
+            &db.pool,
+            &ApproveChangeRequest {
+                request_id: req,
+                approver: "carol".into()
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -314,34 +340,44 @@ async fn committee_reaches_quorum() {
     // One approval: below quorum — still pending, nothing applied.
     change_authority::approve_change(
         &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "carol".into() },
+        &ApproveChangeRequest {
+            request_id: req,
+            approver: "carol".into(),
+        },
     )
     .await
     .unwrap();
     assert_eq!(request_status(&db, req).await, "pending");
 
     // The maker cannot approve toward the quorum.
-    assert!(change_authority::approve_change(
-        &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "alice".into() },
-    )
-    .await
-    .is_err());
+    assert!(
+        change_authority::approve_change(
+            &db.pool,
+            &ApproveChangeRequest {
+                request_id: req,
+                approver: "alice".into()
+            },
+        )
+        .await
+        .is_err()
+    );
 
     // The second distinct approval reaches quorum — applied.
     change_authority::approve_change(
         &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "dave".into() },
+        &ApproveChangeRequest {
+            request_id: req,
+            approver: "dave".into(),
+        },
     )
     .await
     .unwrap();
     assert_eq!(request_status(&db, req).await, "applied");
-    let terms: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM interest_terms WHERE tenant_key = 'gamma'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let terms: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM interest_terms WHERE tenant_key = 'gamma'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(terms, 1);
 }
 
@@ -407,7 +443,9 @@ async fn no_change_is_retroactive() {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     // A change to 0.07 from March — applied under automatic authority.
     let req = submit(
@@ -426,7 +464,11 @@ async fn no_change_is_retroactive() {
     // never reaches back.
     let jan = interest::accrue_day(
         &db.pool,
-        AccrualRequest { account_id: account, currency: Currency::Gbp, on_date: date("2026-01-20") },
+        AccrualRequest {
+            account_id: account,
+            currency: Currency::Gbp,
+            on_date: date("2026-01-20"),
+        },
     )
     .await
     .unwrap()
@@ -436,7 +478,11 @@ async fn no_change_is_retroactive() {
     // From March, the new terms govern.
     let mar = interest::accrue_day(
         &db.pool,
-        AccrualRequest { account_id: account, currency: Currency::Gbp, on_date: date("2026-03-05") },
+        AccrualRequest {
+            account_id: account,
+            currency: Currency::Gbp,
+            on_date: date("2026-03-05"),
+        },
     )
     .await
     .unwrap()
@@ -481,7 +527,10 @@ async fn limit_and_disclosure_changes_follow_the_process() {
     assert_eq!(request_status(&db, req).await, "pending");
     change_authority::approve_change(
         &db.pool,
-        &ApproveChangeRequest { request_id: req, approver: "carol".into() },
+        &ApproveChangeRequest {
+            request_id: req,
+            approver: "carol".into(),
+        },
     )
     .await
     .unwrap();
@@ -513,17 +562,19 @@ async fn limit_and_disclosure_changes_follow_the_process() {
     .unwrap();
     change_authority::approve_change(
         &db.pool,
-        &ApproveChangeRequest { request_id: req2, approver: "carol".into() },
+        &ApproveChangeRequest {
+            request_id: req2,
+            approver: "carol".into(),
+        },
     )
     .await
     .unwrap();
     assert_eq!(request_status(&db, req2).await, "applied");
-    let text: String = sqlx::query_scalar(
-        "SELECT text FROM tenant_disclosures WHERE tenant_key = 'epsilon'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let text: String =
+        sqlx::query_scalar("SELECT text FROM tenant_disclosures WHERE tenant_key = 'epsilon'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(text, "Epsilon rates disclosure");
 }
 
@@ -547,40 +598,47 @@ async fn jurisdiction_scope_is_configurable_per_tenant() {
     )
     .await
     .unwrap();
-    change_authority::set_tenant_jurisdiction_scope(&db.pool, "eta", vec!["US".into()], "compliance")
-        .await
-        .unwrap();
+    change_authority::set_tenant_jurisdiction_scope(
+        &db.pool,
+        "eta",
+        vec!["US".into()],
+        "compliance",
+    )
+    .await
+    .unwrap();
 
-    let zeta: serde_json::Value = sqlx::query_scalar(
-        "SELECT jurisdiction_scope FROM tenants WHERE tenant_key = 'zeta'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let zeta: serde_json::Value =
+        sqlx::query_scalar("SELECT jurisdiction_scope FROM tenants WHERE tenant_key = 'zeta'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(zeta, serde_json::json!(["UK", "EEA"]));
-    let eta: serde_json::Value = sqlx::query_scalar(
-        "SELECT jurisdiction_scope FROM tenants WHERE tenant_key = 'eta'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let eta: serde_json::Value =
+        sqlx::query_scalar("SELECT jurisdiction_scope FROM tenants WHERE tenant_key = 'eta'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(eta, serde_json::json!(["US"]));
 
     // Empty until configured — the scope is a tenant's own choice.
-    let theta: serde_json::Value = sqlx::query_scalar(
-        "SELECT jurisdiction_scope FROM tenants WHERE tenant_key = 'theta'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let theta: serde_json::Value =
+        sqlx::query_scalar("SELECT jurisdiction_scope FROM tenants WHERE tenant_key = 'theta'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(theta, serde_json::json!([]));
 
     // Malformed entries are refused; the change is audited.
-    assert!(change_authority::set_tenant_jurisdiction_scope(
-        &db.pool, "zeta", vec!["UK".into(), "   ".into()], "compliance",
-    )
-    .await
-    .is_err());
+    assert!(
+        change_authority::set_tenant_jurisdiction_scope(
+            &db.pool,
+            "zeta",
+            vec!["UK".into(), "   ".into()],
+            "compliance",
+        )
+        .await
+        .is_err()
+    );
     assert!(audit_count(&db, "tenant_jurisdiction_scope_set").await >= 2);
 }
 
@@ -614,14 +672,9 @@ async fn rejection_is_a_recorded_decision_that_applies_nothing() {
     .unwrap();
     assert_eq!(request_status(&db, req).await, "pending");
 
-    change_authority::reject_change(
-        &db.pool,
-        req,
-        "carol",
-        "the rate exceeds the board mandate",
-    )
-    .await
-    .unwrap();
+    change_authority::reject_change(&db.pool, req, "carol", "the rate exceeds the board mandate")
+        .await
+        .unwrap();
     assert_eq!(request_status(&db, req).await, "rejected");
 
     // A rejected change applies nothing — no configuration row exists.
@@ -653,21 +706,19 @@ async fn rejection_is_a_recorded_decision_that_applies_nothing() {
     );
 
     // The request row carries the decision.
-    let decided_by: Option<String> = sqlx::query_scalar(
-        "SELECT decided_by FROM tenant_change_requests WHERE id = $1",
-    )
-    .bind(req)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let decided_by: Option<String> =
+        sqlx::query_scalar("SELECT decided_by FROM tenant_change_requests WHERE id = $1")
+            .bind(req)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(decided_by.as_deref(), Some("carol"));
-    let reject_reason: Option<String> = sqlx::query_scalar(
-        "SELECT reject_reason FROM tenant_change_requests WHERE id = $1",
-    )
-    .bind(req)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let reject_reason: Option<String> =
+        sqlx::query_scalar("SELECT reject_reason FROM tenant_change_requests WHERE id = $1")
+            .bind(req)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(
         reject_reason.as_deref(),
         Some("the rate exceeds the board mandate")

@@ -112,8 +112,14 @@ async fn opening_grants_identifier_and_zero_balances_per_eligible_currency() {
 
     // A zero balance exists in each currency I am eligible to hold.
     assert_eq!(balance_count(&db, opened.account.id).await, 2);
-    assert_eq!(booked(&db, opened.account.id, Currency::Gbp).await, Decimal::ZERO);
-    assert_eq!(booked(&db, opened.account.id, Currency::Eur).await, Decimal::ZERO);
+    assert_eq!(
+        booked(&db, opened.account.id, Currency::Gbp).await,
+        Decimal::ZERO
+    );
+    assert_eq!(
+        booked(&db, opened.account.id, Currency::Eur).await,
+        Decimal::ZERO
+    );
 
     // The account is open and tied to exactly one product (FR-102).
     assert_eq!(opened.account.status.as_str(), "open");
@@ -198,7 +204,10 @@ async fn eligibility_is_closed_by_default() {
     .unwrap_err();
     // A refusal carries a reason a person can act on (FR-806).
     let msg = format!("{err}");
-    assert!(msg.to_lowercase().contains("currenc"), "reason should mention currency: {msg}");
+    assert!(
+        msg.to_lowercase().contains("currenc"),
+        "reason should mention currency: {msg}"
+    );
 }
 
 #[tokio::test]
@@ -230,8 +239,10 @@ async fn funding_in_an_ineligible_currency_is_refused_with_a_reason() {
     .await
     .unwrap_err();
     let msg = format!("{err}").to_lowercase();
-    assert!(msg.contains("usd") || msg.contains("not eligible") || msg.contains("eligib"),
-        "reason should name the problem currency: {msg}");
+    assert!(
+        msg.contains("usd") || msg.contains("not eligible") || msg.contains("eligib"),
+        "reason should name the problem currency: {msg}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +324,12 @@ async fn legal_and_beneficial_ownership_are_recorded_separately() {
     .await
     .unwrap()
     .iter()
-    .map(|r| (r.try_get::<Uuid, _>("party_id").unwrap(), r.try_get::<String, _>("role").unwrap()))
+    .map(|r| {
+        (
+            r.try_get::<Uuid, _>("party_id").unwrap(),
+            r.try_get::<String, _>("role").unwrap(),
+        )
+    })
     .collect();
 
     assert!(owners.contains(&(me, "legal_owner".to_string())));
@@ -360,6 +376,12 @@ async fn opening_is_recorded_in_the_audit_trail() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(entry.try_get::<String, _>("actor").unwrap(), "branch-agent-42");
-    assert_eq!(entry.try_get::<String, _>("action").unwrap(), "account_opened");
+    assert_eq!(
+        entry.try_get::<String, _>("actor").unwrap(),
+        "branch-agent-42"
+    );
+    assert_eq!(
+        entry.try_get::<String, _>("action").unwrap(),
+        "account_opened"
+    );
 }

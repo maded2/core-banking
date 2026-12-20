@@ -32,8 +32,8 @@ use corebank_backend::service::limits::{self, LimitScope, SetLimitRequest};
 use corebank_backend::service::payments::{self, AddBeneficiaryRequest, SubmitPaymentRequest};
 use corebank_backend::service::transfers::{self, TransferRequest};
 use rust_decimal::Decimal;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
 fn d(s: &str) -> Decimal {
@@ -85,10 +85,11 @@ async fn seed_tenant_product(db: &TestDb, tenant: &str, code: &str, currencies: 
 
 async fn seed_payment_config(db: &TestDb) {
     sqlx::query(
-        "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
+        "INSERT INTO payment_configs (tenant_key, currency, vendor_cut_off, scheme_cut_off, \
          funding_cut_off, instant_available, value_date_lag_days, \
          fee_vendor, fee_correspondent, fee_scheme) \
-         VALUES ('GBP', '10:00', '16:00', '12:00', false, 1, 0.00, 0.00, 0.00)",
+         SELECT tenant_key, 'GBP', '10:00', '16:00', '12:00', false, 1, 0.00, 0.00, 0.00 \
+         FROM tenants",
     )
     .execute(&db.pool)
     .await
@@ -130,7 +131,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn beneficiary(db: &TestDb, account: Uuid) -> Uuid {
@@ -330,31 +333,28 @@ async fn concurrent_transfers_cannot_breach_the_daily_limit() {
     set_daily_out(&db, owner, "200.00", "platform").await;
 
     let ready = Arc::new(AtomicUsize::new(0));
-    let spawn_xfer = |pool: sqlx::PgPool,
-                      from: Uuid,
-                      to: Uuid,
-                      key: &'static str,
-                      ready: Arc<AtomicUsize>| {
-        tokio::spawn(async move {
-            ready.fetch_add(1, Ordering::SeqCst);
-            while ready.load(Ordering::SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
-            transfers::transfer(
-                &pool,
-                TransferRequest {
-                    from_account: from,
-                    to_account: to,
-                    money: gbp("150.00"),
-                    reference: None,
-                    idempotency_key: key.into(),
-                    value_date: today(),
-                    actor: "customer".into(),
-                },
-            )
-            .await
-        })
-    };
+    let spawn_xfer =
+        |pool: sqlx::PgPool, from: Uuid, to: Uuid, key: &'static str, ready: Arc<AtomicUsize>| {
+            tokio::spawn(async move {
+                ready.fetch_add(1, Ordering::SeqCst);
+                while ready.load(Ordering::SeqCst) < 2 {
+                    tokio::task::yield_now().await;
+                }
+                transfers::transfer(
+                    &pool,
+                    TransferRequest {
+                        from_account: from,
+                        to_account: to,
+                        money: gbp("150.00"),
+                        reference: None,
+                        idempotency_key: key.into(),
+                        value_date: today(),
+                        actor: "customer".into(),
+                    },
+                )
+                .await
+            })
+        };
     let (v1, v2) = tokio::join!(
         spawn_xfer(db.pool.clone(), a1, b1, "xfer-race-1", ready.clone()),
         spawn_xfer(db.pool.clone(), a2, b2, "xfer-race-2", ready.clone()),

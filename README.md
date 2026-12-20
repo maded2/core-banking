@@ -119,13 +119,10 @@ outboxing.
 
 | Metric | Value |
 |---|---|
-| Tests | **319** (316 integration + 3 unit) across **53 suites** |
-| Mocks | **Zero** — every test executes real SQL against real PostgreSQL and triggers |
-| Test-to-code ratio | **> 1.5 : 1** (~25.9k lines of tests vs ~15.9k lines of Rust) |
-| Line coverage | **93.66%** overall (~94.4% over the 23 domain-service modules) |
-| Lints | `clippy`: **0 warnings** |
-| Schema | 57 tables (~1.4k lines SQL), append-only triggers on 15 tables |
-| Commits | 65 — one per story plus baseline, scaffold, harness, docs and Part 2 remediation |
+| Tests | **373** (across **61 suites**, including P0–P2 hardening and P4 HTTP/worker suites) |
+| Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
+| Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
+| Schema & Migrations | 57 tables via `sqlx::migrate!` (`backend/migrations/0001..0003`), append-only triggers on 15 tables |
 
 ---
 
@@ -135,10 +132,10 @@ outboxing.
 |---|---|
 | Language | Rust (edition 2024) |
 | Data | PostgreSQL via `sqlx` (tokio runtime); single canonical schema; UUIDv7 keys; JSONB config |
-| Async | Tokio multi-thread runtime; pure async domain-service APIs over a connection pool |
-| Core design | Library-first customer sub-ledger: 23 service modules, guard-then-act consistency, per-module audit helpers |
-| Errors | Closed domain error enum; every refusal carries an actionable reason |
-| Dev environment | Docker Compose (Pulsar 3.3.6 staged), emulated RDS PostgreSQL, `localemu` for EKS/RDS; Makefile for common tasks |
+| Async | Tokio multi-thread runtime; `axum` `/v1` HTTP API + async domain-service APIs + advisory-locked workers |
+| Core design | Customer sub-ledger: 23 service modules, `api` (`/v1`, `/metrics`, HMAC/step-up auth, RFC 9457, 30s timeout, 1 MiB limit), `workers` (Pulsar relay & scheduler) |
+| Errors | Closed domain error enum mapped to RFC 9457 Problem Details on HTTP; every refusal carries an actionable reason |
+| Dev environment | Docker Compose (`postgres:16` + Pulsar 3.3.6), optional `localemu` for EKS/RDS, GitHub Actions CI, Makefile |
 
 The domain core is deliberately scoped as the **customer sub-ledger**. Double-entry
 General Ledger postings (nostro, suspense, interest expense, tax withholding, fee income,
@@ -153,15 +150,16 @@ Prerequisites: Rust toolchain, Docker, and `localemu` (for the emulated RDS inst
 EKS environment).
 
 ```bash
-make emu-start   # start emulated EKS + real-engine RDS PostgreSQL
-make up          # start staged Pulsar (and compose services)
-make test        # cargo test against PostgreSQL (319 tests)
+make up          # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
+make test        # cargo test against PostgreSQL (373 tests)
+make check       # cargo fmt --check + cargo clippy -- -D warnings
 make build       # cargo build
-make psql        # open psql into the emulated RDS instance
+make run         # start the HTTP server + periodic scheduler (+ optional outbox relay)
+make psql        # open psql into local PostgreSQL
 ```
 
-Set `DATABASE_URL` if you use an external PostgreSQL instance, and apply
-`backend/schema.sql` (the test harness manages per-test schemas automatically).
+Set `DATABASE_URL` if you use an external PostgreSQL instance, and run
+`make migrate` (or let `main` / the test harness apply `backend/migrations/` automatically).
 
 ---
 
@@ -185,15 +183,17 @@ Set `DATABASE_URL` if you use an external PostgreSQL instance, and apply
 
 ## Status & what's next
 
-**Delivered today:** the customer sub-ledger domain core with full test coverage against
-real PostgreSQL, the canonical schema, the decision record, and the requirements baseline.
+**Delivered today:** the customer sub-ledger domain core, versioned `/v1` HTTP API
+(`axum` with tenant isolation, optional `AUTH_HMAC_SECRET` signature verification,
+step-up enforcement, `/metrics`, and RFC 9457 Problem Details),
+Pulsar WebSocket outbox relay + advisory-locked periodic workers, `sqlx::migrate!`
+migrations, and full test coverage against real PostgreSQL.
 All blocking questions are closed; 26 non-blocking questions remain documented with the
 choice made — policy-gated regimes (reimbursement, jurisdiction composition, legal PSP)
 ship inert by configuration until policy sign-off.
 
 **Next, deliberately staged:**
-- **HTTP API & authentication layer** (`TR-02`, `TR-12`) — expose the tested domain core as a versioned, authenticated API with step-up authorisation.
-- **Pulsar relay & downstream General Ledger** (`DR-21`, `DR-22`, `TR-06`/`TR-08`/`TR-09`) — wire the deployment-layer Pulsar relay to the delivered outbox seam; the GL consumer posts double-entry counterpart legs and performs nostro reconciliation (`FR-423`).
+- **Downstream General Ledger consumer** (`DR-21`, `DR-22`, `TR-06`/`TR-08`/`TR-09`) — consume the Pulsar `ledger-events` topic to post double-entry counterpart legs and perform nostro reconciliation (`FR-423`).
 - **Tenant scale & sharding** (`DR-20`, `TR-15`) — horizontal scaling and shard-wide tenant keys, pending confirmation of the provisional sharding decision.
 - **Operational verifications** — scheme access per currency (`A-09`), offshore CNH clearing (`A-16`), and a funding partner per currency (`A-17`), each of which could remove a currency rather than change a requirement.
 

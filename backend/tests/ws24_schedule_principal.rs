@@ -96,7 +96,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn beneficiary(db: &TestDb, account: Uuid) -> Uuid {
@@ -186,7 +188,10 @@ async fn schedules_run_under_their_authorising_principal() {
     )
     .await;
     let err = bad.expect_err("a principal with no mandate cannot create the schedule (FR-104)");
-    assert!(err.to_string().contains("FR-104"), "the refusal names the rule: {err}");
+    assert!(
+        err.to_string().contains("FR-104"),
+        "the refusal names the rule: {err}"
+    );
 
     // Execution attributes to the stored principal — the sweep completes
     // and the payment is submitted under the mandate holder's authority.
@@ -195,11 +200,10 @@ async fn schedules_run_under_their_authorising_principal() {
         .expect("the schedule runs under its authorising principal");
     assert_eq!(report.schedules_due, 1);
     assert_eq!(report.payments_submitted, 1);
-    let outcome: String = sqlx::query_scalar(
-        "SELECT outcome FROM schedule_runs WHERE run_date = date('2026-01-15')",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let outcome: String =
+        sqlx::query_scalar("SELECT outcome FROM schedule_runs WHERE run_date = date('2026-01-15')")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(outcome, "submitted");
 }

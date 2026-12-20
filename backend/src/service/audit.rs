@@ -43,8 +43,14 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
     let base = "SELECT occurred_at, actor, action, entity_type, entity_id, detail, reason \
                 FROM audit_log \
                 WHERE ((entity_type = 'account' AND entity_id = $1) \
+                   OR (account_id = $1::uuid) \
                    OR (entity_type = 'movement' AND entity_id IN \
-                       (SELECT id::text FROM movements WHERE account_id = $1::uuid)))";
+                       (SELECT id::text FROM movements WHERE account_id = $1::uuid)) \
+                   OR (entity_type = 'payment' AND entity_id IN \
+                       (SELECT id::text FROM payments WHERE account_id = $1::uuid)) \
+                   OR (entity_type = 'dispute' AND entity_id IN \
+                       (SELECT id::text FROM disputes WHERE account_id = $1::uuid)) \
+                   OR (detail->>'account_id' = $1))";
     let mut sql = base.to_string();
     let mut next = 2;
     if req.from.is_some() {
@@ -54,6 +60,8 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
     if req.to.is_some() {
         sql.push_str(&format!(" AND occurred_at::date <= ${next}"));
     }
+
+    sql.push_str(" ORDER BY occurred_at ASC, id ASC");
 
     // Binds are positional: $1 account, then from, then to.
     let mut q = sqlx::query(&sql).bind(req.account_id.to_string());

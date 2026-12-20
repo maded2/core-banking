@@ -82,7 +82,13 @@ async fn set_setting(db: &TestDb, key: &str, value: serde_json::Value) {
 
 /// Insert a movement directly — item 1's terminal-state guard makes
 /// UPDATE-based staging impossible, and the scan reads movements only.
-async fn insert_movement(db: &TestDb, account: Uuid, channel: Option<&str>, status: &str, on: &str) {
+async fn insert_movement(
+    db: &TestDb,
+    account: Uuid,
+    channel: Option<&str>,
+    status: &str,
+    on: &str,
+) {
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, initiated_by) \
@@ -186,20 +192,18 @@ async fn suspended_credits_reverify_eligibility_before_applying() {
     );
 
     // The entry stays held — nothing was applied, nothing landed.
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM suspense WHERE id = $1")
-            .bind(sid)
+    let status: String = sqlx::query_scalar("SELECT status FROM suspense WHERE id = $1")
+        .bind(sid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "held");
+    let movements: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM movements WHERE account_id = $1")
+            .bind(a)
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(status, "held");
-    let movements: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM movements WHERE account_id = $1",
-    )
-    .bind(a)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
     assert_eq!(movements, 0, "the refused application moved nothing");
 }
 
@@ -301,19 +305,16 @@ async fn resolving_a_dispute_records_late_deadlines_as_breached() {
     // Raised ten days ago: the investigation deadline (due +5) fell five
     // days ago; the reimbursement deadline (due +30) is still ahead.
     let on = today() - chrono::Duration::days(10);
-    insert_movement(
-        &db,
-        a,
-        Some("opening"),
-        "cleared",
-        &on.format("%Y-%m-%d").to_string(),
+    let movement = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO movements (id, account_id, currency, amount, direction, \
+         value_date, booking_date, status, channel, initiated_by) \
+         VALUES ($1, $2, 'GBP', '100.00', 'debit', $3, $3, 'cleared', 'transfer', 'test')",
     )
-    .await;
-    let movement: Uuid = sqlx::query_scalar(
-        "SELECT id FROM movements WHERE account_id = $1 AND channel = 'opening'",
-    )
+    .bind(movement)
     .bind(a)
-    .fetch_one(&db.pool)
+    .bind(on)
+    .execute(&db.pool)
     .await
     .unwrap();
     let dispute = disputes::raise_dispute(
@@ -466,12 +467,18 @@ async fn releasing_a_hold_finalises_the_completion_it_deferred() {
     )
     .await
     .unwrap();
-    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id)
+        .await
+        .unwrap();
     assert_eq!(status.state, "pending", "the hold defers the completion");
 
     // Releasing the hold finalises what the scheme already reported.
-    fraud::release_hold(&db.pool, hold, "fraud-ops").await.unwrap();
-    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    fraud::release_hold(&db.pool, hold, "fraud-ops")
+        .await
+        .unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id)
+        .await
+        .unwrap();
     assert_eq!(
         status.state, "completed",
         "the deferred completion finalises on release"
@@ -483,12 +490,11 @@ async fn releasing_a_hold_finalises_the_completion_it_deferred() {
     );
 
     // TR-22 capture: the reservation became the real debit.
-    let reservation: String =
-        sqlx::query_scalar("SELECT status FROM movements WHERE id = $1")
-            .bind(sub.reservation_movement_id)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let reservation: String = sqlx::query_scalar("SELECT status FROM movements WHERE id = $1")
+        .bind(sub.reservation_movement_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(
         reservation, "cleared",
         "the reservation is captured at finalisation"

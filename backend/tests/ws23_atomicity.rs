@@ -32,8 +32,8 @@ use corebank_backend::service::disputes::{
 };
 use corebank_backend::service::fraud::{self, NewHold};
 use rust_decimal::Decimal;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
 fn d(s: &str) -> Decimal {
@@ -102,16 +102,37 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
-/// The account's opening movement — the movement a dispute is raised on.
+/// The account's opening movement — used as an anchor for non-dispute tests.
 async fn opening_movement(db: &TestDb, account: Uuid) -> Uuid {
     sqlx::query_scalar("SELECT id FROM movements WHERE account_id = $1 AND channel = 'opening'")
         .bind(account)
         .fetch_one(&db.pool)
         .await
         .unwrap()
+}
+
+/// Create a fresh cleared debit movement on `from` (FR-905 disputes target debits).
+async fn debit_movement(db: &TestDb, from: Uuid, to: Uuid, amount: &str) -> Uuid {
+    corebank_backend::service::transfers::transfer(
+        &db.pool,
+        corebank_backend::service::transfers::TransferRequest {
+            from_account: from,
+            to_account: to,
+            money: Money::new(d(amount), Currency::Gbp).unwrap(),
+            reference: None,
+            idempotency_key: Uuid::now_v7().to_string(),
+            value_date: today(),
+            actor: "customer".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .debit_movement_id
 }
 
 // ---------------------------------------------------------------------------
@@ -128,10 +149,11 @@ async fn concurrent_provisional_credits_cannot_breach_the_disputed_cap() {
     let db = TestDb::new().await;
     seed_product(&db, "CURRENT", &["GBP"]).await;
     let a = open_acct(&db, "CURRENT").await;
-    fund(&db, a, Currency::Gbp, "100.00").await;
-    let movement = opening_movement(&db, a).await;
+    let b = open_acct(&db, "CURRENT").await;
+    fund(&db, a, Currency::Gbp, "500.00").await;
 
     for round in 1..=3 {
+        let movement = debit_movement(&db, a, b, "100.00").await;
         let dispute = disputes::raise_dispute(
             &db.pool,
             RaiseDisputeRequest {
@@ -294,10 +316,11 @@ async fn concurrent_dispute_resolutions_record_one_outcome() {
     let db = TestDb::new().await;
     seed_product(&db, "CURRENT", &["GBP"]).await;
     let a = open_acct(&db, "CURRENT").await;
-    fund(&db, a, Currency::Gbp, "100.00").await;
-    let movement = opening_movement(&db, a).await;
+    let b = open_acct(&db, "CURRENT").await;
+    fund(&db, a, Currency::Gbp, "500.00").await;
 
     for round in 1..=3 {
+        let movement = debit_movement(&db, a, b, "100.00").await;
         let dispute = disputes::raise_dispute(
             &db.pool,
             RaiseDisputeRequest {
@@ -349,7 +372,10 @@ async fn concurrent_dispute_resolutions_record_one_outcome() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-        assert_eq!(outcomes, 1, "round {round}: exactly one outcome is recorded");
+        assert_eq!(
+            outcomes, 1,
+            "round {round}: exactly one outcome is recorded"
+        );
     }
 }
 

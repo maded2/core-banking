@@ -106,7 +106,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str, on: &str)
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     m.id
 }
 
@@ -124,7 +126,9 @@ async fn booked_ccy(db: &TestDb, account: Uuid, ccy: Currency) -> Decimal {
 }
 
 async fn sweep(db: &TestDb, on: &str) -> fees::FeeSweepResult {
-    fees::run_fee_sweep(&db.pool, date(on), "fee-engine").await.unwrap()
+    fees::run_fee_sweep(&db.pool, date(on), "fee-engine")
+        .await
+        .unwrap()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -232,8 +236,28 @@ async fn periodic_fees_are_configurable_per_currency() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
     seed_product(&db, "CURRENT", &["GBP"]).await;
-    policy(&db, "SAVINGS", "GBP", "GBP", FeeKind::Periodic, "5.00", "Monthly GBP account fee", "2026-01-01").await;
-    policy(&db, "SAVINGS", "EUR", "EUR", FeeKind::Periodic, "3.00", "Monthly EUR account fee", "2026-01-01").await;
+    policy(
+        &db,
+        "SAVINGS",
+        "GBP",
+        "GBP",
+        FeeKind::Periodic,
+        "5.00",
+        "Monthly GBP account fee",
+        "2026-01-01",
+    )
+    .await;
+    policy(
+        &db,
+        "SAVINGS",
+        "EUR",
+        "EUR",
+        FeeKind::Periodic,
+        "3.00",
+        "Monthly EUR account fee",
+        "2026-01-01",
+    )
+    .await;
 
     let a = open_acct(&db, "SAVINGS").await;
     let c = open_acct(&db, "CURRENT").await;
@@ -244,26 +268,41 @@ async fn periodic_fees_are_configurable_per_currency() {
     // January sweep: both currency fees charge; the unpoliced product does not.
     let r = sweep(&db, "2026-01-31").await;
     assert_eq!(r.charged.len(), 2);
-    let gbp = r.charged.iter().find(|f| f.charge_currency == Currency::Gbp).unwrap();
+    let gbp = r
+        .charged
+        .iter()
+        .find(|f| f.charge_currency == Currency::Gbp)
+        .unwrap();
     assert_eq!(gbp.amount_settled, d("5.00"));
     assert_eq!(gbp.settlement_currency, Currency::Gbp);
-    let eur = r.charged.iter().find(|f| f.charge_currency == Currency::Eur).unwrap();
+    let eur = r
+        .charged
+        .iter()
+        .find(|f| f.charge_currency == Currency::Eur)
+        .unwrap();
     assert_eq!(eur.amount_settled, d("3.00"));
     assert_eq!(booked_ccy(&db, a, Currency::Gbp).await, d("495.00"));
     assert_eq!(booked_ccy(&db, a, Currency::Eur).await, d("297.00"));
     assert_eq!(booked_ccy(&db, c, Currency::Gbp).await, d("500.00"));
 
     // The fee movement is identified: channel, disclosure text, initiator.
-    let row = sqlx::query(
-        "SELECT channel, reason, initiated_by, direction FROM movements WHERE id = $1",
-    )
-    .bind(gbp.movement_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let row =
+        sqlx::query("SELECT channel, reason, initiated_by, direction FROM movements WHERE id = $1")
+            .bind(gbp.movement_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(row.try_get::<String, _>("channel").unwrap(), "fee");
-    assert_eq!(row.try_get::<String, _>("reason").unwrap(), "Monthly GBP account fee");
-    assert_eq!(row.try_get::<Option<String>, _>("initiated_by").unwrap().as_deref(), Some("fee-engine"));
+    assert_eq!(
+        row.try_get::<String, _>("reason").unwrap(),
+        "Monthly GBP account fee"
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("initiated_by")
+            .unwrap()
+            .as_deref(),
+        Some("fee-engine")
+    );
     assert_eq!(row.try_get::<String, _>("direction").unwrap(), "debit");
 
     // February: the monthly rail charges again...
@@ -319,8 +358,22 @@ async fn conditional_and_dormancy_fees() {
     assert_eq!(booked_ccy(&db, high, Currency::Gbp).await, d("500.00"));
 
     // US-702's disclosed dormant fee: charged by this engine.
-    lifecycle::set_dormancy_setting(&db.pool, "trigger_inactive_months", serde_json::json!(3), "policy-team").await.unwrap();
-    lifecycle::set_dormancy_setting(&db.pool, "notice_period_days", serde_json::json!(30), "policy-team").await.unwrap();
+    lifecycle::set_dormancy_setting(
+        &db.pool,
+        "trigger_inactive_months",
+        serde_json::json!(3),
+        "policy-team",
+    )
+    .await
+    .unwrap();
+    lifecycle::set_dormancy_setting(
+        &db.pool,
+        "notice_period_days",
+        serde_json::json!(30),
+        "policy-team",
+    )
+    .await
+    .unwrap();
     lifecycle::set_dormancy_setting(
         &db.pool,
         "dormant_fee",
@@ -329,8 +382,12 @@ async fn conditional_and_dormancy_fees() {
     )
     .await
     .unwrap();
-    lifecycle::scan_dormancy(&db.pool, date("2026-04-03"), "system").await.unwrap();
-    lifecycle::scan_dormancy(&db.pool, date("2026-05-04"), "system").await.unwrap();
+    lifecycle::scan_dormancy(&db.pool, date("2026-04-03"), "system")
+        .await
+        .unwrap();
+    lifecycle::scan_dormancy(&db.pool, date("2026-05-04"), "system")
+        .await
+        .unwrap();
     let sleeping_status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
         .bind(sleeping)
         .fetch_one(&db.pool)
@@ -348,7 +405,11 @@ async fn conditional_and_dormancy_fees() {
     assert_eq!(booked_ccy(&db, sleeping, Currency::Gbp).await, d("195.00"));
     // A sweep in the same month charges the dormancy fee once.
     let r = sweep(&db, "2026-05-20").await;
-    assert!(r.charged.iter().all(|f| f.account_id != sleeping || f.kind != "dormancy"));
+    assert!(
+        r.charged
+            .iter()
+            .all(|f| f.account_id != sleeping || f.kind != "dormancy")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -372,28 +433,43 @@ async fn fee_in_unheld_currency_has_a_defined_outcome() {
     .unwrap();
     let a = open_acct(&db, "MULTI").await;
     fund(&db, a, Currency::Gbp, "100.00", "2026-01-01").await;
-    event_policy(&db, "MULTI", "EUR", "EUR", "account_maintenance", "10.00", "Account maintenance fee", "2026-01-01").await;
+    event_policy(
+        &db,
+        "MULTI",
+        "EUR",
+        "EUR",
+        "account_maintenance",
+        "10.00",
+        "Account maintenance fee",
+        "2026-01-01",
+    )
+    .await;
 
     // The product does not offer EUR yet: the fee is skipped with a
     // reason, never forced into another balance.
-    let out = charge_event(&db, a, "account_maintenance", "2026-01-15").await.unwrap();
+    let out = charge_event(&db, a, "account_maintenance", "2026-01-15")
+        .await
+        .unwrap();
     assert!(out.is_none());
     assert_eq!(booked_ccy(&db, a, Currency::Eur).await, Decimal::ZERO);
-    let audited: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'fee_skipped'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'fee_skipped'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(audited >= 1);
 
     // The product gains EUR: the defined outcome is the recorded, notified
     // auto-creation (DR-04/FR-201c), and the fee debits it.
-    sqlx::query("UPDATE products SET eligible_currencies = ARRAY['GBP','EUR'] WHERE code = 'MULTI'")
-        .execute(&db.pool)
+    sqlx::query(
+        "UPDATE products SET eligible_currencies = ARRAY['GBP','EUR'] WHERE code = 'MULTI'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let out = charge_event(&db, a, "account_maintenance", "2026-01-15")
         .await
         .unwrap();
-    let out = charge_event(&db, a, "account_maintenance", "2026-01-15").await.unwrap();
     let charged = out.expect("the fee now charges");
     assert!(charged.balance_created);
     assert_eq!(charged.amount_settled, d("10.00"));
@@ -406,16 +482,20 @@ async fn fee_in_unheld_currency_has_a_defined_outcome() {
     .await
     .unwrap();
     assert_eq!(origin, "auto_created");
-    let audited: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'balance_auto_created'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'balance_auto_created'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(audited >= 1);
 
     // An undeclared event is free — fee income never arrives as a surprise.
-    assert!(charge_event(&db, a, "unknown_event", "2026-01-20").await.unwrap().is_none());
+    assert!(
+        charge_event(&db, a, "unknown_event", "2026-01-20")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -428,8 +508,28 @@ async fn settlement_currency_conversion() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
     seed_product(&db, "XTRA", &["EUR", "GBP"]).await;
-    policy(&db, "SAVINGS", "EUR", "GBP", FeeKind::Periodic, "10.00", "EUR fee settled in GBP", "2026-01-01").await;
-    policy(&db, "XTRA", "EUR", "USD", FeeKind::Periodic, "10.00", "XTRA fee settled in USD", "2026-01-01").await;
+    policy(
+        &db,
+        "SAVINGS",
+        "EUR",
+        "GBP",
+        FeeKind::Periodic,
+        "10.00",
+        "EUR fee settled in GBP",
+        "2026-01-01",
+    )
+    .await;
+    policy(
+        &db,
+        "XTRA",
+        "EUR",
+        "USD",
+        FeeKind::Periodic,
+        "10.00",
+        "XTRA fee settled in USD",
+        "2026-01-01",
+    )
+    .await;
     sqlx::query("INSERT INTO fx_rates (from_ccy, to_ccy, rate) VALUES ('EUR', 'GBP', 0.9)")
         .execute(&db.pool)
         .await
@@ -472,7 +572,17 @@ async fn settlement_currency_conversion() {
 async fn waivers_are_auditable_operations() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
-    policy(&db, "SAVINGS", "GBP", "GBP", FeeKind::Periodic, "5.00", "Monthly GBP account fee", "2026-01-01").await;
+    policy(
+        &db,
+        "SAVINGS",
+        "GBP",
+        "GBP",
+        FeeKind::Periodic,
+        "5.00",
+        "Monthly GBP account fee",
+        "2026-01-01",
+    )
+    .await;
     let a = open_acct(&db, "SAVINGS").await;
     let deposit = fund(&db, a, Currency::Gbp, "500.00", "2026-01-01").await;
 
@@ -495,19 +605,31 @@ async fn waivers_are_auditable_operations() {
     assert_eq!(row.try_get::<Decimal, _>("amount").unwrap(), d("5.00"));
     let counterpart: Uuid = row.try_get("counterpart_movement_id").unwrap();
     assert_eq!(counterpart, fee);
-    assert_eq!(row.try_get::<Option<String>, _>("initiated_by").unwrap().as_deref(), Some("ops"));
-    assert!(row.try_get::<String, _>("reason").unwrap().contains("goodwill"));
-    let waived: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'fee_waived'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        row.try_get::<Option<String>, _>("initiated_by")
+            .unwrap()
+            .as_deref(),
+        Some("ops")
+    );
+    assert!(
+        row.try_get::<String, _>("reason")
+            .unwrap()
+            .contains("goodwill")
+    );
+    let waived: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'fee_waived'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(waived >= 1);
 
     // A fee is waived once; a non-fee movement is not waivable.
     assert!(waive(&db, fee, "again", "2026-02-02").await.is_err());
-    assert!(waive(&db, deposit, "not a fee", "2026-02-02").await.is_err());
+    assert!(
+        waive(&db, deposit, "not a fee", "2026-02-02")
+            .await
+            .is_err()
+    );
     assert_eq!(booked_ccy(&db, a, Currency::Gbp).await, d("500.00"));
 }
 
@@ -521,8 +643,28 @@ async fn waivers_are_auditable_operations() {
 async fn disclosure_text_versions_with_the_product() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
-    policy(&db, "SAVINGS", "GBP", "GBP", FeeKind::Periodic, "5.00", "Monthly GBP account fee v1", "2026-01-01").await;
-    policy(&db, "SAVINGS", "GBP", "GBP", FeeKind::Periodic, "7.00", "Monthly GBP account fee v2", "2026-02-01").await;
+    policy(
+        &db,
+        "SAVINGS",
+        "GBP",
+        "GBP",
+        FeeKind::Periodic,
+        "5.00",
+        "Monthly GBP account fee v1",
+        "2026-01-01",
+    )
+    .await;
+    policy(
+        &db,
+        "SAVINGS",
+        "GBP",
+        "GBP",
+        FeeKind::Periodic,
+        "7.00",
+        "Monthly GBP account fee v2",
+        "2026-02-01",
+    )
+    .await;
     let a = open_acct(&db, "SAVINGS").await;
     fund(&db, a, Currency::Gbp, "500.00", "2026-01-01").await;
 
@@ -533,7 +675,10 @@ async fn disclosure_text_versions_with_the_product() {
         .await
         .unwrap();
     assert_eq!(jan.try_get::<Decimal, _>("amount").unwrap(), d("5.00"));
-    assert_eq!(jan.try_get::<String, _>("reason").unwrap(), "Monthly GBP account fee v1");
+    assert_eq!(
+        jan.try_get::<String, _>("reason").unwrap(),
+        "Monthly GBP account fee v1"
+    );
 
     let r = sweep(&db, "2026-02-28").await;
     let feb = sqlx::query("SELECT amount, reason FROM movements WHERE id = $1")
@@ -542,18 +687,22 @@ async fn disclosure_text_versions_with_the_product() {
         .await
         .unwrap();
     assert_eq!(feb.try_get::<Decimal, _>("amount").unwrap(), d("7.00"));
-    assert_eq!(feb.try_get::<String, _>("reason").unwrap(), "Monthly GBP account fee v2");
+    assert_eq!(
+        feb.try_get::<String, _>("reason").unwrap(),
+        "Monthly GBP account fee v2"
+    );
 
     // The policy history is append-only — a version is never edited.
-    assert!(sqlx::query("UPDATE fee_policies SET amount = 99")
-        .execute(&db.pool)
-        .await
-        .is_err());
-    let policies_set: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'fee_policy_set'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    assert!(
+        sqlx::query("UPDATE fee_policies SET amount = 99")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+    let policies_set: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'fee_policy_set'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(policies_set >= 2);
 }

@@ -17,13 +17,13 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::model::{Direction, Movement, MovementStatus};
+use crate::money::{Currency, Money};
 use crate::service::authority;
 use crate::service::balance;
 use crate::service::fraud;
 use crate::service::outbox;
 use crate::service::tenancy;
-use crate::model::{Direction, Movement, MovementStatus};
-use crate::money::{Currency, Money};
 
 pub struct DepositRequest {
     pub account_id: Uuid,
@@ -94,6 +94,15 @@ pub(crate) const MOVEMENT_COLS: &str = "id, account_id, currency, amount, direct
 /// Record a deposit. A fresh deposit is `received`: it counts toward the
 /// booked balance but is not available until cleared (FR-302).
 pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
+    deposit_with_reference(pool, req, None).await
+}
+
+#[tracing::instrument(skip(pool, req, reference), fields(account_id = %req.account_id, idempotency_key = %req.idempotency_key))]
+pub(crate) async fn deposit_with_reference(
+    pool: &PgPool,
+    req: DepositRequest,
+    reference: Option<&str>,
+) -> Result<Movement> {
     // FR-307: refusals carry a plain-language reason. A closed (or
     // non-open) account accepts nothing.
     let row = sqlx::query(
@@ -112,18 +121,18 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     // FR-411 / TR-14: a replayed deposit returns the original movement —
     // money that has moved never moves twice, and the replay never
     // re-asks the lifecycle (the command is past irrevocability).
-    if let Some(stored) =
-        tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
-    {
-        let movement_id: Uuid = stored["movement_id"]
-            .as_str()
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| Error::validation("stored deposit result is malformed"))?;
-        let row = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
-            .bind(movement_id)
-            .fetch_one(pool)
-            .await?;
-        return fetch_movement(&row);
+    let request_hash = format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        req.account_id,
+        req.money.currency.code(),
+        req.money.amount.normalize(),
+        req.channel,
+        req.value_date,
+        req.booking_date,
+        reference.unwrap_or("")
+    );
+    if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await? {
+        return replay_deposit(pool, &stored, &req, &request_hash).await;
     }
 
     // FR-107: the lifecycle matrix decides — a dormant account still
@@ -144,11 +153,40 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     let movement_id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
 
+    // TR-14: concurrent duplicates serialise here; the loser replays.
+    tenancy::lock_idempotency_key(&mut *tx, &tenant, &req.idempotency_key).await?;
+    if let Some(stored) = tenancy::operation_result(&mut *tx, &tenant, &req.idempotency_key).await?
+    {
+        drop(tx);
+        return replay_deposit(pool, &stored, &req, &request_hash).await;
+    }
+
+    // Re-check account lifecycle under FOR SHARE and ensure balances row exists.
+    let acct_status: String =
+        sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1 FOR SHARE")
+            .bind(req.account_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
+    authority::check_lifecycle(&acct_status, authority::Operation::Inbound, "account")?;
+
+    sqlx::query(
+        "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
+         VALUES ($1, $2, 'auto_created', $3, $4) \
+         ON CONFLICT (account_id, currency) DO NOTHING",
+    )
+    .bind(req.account_id)
+    .bind(req.money.currency.code())
+    .bind(req.value_date)
+    .bind(crate::service::accounts::market_marker(req.money.currency))
+    .execute(&mut *tx)
+    .await?;
+
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, channel, counterparty, status, \
-         source_of_funds, initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $6, $7, $8, 'received', $9, $10)",
+         source_of_funds, reference, initiated_by) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $6, $7, $8, 'received', $9, $10, $11)",
     )
     .bind(movement_id)
     .bind(req.account_id)
@@ -159,6 +197,7 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
     .bind(&req.channel)
     .bind(&req.counterparty)
     .bind(&req.source_of_funds)
+    .bind(reference)
     .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
@@ -201,27 +240,85 @@ pub async fn deposit(pool: &PgPool, req: DepositRequest) -> Result<Movement> {
         &tenant,
         &req.idempotency_key,
         "deposit",
-        serde_json::json!({ "movement_id": movement_id.to_string() }),
+        serde_json::json!({
+            "movement_id": movement_id.to_string(),
+            "account_id": req.account_id.to_string(),
+            "request_hash": request_hash,
+        }),
     )
     .await?;
 
     tx.commit().await?;
 
-    let row = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
-        .bind(movement_id)
-        .fetch_one(pool)
-        .await?;
+    let row = sqlx::query(&format!(
+        "SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"
+    ))
+    .bind(movement_id)
+    .fetch_one(pool)
+    .await?;
+    fetch_movement(&row)
+}
+
+/// TR-14: a replay returns the original movement only when it is the same
+/// command — same account and same payload. A key reused for anything else
+/// is refused, never answered with someone else's movement.
+async fn replay_deposit(
+    pool: &PgPool,
+    stored: &serde_json::Value,
+    req: &DepositRequest,
+    request_hash: &str,
+) -> Result<Movement> {
+    if let Some(acct) = stored["account_id"].as_str()
+        && acct != req.account_id.to_string()
+    {
+        return Err(Error::refused(
+            "this idempotency key was used for a different account (TR-14)",
+        ));
+    }
+    if let Some(h) = stored["request_hash"].as_str()
+        && h != request_hash
+    {
+        return Err(Error::refused(
+            "this idempotency key was used with a different request payload (TR-14)",
+        ));
+    }
+    let movement_id: Uuid = stored["movement_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| Error::validation("stored deposit result is malformed"))?;
+    let row = sqlx::query(&format!(
+        "SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"
+    ))
+    .bind(movement_id)
+    .fetch_one(pool)
+    .await?;
     fetch_movement(&row)
 }
 
 /// received → cleared: the money becomes usable (FR-302).
 pub async fn clear_deposit(pool: &PgPool, movement_id: Uuid, actor: &str) -> Result<()> {
-    transition(pool, movement_id, &["received"], "cleared", None, actor, "deposit_cleared").await
+    transition(
+        pool,
+        movement_id,
+        &["received"],
+        "cleared",
+        None,
+        actor,
+        "deposit_cleared",
+        None,
+    )
+    .await
 }
 
 /// cleared/received → held: excluded from availability with a reason
 /// (FR-304, FR-704).
-pub async fn hold_deposit(pool: &PgPool, movement_id: Uuid, reason: &str, actor: &str) -> Result<()> {
+pub async fn hold_deposit(
+    pool: &PgPool,
+    movement_id: Uuid,
+    reason: &str,
+    actor: &str,
+) -> Result<()> {
+    let expiry_hours = fraud::hold_expiry_hours(pool).await?;
     transition(
         pool,
         movement_id,
@@ -230,54 +327,29 @@ pub async fn hold_deposit(pool: &PgPool, movement_id: Uuid, reason: &str, actor:
         Some(reason),
         actor,
         "deposit_held",
+        Some(expiry_hours),
     )
-    .await?;
-    // FR-304: the hold now carries its own record — reason, amount,
-    // currency, expiry and authorising party — not just a status.
-    let row = sqlx::query(
-        "SELECT account_id, currency, amount FROM movements WHERE id = $1",
-    )
-    .bind(movement_id)
-    .fetch_one(pool)
-    .await?;
-    let account_id: Uuid = row.try_get("account_id")?;
-    let currency: String = row.try_get("currency")?;
-    let amount: Decimal = row.try_get("amount")?;
-    let expiry_hours = fraud::hold_expiry_hours(pool).await?;
-    fraud::insert_hold(
-        pool,
-        &fraud::NewHold {
-            payment_id: None,
-            movement_id: Some(movement_id),
-            account_id,
-            kind: "deposit_hold",
-            reason,
-            amount,
-            currency: &currency,
-            authorising_party: actor,
-            expiry_hours,
-        },
-    )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// held → cleared: availability restored.
 pub async fn release_hold(pool: &PgPool, movement_id: Uuid, actor: &str) -> Result<()> {
-    transition(pool, movement_id, &["held"], "cleared", None, actor, "hold_released").await?;
-    // The hold's own record follows the movement (FR-304).
-    sqlx::query(
-        "UPDATE hold_details SET status = 'released', released_by = $2, released_at = now() \
-         WHERE movement_id = $1 AND status = 'active'",
+    transition(
+        pool,
+        movement_id,
+        &["held"],
+        "cleared",
+        None,
+        actor,
+        "hold_released",
+        None,
     )
-    .bind(movement_id)
-    .bind(actor)
-    .execute(pool)
-    .await?;
-    Ok(())
+    .await
 }
 
-/// Shared status-transition path with audit and guard rails.
+/// Shared status-transition path with row locking, direction/channel guards,
+/// atomic hold_details sync, outbox emission, and audit logging.
+#[allow(clippy::too_many_arguments)]
 async fn transition(
     pool: &PgPool,
     movement_id: Uuid,
@@ -286,12 +358,42 @@ async fn transition(
     reason: Option<&str>,
     actor: &str,
     action: &'static str,
+    create_hold_expiry_hours: Option<i64>,
 ) -> Result<()> {
-    let current: Option<(String,)> = sqlx::query_as("SELECT status FROM movements WHERE id = $1")
-        .bind(movement_id)
-        .fetch_optional(pool)
-        .await?;
-    let (current_status,) = current.ok_or_else(|| Error::NotFound(format!("movement {movement_id}")))?;
+    let mut tx = pool.begin().await?;
+
+    let row = sqlx::query(
+        "SELECT status, direction, channel, account_id, currency, amount \
+         FROM movements WHERE id = $1 FOR UPDATE",
+    )
+    .bind(movement_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("movement {movement_id}")))?;
+    let current_status: String = row.try_get("status")?;
+    let direction: String = row.try_get("direction")?;
+    let channel: Option<String> = row.try_get("channel")?;
+    let account_id: Uuid = row.try_get("account_id")?;
+    let currency: String = row.try_get("currency")?;
+    let amount: Decimal = row.try_get("amount")?;
+
+    if direction != "credit"
+        || matches!(
+            channel.as_deref(),
+            Some(
+                "payment-reservation"
+                    | "migration-hold"
+                    | "transfer"
+                    | "transfer-reversal"
+                    | "conversion"
+                    | "cross-currency-transfer"
+            )
+        )
+    {
+        return Err(Error::refused(format!(
+            "deposit lifecycle transition applies only to deposit credits (movement {movement_id} is {direction})"
+        )));
+    }
     if !from.contains(&current_status.as_str()) {
         return Err(Error::refused(format!(
             "cannot move a {} movement to {to}",
@@ -299,20 +401,52 @@ async fn transition(
         )));
     }
 
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE movements SET status = $2, reason = coalesce($3, reason) WHERE id = $1",
+    let upd = sqlx::query(
+        "UPDATE movements SET status = $2, reason = coalesce($3, reason) \
+         WHERE id = $1 AND status = $4",
     )
     .bind(movement_id)
     .bind(to)
     .bind(reason)
+    .bind(&current_status)
     .execute(&mut *tx)
     .await?;
+    if upd.rows_affected() != 1 {
+        return Err(Error::refused(
+            "movement status changed concurrently; transition aborted",
+        ));
+    }
+
+    if let Some(expiry_hours) = create_hold_expiry_hours {
+        fraud::insert_hold_tx(
+            &mut tx,
+            &fraud::NewHold {
+                payment_id: None,
+                movement_id: Some(movement_id),
+                account_id,
+                kind: "deposit_hold",
+                reason: reason.unwrap_or("deposit held"),
+                amount,
+                currency: &currency,
+                authorising_party: actor,
+                expiry_hours,
+            },
+        )
+        .await?;
+    } else if action == "hold_released" {
+        sqlx::query(
+            "UPDATE hold_details SET status = 'released', released_by = $2, released_at = now() \
+             WHERE movement_id = $1 AND status = 'active'",
+        )
+        .bind(movement_id)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     // WS 2.6 (TR-08): the state flip rides the stream too — the GL sees
     // the movement's lifecycle, not just its creation.
-    outbox::record(&mut *tx, movement_id, "movement", serde_json::json!({}))
-        .await?;
+    outbox::record(&mut *tx, movement_id, "movement", serde_json::json!({})).await?;
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
          VALUES ($1, $2, 'movement', $3, $4)",
@@ -332,19 +466,58 @@ async fn transition(
 /// exceed the original amount; the resulting negative balance is disclosed
 /// as a debt (FR-211).
 pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movement> {
-    let original = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
-        .bind(req.movement_id)
-        .fetch_optional(pool)
-        .await?
-        .map(|r| fetch_movement(&r))
-        .transpose()?
-        .ok_or_else(|| Error::NotFound(format!("movement {}", req.movement_id)))?;
+    if req.reason.trim().is_empty() {
+        return Err(Error::validation(
+            "a deposit reversal must carry a plain-language reason",
+        ));
+    }
+
+    let reversal_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    // Lock the original movement first so concurrent reversals serialize on the row.
+    let orig_row = sqlx::query(&format!(
+        "SELECT {MOVEMENT_COLS}, ownership_class FROM movements WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(req.movement_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("movement {}", req.movement_id)))?;
+    let ownership_class: Option<String> = orig_row.try_get("ownership_class")?;
+    let original = fetch_movement(&orig_row)?;
 
     if original.direction != Direction::Credit {
         return Err(Error::refused(format!(
             "only credits can be reversed; movement {} is a {}",
-            original.id, original.direction.as_str()
+            original.id,
+            original.direction.as_str()
         )));
+    }
+    if !matches!(
+        original.status,
+        MovementStatus::Cleared | MovementStatus::Received
+    ) {
+        return Err(Error::refused(format!(
+            "only received or cleared deposits can be reversed; movement {} is {}",
+            original.id,
+            original.status.as_str()
+        )));
+    }
+    if ownership_class.is_some()
+        || matches!(
+            original.channel.as_deref(),
+            Some(
+                "transfer"
+                    | "transfer-reversal"
+                    | "conversion"
+                    | "cross-currency-transfer"
+                    | "dispute-provisional-credit"
+            )
+        )
+    {
+        return Err(Error::refused(
+            "transfer, conversion, or provisional credit legs cannot be reversed via deposit reversal",
+        ));
     }
     if req.amount.currency != original.currency {
         return Err(Error::refused(format!(
@@ -353,23 +526,12 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
         )));
     }
 
-    let reversal_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
-
-    // WS 2.2: lock the original — concurrent reversals serialise on the row
-    // lock — then read the state off the reversal record itself: the audit
-    // row is what "was reversed" means. The original's frozen content is
-    // never edited; the linked leg and the record are the trace (FR-402a).
-    sqlx::query("SELECT id FROM movements WHERE id = $1 FOR UPDATE")
-        .bind(req.movement_id)
-        .fetch_one(&mut *tx)
-        .await?;
     let reversed_before: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM audit_log \
-         WHERE action = 'deposit_reversed' \
-           AND detail->>'original_movement' = $1",
+        "SELECT count(*)::bigint FROM movements \
+         WHERE counterpart_movement_id = $1 AND channel = 'deposit-reversal' \
+           AND status NOT IN ('failed', 'cancelled')",
     )
-    .bind(req.movement_id.to_string())
+    .bind(req.movement_id)
     .fetch_one(&mut *tx)
     .await?;
     if reversed_before > 0 {
@@ -419,16 +581,22 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
 
     tx.commit().await?;
 
-    let row = sqlx::query(&format!("SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"))
-        .bind(reversal_id)
-        .fetch_one(pool)
-        .await?;
+    let row = sqlx::query(&format!(
+        "SELECT {MOVEMENT_COLS} FROM movements WHERE id = $1"
+    ))
+    .bind(reversal_id)
+    .fetch_one(pool)
+    .await?;
     fetch_movement(&row)
 }
 
 /// FR-302 / FR-701: what the customer can distinguish — booked, available,
 /// held, pending — plus the FR-211 debt disclosure when booked goes negative.
-pub async fn balance_view(pool: &PgPool, account_id: Uuid, currency: Currency) -> Result<BalanceView> {
+pub async fn balance_view(
+    pool: &PgPool,
+    account_id: Uuid,
+    currency: Currency,
+) -> Result<BalanceView> {
     // WS 2.1: one truth — the shared canonical formula (service::balance).
     let figs = balance::compute_balance_snapshot(pool, account_id, currency, None).await?;
     let held = figs.held;

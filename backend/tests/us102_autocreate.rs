@@ -121,7 +121,10 @@ async fn eligible_credit_creates_the_balance_and_applies() {
             fee_treatment,
             ..
         } => {
-            assert!(balance_created, "the EUR balance did not exist: it must be created");
+            assert!(
+                balance_created,
+                "the EUR balance did not exist: it must be created"
+            );
             assert!(
                 fee_treatment.to_lowercase().contains("fee"),
                 "fee treatment must be disclosed at creation: {fee_treatment}"
@@ -131,16 +134,16 @@ async fn eligible_credit_creates_the_balance_and_applies() {
     }
 
     // The balance exists, marked auto-created, and the money is booked.
-    let row = sqlx::query(
-        "SELECT origin FROM balances WHERE account_id = $1 AND currency = 'EUR'",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let row = sqlx::query("SELECT origin FROM balances WHERE account_id = $1 AND currency = 'EUR'")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(row.try_get::<String, _>("origin").unwrap(), "auto_created");
 
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(eur.booked, d("50.00"));
 
     // FR-201c: the creation is a recorded, notified event.
@@ -165,15 +168,20 @@ async fn ineligible_credit_goes_to_suspense_without_conversion() {
     seed_product(&db, &["GBP", "EUR"]).await;
     let account = open_current(&db).await;
 
-    let outcome = credits::credit(&db.pool, credit_req(account, money(Currency::Usd, "100.00")))
-        .await
-        .unwrap();
+    let outcome = credits::credit(
+        &db.pool,
+        credit_req(account, money(Currency::Usd, "100.00")),
+    )
+    .await
+    .unwrap();
 
     match outcome {
         CreditOutcome::Suspended { reason, .. } => {
             let lower = reason.to_lowercase();
             assert!(
-                lower.contains("usd") || lower.contains("not offered") || lower.contains("eligible"),
+                lower.contains("usd")
+                    || lower.contains("not offered")
+                    || lower.contains("eligible"),
                 "suspense reason should name the problem: {reason}"
             );
         }
@@ -182,19 +190,20 @@ async fn ineligible_credit_goes_to_suspense_without_conversion() {
 
     // The money waits in suspense in its own currency — it is never
     // converted into GBP or EUR (FR-207b: silent conversion prohibited).
-    let susp: (String, Decimal) = sqlx::query_as(
-        "SELECT currency, amount FROM suspense WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let susp: (String, Decimal) =
+        sqlx::query_as("SELECT currency, amount FROM suspense WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(susp.0, "USD");
     assert_eq!(susp.1, d("100.00"));
 
     // No existing balance moved.
     for ccy in [Currency::Gbp, Currency::Eur] {
-        let view = deposits::balance_view(&db.pool, account, ccy).await.unwrap();
+        let view = deposits::balance_view(&db.pool, account, ccy)
+            .await
+            .unwrap();
         assert_eq!(view.booked, Decimal::ZERO, "{ccy} must be untouched");
     }
 }
@@ -229,16 +238,17 @@ async fn eligible_credit_to_a_frozen_account_goes_to_suspense() {
         other => panic!("expected Suspended, got {other:?}"),
     }
 
-    let susp: Decimal =
-        sqlx::query_scalar("SELECT amount FROM suspense WHERE account_id = $1")
-            .bind(account)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let susp: Decimal = sqlx::query_scalar("SELECT amount FROM suspense WHERE account_id = $1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(susp, d("75.00"));
 
     // The frozen account's booked balance did not move.
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(gbp.booked, Decimal::ZERO);
 }
 
@@ -284,9 +294,12 @@ async fn reversal_leaving_zero_keeps_the_balance_for_statement_continuity() {
     let account = open_current(&db).await;
     widen_eligibility(&db, "EUR").await;
 
-    credits::credit(&db.pool, credit_req(account, money(Currency::Eur, "100.00")))
-        .await
-        .unwrap();
+    credits::credit(
+        &db.pool,
+        credit_req(account, money(Currency::Eur, "100.00")),
+    )
+    .await
+    .unwrap();
 
     // Reverse the full auto-created credit.
     let m = sqlx::query_scalar::<_, Uuid>(
@@ -311,14 +324,14 @@ async fn reversal_leaving_zero_keeps_the_balance_for_statement_continuity() {
 
     // Stated rule (FR-216): the balance survives at zero — it is not
     // deleted, so history and statements stay continuous.
-    let row = sqlx::query(
-        "SELECT origin FROM balances WHERE account_id = $1 AND currency = 'EUR'",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await;
+    let row = sqlx::query("SELECT origin FROM balances WHERE account_id = $1 AND currency = 'EUR'")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await;
     assert!(row.is_ok(), "the auto-created balance must not be deleted");
 
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(eur.booked, Decimal::ZERO);
 }

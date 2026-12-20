@@ -105,7 +105,9 @@ async fn cny_balance_is_marked_cnh_internally_and_displayed_as_cny() {
     );
 
     // Customer-facing surfaces display CNY, never CNH (DR-11).
-    let details = accounts::receiving_details(&db.pool, account).await.unwrap();
+    let details = accounts::receiving_details(&db.pool, account)
+        .await
+        .unwrap();
     assert!(
         details.statement.contains("CNY"),
         "receiving details must display CNY: {}",
@@ -157,9 +159,13 @@ async fn inbound_cny_credit_lands_in_the_one_cny_balance() {
     .unwrap();
     assert_eq!(cny_balances, 1);
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Cny).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Cny)
+        .await
+        .unwrap();
     assert_eq!(view.booked, d("500.00"));
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(gbp.booked, Decimal::ZERO, "no other balance is touched");
 
     // The movement is attributed to exactly one currency, displayed CNY.

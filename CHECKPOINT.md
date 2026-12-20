@@ -5,13 +5,15 @@
 
 ---
 
-## Current state — 2026-12-13
+## Current state — 2026-12-20
 
-Implementation delivered and hardened: 37 stories across 10 epics plus the
-Part 2 remediation (WS 2.1–2.6 — canonical balance math, interest & reversal
-guards, concurrency serialization & universal idempotency, trigger/authority/
-fraud/funding/lifecycle hardening, transactional migration engine, transactional
-outbox with a publish seam — **DR-22**). Suite: **319 tests**, clippy 0 warnings.
+Implementation delivered and hardened: 37 stories across 10 epics, Part 2
+remediation (WS 2.1–2.6), and Phases 1–4 production-readiness remediation
+(P0–P2 ledger/schema/tenancy/migration/audit/outbox hardening + `sqlx::migrate!`
+`0001..0003`, tracing, `axum` `/v1` HTTP API with RFC 9457, `/metrics`,
+optional HMAC & step-up auth, Pulsar outbox relay, advisory-locked periodic
+workers, standalone `postgres:16` Compose, and CI).
+Suite: **373 tests**, `cargo fmt --check` clean, clippy 0 warnings.
 The open questions below remain open — none blocks delivery.
 
 ---

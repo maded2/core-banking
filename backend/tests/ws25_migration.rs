@@ -174,7 +174,10 @@ async fn a_mid_book_refusal_rolls_the_whole_book_back() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("no product"), "the refusal names the gap: {err}");
+    assert!(
+        err.contains("no product"),
+        "the refusal names the gap: {err}"
+    );
 
     // Nothing survives the refusal — the book is whole or nothing is.
     assert_eq!(owner_rows(&db, owner).await, 0, "no account survives");
@@ -194,13 +197,11 @@ async fn a_mid_book_refusal_rolls_the_whole_book_back() {
     .await
     .unwrap();
     assert_eq!(openings, 0, "no opening movement survives");
-    let status: String = sqlx::query_scalar(
-        "SELECT status FROM migration_batches WHERE id = $1",
-    )
-    .bind(batch)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM migration_batches WHERE id = $1")
+        .bind(batch)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(status, "staged", "the book stays staged — retryable");
 
     // Restore the product and commit clean: the whole book, exactly once.
@@ -262,7 +263,9 @@ async fn committed_account(db: &TestDb, batch: Uuid, source: &str) -> Uuid {
 #[tokio::test]
 async fn a_tenant_book_opens_under_its_own_product_and_terms() {
     let db = TestDb::new().await;
-    tenancy::register_tenant(&db.pool, "alpha", "Alpha Bank", "ops").await.unwrap();
+    tenancy::register_tenant(&db.pool, "alpha", "Alpha Bank", "ops")
+        .await
+        .unwrap();
     // The decoy: the same product code in platform, on different terms.
     seed_product(&db, "TENANT_CUR", &["GBP"]).await;
     seed_tenant_product(&db, "alpha", "TENANT_CUR", &["GBP"], false).await;
@@ -284,13 +287,12 @@ async fn a_tenant_book_opens_under_its_own_product_and_terms() {
         .unwrap();
 
     let account_id = committed_account(&db, batch, "src-1").await;
-    let snapshot: serde_json::Value = sqlx::query_scalar(
-        "SELECT terms_snapshot FROM accounts WHERE id = $1",
-    )
-    .bind(account_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let snapshot: serde_json::Value =
+        sqlx::query_scalar("SELECT terms_snapshot FROM accounts WHERE id = $1")
+            .bind(account_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(
         snapshot["tenant_key"].as_str(),
         Some("alpha"),
@@ -310,7 +312,9 @@ async fn a_tenant_book_opens_under_its_own_product_and_terms() {
 #[tokio::test]
 async fn staging_refuses_products_the_batch_tenant_does_not_offer() {
     let db = TestDb::new().await;
-    tenancy::register_tenant(&db.pool, "beta", "Beta Bank", "ops").await.unwrap();
+    tenancy::register_tenant(&db.pool, "beta", "Beta Bank", "ops")
+        .await
+        .unwrap();
     seed_product(&db, "PLATFORM_ONLY", &["GBP"]).await;
     let owner = Uuid::now_v7();
     let batch = receive(&db, "beta", "Legacy Beta", "2026-01-31").await;
@@ -331,7 +335,10 @@ async fn staging_refuses_products_the_batch_tenant_does_not_offer() {
     .await
     .unwrap_err()
     .to_string();
-    assert!(err.contains("tenant"), "the refusal names the scoping: {err}");
+    assert!(
+        err.contains("tenant"),
+        "the refusal names the scoping: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +365,10 @@ async fn zero_opening_carries_the_balance_row_and_no_movement() {
     let result = migration::commit_batch(&db.pool, batch, "migration-lead")
         .await
         .unwrap();
-    assert_eq!(result.openings_committed, 1, "the zero opening is still committed");
+    assert_eq!(
+        result.openings_committed, 1,
+        "the zero opening is still committed"
+    );
     let account_id = committed_account(&db, batch, "src-1").await;
     let movements: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM movements \
@@ -425,7 +435,11 @@ async fn negative_opening_is_a_debit_of_the_absolute_figure() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(booked, d("-100.00"), "the negative balance is representable");
+    assert_eq!(
+        booked,
+        d("-100.00"),
+        "the negative balance is representable"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -438,8 +452,26 @@ async fn beneficiary_references_never_cross_source_accounts() {
     let db = TestDb::new().await;
     seed_product(&db, "CURRENT", &["GBP"]).await;
     let batch = receive(&db, "platform", "Legacy Bank", "2026-01-31").await;
-    stage_opening(&db, batch, "src-A", "CURRENT", Uuid::now_v7(), "GBP", "500.00").await;
-    stage_opening(&db, batch, "src-B", "CURRENT", Uuid::now_v7(), "GBP", "500.00").await;
+    stage_opening(
+        &db,
+        batch,
+        "src-A",
+        "CURRENT",
+        Uuid::now_v7(),
+        "GBP",
+        "500.00",
+    )
+    .await;
+    stage_opening(
+        &db,
+        batch,
+        "src-B",
+        "CURRENT",
+        Uuid::now_v7(),
+        "GBP",
+        "500.00",
+    )
+    .await;
     // Both sources carry the SAME source-side beneficiary id — legal on the
     // source system, and the book must keep them apart.
     stage_item(

@@ -107,7 +107,9 @@ async fn setup_account(db: &TestDb) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     account
 }
 
@@ -128,7 +130,9 @@ async fn fund_more(db: &TestDb, account: Uuid, amount: &str) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     m.id
 }
 
@@ -148,7 +152,12 @@ async fn add_benef(db: &TestDb, account: Uuid, name: &str) -> Uuid {
     .id
 }
 
-async fn submit(db: &TestDb, account: Uuid, benef: Uuid, amount: &str) -> payments::PaymentSubmission {
+async fn submit(
+    db: &TestDb,
+    account: Uuid,
+    benef: Uuid,
+    amount: &str,
+) -> payments::PaymentSubmission {
     payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
@@ -218,7 +227,11 @@ async fn hold_kinds(db: &TestDb, sub: &payments::PaymentSubmission) -> Vec<Strin
 }
 
 async fn seed_scheme_mappings(db: &TestDb) {
-    for (code, state) in [("ACSP", "pending"), ("ACSC", "completed"), ("RJCT", "failed")] {
+    for (code, state) in [
+        ("ACSP", "pending"),
+        ("ACSC", "completed"),
+        ("RJCT", "failed"),
+    ] {
         sqlx::query(
             "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
              VALUES ('fps', $1, $2)",
@@ -305,7 +318,10 @@ async fn first_time_beneficiary_payment_is_held() {
 
     // The same beneficiary paid again: history exists — no hold.
     let sub2 = submit(&db, account, benef, "100.00").await;
-    assert!(sub2.fraud_holds.is_empty(), "a known beneficiary is not held");
+    assert!(
+        sub2.fraud_holds.is_empty(),
+        "a known beneficiary is not held"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -329,19 +345,40 @@ async fn velocity_and_unusual_amount_holds() {
 
     // 100 > 50 threshold: unusual only (velocity count 0 < 3; first-time off).
     let p1 = submit(&db, account, benef, "100.00").await;
-    assert_eq!(hold_kinds(&db, &p1).await, vec!["unusual_amount".to_string()]);
+    assert_eq!(
+        hold_kinds(&db, &p1).await,
+        vec!["unusual_amount".to_string()]
+    );
     let row = hold_row(&db, p1.fraud_holds[0]).await;
-    assert!(row.reason.contains("50"), "the threshold is in the reason: {}", row.reason);
+    assert!(
+        row.reason.contains("50"),
+        "the threshold is in the reason: {}",
+        row.reason
+    );
 
     // 30 each: under both layers.
-    assert!(submit(&db, account, benef, "30.00").await.fraud_holds.is_empty());
-    assert!(submit(&db, account, benef, "30.00").await.fraud_holds.is_empty());
+    assert!(
+        submit(&db, account, benef, "30.00")
+            .await
+            .fraud_holds
+            .is_empty()
+    );
+    assert!(
+        submit(&db, account, benef, "30.00")
+            .await
+            .fraud_holds
+            .is_empty()
+    );
 
     // The fourth submission today: velocity (3 prior >= limit 3).
     let p4 = submit(&db, account, benef, "30.00").await;
     assert_eq!(hold_kinds(&db, &p4).await, vec!["velocity".to_string()]);
     let row = hold_row(&db, p4.fraud_holds[0]).await;
-    assert!(row.reason.contains("3"), "the velocity numbers are in the reason: {}", row.reason);
+    assert!(
+        row.reason.contains("3"),
+        "the velocity numbers are in the reason: {}",
+        row.reason
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +409,9 @@ async fn hold_blocks_completion_until_released() {
     // Releasing the hold finalises the deferred completion itself — the
     // payment completes at the scheme's reported time (WS 2.4 / FR-805);
     // re-reporting to a completed payment is refused as final.
-    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id)
+        .await
+        .unwrap();
     assert_eq!(status.state, "completed");
 
     let deferred: i64 = sqlx::query_scalar(
@@ -425,7 +464,10 @@ async fn screening_override_leaves_the_hard_stop() {
     .await
     .unwrap_err()
     .to_string();
-    assert!(err.contains("SANCTIONS-001"), "the reason code travels: {err}");
+    assert!(
+        err.contains("SANCTIONS-001"),
+        "the reason code travels: {err}"
+    );
 
     // Staff clear our block — with a reason, audited.
     fraud::clear_screening_block(&db.pool, ours, "compliance-ops", "verified false positive")
@@ -464,7 +506,10 @@ async fn screening_override_leaves_the_hard_stop() {
     .await
     .unwrap_err()
     .to_string();
-    assert!(err.to_lowercase().contains("hard stop"), "the hard stop is named: {err}");
+    assert!(
+        err.to_lowercase().contains("hard stop"),
+        "the hard stop is named: {err}"
+    );
 
     // The override itself is refused for a funding-partner block.
     let err = fraud::clear_screening_block(&db.pool, fp, "compliance-ops", "please")
@@ -478,22 +523,24 @@ async fn screening_override_leaves_the_hard_stop() {
     );
 
     // And the payment stays blocked.
-    assert!(payments::submit_payment(
-        &db.pool,
-        SubmitPaymentRequest {
-            idempotency_key: Uuid::now_v7().to_string(),
-            account_id: account,
-            beneficiary_id: benef,
-            currency: "GBP".into(),
-            amount: d("100.00"),
-            reference: None,
-            instant_requested: false,
-            accept_post_funding: false,
-            actor: "customer-app".into(),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        payments::submit_payment(
+            &db.pool,
+            SubmitPaymentRequest {
+                idempotency_key: Uuid::now_v7().to_string(),
+                account_id: account,
+                beneficiary_id: benef,
+                currency: "GBP".into(),
+                amount: d("100.00"),
+                reference: None,
+                instant_requested: false,
+                accept_post_funding: false,
+                actor: "customer-app".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -531,11 +578,20 @@ async fn deposit_hold_carries_fr304_fields() {
     assert_eq!(hold.currency, "GBP");
     assert_eq!(hold.authorising_party, "ops-staff");
     // Default disclosed expiry: 72 hours (Q-12 — risk-based within a cap).
-    let hours = (hold.expires_at - hold.created_at).to_std().unwrap().as_secs() / 3600;
-    assert!((71..=73).contains(&hours), "the expiry is the disclosed default: {hours}h");
+    let hours = (hold.expires_at - hold.created_at)
+        .to_std()
+        .unwrap()
+        .as_secs()
+        / 3600;
+    assert!(
+        (71..=73).contains(&hours),
+        "the expiry is the disclosed default: {hours}h"
+    );
 
     // Releasing the deposit hold releases its record too.
-    deposits::release_hold(&db.pool, movement, "ops-staff-2").await.unwrap();
+    deposits::release_hold(&db.pool, movement, "ops-staff-2")
+        .await
+        .unwrap();
     let hold = hold_row(&db, row).await;
     assert_eq!(hold.status, "released");
     assert_eq!(hold.released_by.as_deref(), Some("ops-staff-2"));
@@ -574,67 +630,94 @@ async fn freeze_carries_reason_scope_duration_and_audit() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(row.try_get::<String, _>("reason").unwrap(), "regulatory review");
+    assert_eq!(
+        row.try_get::<String, _>("reason").unwrap(),
+        "regulatory review"
+    );
     assert_eq!(row.try_get::<String, _>("scope").unwrap(), "full");
-    assert_eq!(row.try_get::<String, _>("requested_by").unwrap(), "compliance");
-    assert!(row.try_get::<Option<DateTime<Utc>>, _>("ended_at").unwrap().is_none());
+    assert_eq!(
+        row.try_get::<String, _>("requested_by").unwrap(),
+        "compliance"
+    );
+    assert!(
+        row.try_get::<Option<DateTime<Utc>>, _>("ended_at")
+            .unwrap()
+            .is_none()
+    );
     let created: DateTime<Utc> = row.try_get("created_at").unwrap();
     let expires: DateTime<Utc> = row.try_get("expires_at").unwrap();
     let hours = (expires - created).to_std().unwrap().as_secs() / 3600;
-    assert!((47..=49).contains(&hours), "the duration is recorded: {hours}h");
+    assert!(
+        (47..=49).contains(&hours),
+        "the duration is recorded: {hours}h"
+    );
 
-    let audited: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'account_frozen'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'account_frozen'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(audited >= 1);
 
     // A second freeze while frozen is refused; a reasonless freeze is not.
-    assert!(fraud::freeze_account(
-        &db.pool,
-        FreezeRequest {
-            account_id: account,
-            reason: "again".into(),
-            scope: "full".into(),
-            duration_hours: 24,
-            actor: "compliance".into(),
-        },
-    )
-    .await
-    .is_err());
-    assert!(fraud::freeze_account(
-        &db.pool,
-        FreezeRequest {
-            account_id: account,
-            reason: "   ".into(),
-            scope: "full".into(),
-            duration_hours: 24,
-            actor: "compliance".into(),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        fraud::freeze_account(
+            &db.pool,
+            FreezeRequest {
+                account_id: account,
+                reason: "again".into(),
+                scope: "full".into(),
+                duration_hours: 24,
+                actor: "compliance".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        fraud::freeze_account(
+            &db.pool,
+            FreezeRequest {
+                account_id: account,
+                reason: "   ".into(),
+                scope: "full".into(),
+                duration_hours: 24,
+                actor: "compliance".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
 
     // Unfreeze: back to open, the freeze record ended, audited.
     fraud::unfreeze_account(&db.pool, account, "compliance", "review concluded")
         .await
         .unwrap();
     assert_eq!(account_status(&db, account).await, "open");
-    let row = sqlx::query(
-        "SELECT ended_at, end_reason FROM account_freezes WHERE id = $1",
-    )
-    .bind(freeze_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert!(row.try_get::<Option<DateTime<Utc>>, _>("ended_at").unwrap().is_some());
-    assert_eq!(row.try_get::<Option<String>, _>("end_reason").unwrap().as_deref(), Some("review concluded"));
+    let row = sqlx::query("SELECT ended_at, end_reason FROM account_freezes WHERE id = $1")
+        .bind(freeze_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        row.try_get::<Option<DateTime<Utc>>, _>("ended_at")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("end_reason")
+            .unwrap()
+            .as_deref(),
+        Some("review concluded")
+    );
     assert!(try_deposit(&db, account).await.is_ok());
 
     // Unfreezing an open account is refused.
-    assert!(fraud::unfreeze_account(&db.pool, account, "compliance", "why").await.is_err());
+    assert!(
+        fraud::unfreeze_account(&db.pool, account, "compliance", "why")
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -654,7 +737,11 @@ async fn hold_expiry_is_disclosed_and_binding() {
 
     // The disclosed cap: 48 hours on the row.
     let hold = hold_row(&db, sub.fraud_holds[0]).await;
-    let hours = (hold.expires_at - hold.created_at).to_std().unwrap().as_secs() / 3600;
+    let hours = (hold.expires_at - hold.created_at)
+        .to_std()
+        .unwrap()
+        .as_secs()
+        / 3600;
     assert!((47..=49).contains(&hours), "the cap is disclosed: {hours}h");
 
     // Backdate past the expiry (no clock games in the suite).

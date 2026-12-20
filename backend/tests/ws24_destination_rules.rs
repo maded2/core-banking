@@ -127,7 +127,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn xfer(db: &TestDb, from: Uuid, to: Uuid, amount: &str) -> transfers::TransferResult {
@@ -182,7 +184,10 @@ async fn transfers_do_not_cross_tenants() {
     )
     .await;
     let err = x.expect_err("a transfer cannot cross tenants (TR-17)");
-    assert!(err.to_string().contains("TR-17"), "the refusal names the rule: {err}");
+    assert!(
+        err.to_string().contains("TR-17"),
+        "the refusal names the rule: {err}"
+    );
 
     // Control — the same tenant lands.
     xfer(&db, a1, a3, "100.00").await;
@@ -344,8 +349,8 @@ async fn the_conversion_landing_balance_is_created_when_missing() {
         "SELECT origin FROM balances WHERE account_id = $1 AND currency = 'EUR'",
     )
     .bind(a)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     assert_eq!(origin, "auto_created");
 }

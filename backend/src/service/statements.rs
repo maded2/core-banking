@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::model::Direction;
 use crate::money::Currency;
 use crate::service::balance;
-use crate::service::deposits::{fetch_movement, MOVEMENT_COLS};
+use crate::service::deposits::{MOVEMENT_COLS, fetch_movement};
 
 #[derive(Debug)]
 pub struct StatementRequest {
@@ -85,7 +85,12 @@ const BASIS: &str = "booked counts every arrival and every cleared departure —
 
 /// Snapshot of booked/available/held/pending for movements value-dated on
 /// or before `on` (FR-706 temporal view; FR-302 classification).
-async fn snapshot(pool: &PgPool, account_id: Uuid, currency: Currency, on: NaiveDate) -> Result<BalanceSnapshot> {
+async fn snapshot(
+    pool: &PgPool,
+    account_id: Uuid,
+    currency: Currency,
+    on: NaiveDate,
+) -> Result<BalanceSnapshot> {
     // WS 2.1: one truth — the shared canonical formula (service::balance),
     // value-dated by `on`. The old inline SQL counted held reservation
     // debits against booked and subtracted them again via `held`.
@@ -129,9 +134,26 @@ pub async fn balance_as_of(
 /// every movement in the period including failed, cancelled and reversed
 /// items. FR-703: the running booked figure reconciles line by line.
 pub async fn statement(pool: &PgPool, req: StatementRequest) -> Result<Statement> {
-    // Opening: everything value-dated before the period starts.
-    let opening = snapshot(pool, req.account_id, req.currency, req.from - chrono::Duration::days(1))
+    if req.from > req.to {
+        return Err(Error::validation(
+            "a statement period must not end before it starts (FR-903)",
+        ));
+    }
+    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM accounts WHERE id = $1")
+        .bind(req.account_id)
+        .fetch_optional(pool)
         .await?;
+    if exists.is_none() {
+        return Err(Error::NotFound(format!("account {}", req.account_id)));
+    }
+    // Opening: everything value-dated before the period starts.
+    let opening = snapshot(
+        pool,
+        req.account_id,
+        req.currency,
+        req.from - chrono::Duration::days(1),
+    )
+    .await?;
     // Closing: everything value-dated up to the period end.
     let closing = snapshot(pool, req.account_id, req.currency, req.to).await?;
 
@@ -164,8 +186,7 @@ pub async fn statement(pool: &PgPool, req: StatementRequest) -> Result<Statement
             && (matches!(movement.direction, Direction::Credit)
                 || !matches!(
                     movement.status,
-                    crate::model::MovementStatus::Held
-                        | crate::model::MovementStatus::Received
+                    crate::model::MovementStatus::Held | crate::model::MovementStatus::Received
                 ));
         if affects_booked {
             let sign = if movement.direction == Direction::Credit {
@@ -212,9 +233,11 @@ pub async fn statement(pool: &PgPool, req: StatementRequest) -> Result<Statement
 
     // FR-903: tax withheld — capitalisations whose period ends in the window.
     let tax_withheld: Decimal = sqlx::query_scalar(
-        "SELECT coalesce(sum(withholding), 0) FROM interest_postings \
-         WHERE account_id = $1 AND currency = $2 \
-           AND period_end >= $3 AND period_end <= $4",
+        "SELECT coalesce(sum(ip.withholding), 0) FROM interest_postings ip \
+         WHERE ip.account_id = $1 AND ip.currency = $2 \
+           AND ip.period_end >= $3 AND ip.period_end <= $4 \
+           AND NOT EXISTS (SELECT 1 FROM interest_adjustments ia \
+                           WHERE ia.kind = 'posting_reversal' AND ia.target_id = ip.id)",
     )
     .bind(req.account_id)
     .bind(req.currency.code())
@@ -293,10 +316,13 @@ pub async fn consolidated_statement(
             // pair as of the period end. A missing rate fails closed: an
             // unevaluable currency is never hidden inside a total.
             let rate: Option<Decimal> = sqlx::query_scalar(
-                "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+                "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2 \
+                 AND tenant_key = (SELECT p.tenant_key FROM accounts a \
+                   JOIN products p ON p.id = a.product_id WHERE a.id = $3)",
             )
             .bind(ccy.code())
             .bind(consolidation_currency.code())
+            .bind(account_id)
             .fetch_optional(pool)
             .await?;
             let rate = rate.ok_or_else(|| {
@@ -356,20 +382,30 @@ pub async fn search_transactions(
     pool: &PgPool,
     req: SearchRequest,
 ) -> Result<Vec<crate::model::Movement>> {
+    let status = match req.status.as_deref() {
+        Some(s) => Some(
+            crate::model::MovementStatus::parse(s)
+                .ok_or_else(|| Error::validation(format!("unknown movement status '{s}'")))?
+                .as_str()
+                .to_string(),
+        ),
+        None => None,
+    };
     let rows = sqlx::query(&format!(
         "SELECT {MOVEMENT_COLS} FROM movements \
          WHERE account_id = $1 AND value_date >= $2 AND value_date <= $3 \
            AND ($4::text IS NULL OR currency = $4) \
            AND ($5::text IS NULL OR direction = $5) \
            AND ($6::text IS NULL OR status = $6) \
-         ORDER BY value_date, recorded_at, id"
+         ORDER BY value_date, recorded_at, id \
+         LIMIT 1000"
     ))
     .bind(req.account_id)
     .bind(req.from)
     .bind(req.to)
     .bind(req.currency.map(|c| c.code().to_string()))
     .bind(req.direction.map(|dr| dr.as_str().to_string()))
-    .bind(req.status)
+    .bind(status)
     .fetch_all(pool)
     .await?;
     rows.iter().map(fetch_movement).collect()

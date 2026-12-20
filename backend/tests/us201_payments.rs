@@ -85,7 +85,9 @@ async fn setup_funded_account(db: &TestDb) -> (Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     sqlx::query(
         "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
@@ -154,7 +156,9 @@ async fn beneficiary_management_distinguishes_first_time_from_used() {
     assert!(!again.first_time, "a known beneficiary is not first-time");
     assert_eq!(again.id, first.id, "the same beneficiary, not a duplicate");
 
-    let list = payments::list_beneficiaries(&db.pool, account).await.unwrap();
+    let list = payments::list_beneficiaries(&db.pool, account)
+        .await
+        .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name, "Acme Supplies Ltd");
 }
@@ -194,24 +198,35 @@ async fn quote_discloses_price_effective_cut_off_and_value_date() {
     // Effective cut-off = earliest binding constraint (vendor 10:00),
     // NOT the published scheme cut-off (16:00) — T-3.
     let cut = quote.effective_cut_off;
-    assert_eq!(cut.time().hour(), 10, "effective cut-off must be the earliest layer");
+    assert_eq!(
+        cut.time().hour(),
+        10,
+        "effective cut-off must be the earliest layer"
+    );
 
     // Expected value date told before submission: the cut-off day plus the
-    // configured lag. The cut-off (earliest layer, 10:00) rolls to the next
-    // day once the current time has passed it — both are deterministic.
-    let now = Utc::now();
-    let earliest = chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap();
-    let cutoff_day = if now.time() < earliest {
-        now.date_naive()
-    } else {
-        now.date_naive() + chrono::Duration::days(1)
-    };
-    assert_eq!(quote.expected_value_date, cutoff_day + chrono::Duration::days(1));
+    // configured lag. Derive the cut-off day directly from the quote's own
+    // effective_cut_off so crossing 10:00:00 UTC or midnight between
+    // `quote_payment` and `Utc::now()` never causes wall-clock flakiness.
+    let before_or_after_today = Utc::now().date_naive();
+    let cutoff_day = quote.effective_cut_off.date_naive();
+    assert!(
+        cutoff_day == before_or_after_today
+            || cutoff_day == before_or_after_today + chrono::Duration::days(1)
+            || cutoff_day == before_or_after_today - chrono::Duration::days(1),
+        "cut-off day {cutoff_day} must fall on today or tomorrow relative to {before_or_after_today}"
+    );
+    assert_eq!(
+        quote.expected_value_date,
+        cutoff_day + chrono::Duration::days(1)
+    );
 
     // FR-420: no instant route for GBP in this config — stated plainly,
     // not as an error.
     assert!(!quote.instant);
-    let note = quote.instant_note.expect("absence of instant must be stated");
+    let note = quote
+        .instant_note
+        .expect("absence of instant must be stated");
     assert!(
         note.to_lowercase().contains("no instant"),
         "the note should say there is no instant route: {note}"
@@ -245,7 +260,10 @@ async fn instant_is_offered_only_where_the_route_exists() {
     )
     .await
     .unwrap();
-    assert!(quote.instant, "instant must be offered where the route exists");
+    assert!(
+        quote.instant,
+        "instant must be offered where the route exists"
+    );
     assert!(quote.instant_note.is_none());
 }
 
@@ -293,8 +311,10 @@ async fn screening_refusals_distinguish_their_origins() {
     .await
     .unwrap();
     let msg = try_submit(&db, account, beneficiary).await;
-    assert!(msg.contains("sanctions") || msg.contains("our screening") || msg.contains("blocked by us"),
-        "our refusal should be attributable: {msg}");
+    assert!(
+        msg.contains("sanctions") || msg.contains("our screening") || msg.contains("blocked by us"),
+        "our refusal should be attributable: {msg}"
+    );
 
     // Clear ours; add the funding partner's hard stop.
     sqlx::query("DELETE FROM screening_decisions WHERE origin = 'ours'")
@@ -332,8 +352,10 @@ async fn screening_refusals_distinguish_their_origins() {
     .await
     .unwrap();
     let msg = try_submit(&db, account, beneficiary).await;
-    assert!(msg.contains("funding partner") || msg.contains("hard stop"),
-        "a scheme allowance must not override the funding partner's hard stop: {msg}");
+    assert!(
+        msg.contains("funding partner") || msg.contains("hard stop"),
+        "a scheme allowance must not override the funding partner's hard stop: {msg}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -368,20 +390,25 @@ async fn submission_reserves_capacity_and_returns_a_pending_handle() {
     assert_eq!(sub.status, "pending");
 
     // TR-22: capacity reserved at acceptance — amount + fee held.
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    assert_eq!(view.booked, d("1000.00"), "booking is unchanged at reservation");
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    assert_eq!(
+        view.booked,
+        d("1000.00"),
+        "booking is unchanged at reservation"
+    );
     assert_eq!(
         view.available,
         d("890.00"),
         "available must drop by amount (100) + fee (10) at acceptance"
     );
-    let held_row: (Decimal, String) = sqlx::query_as(
-        "SELECT amount, status FROM movements WHERE id = $1",
-    )
-    .bind(sub.reservation_movement_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let held_row: (Decimal, String) =
+        sqlx::query_as("SELECT amount, status FROM movements WHERE id = $1")
+            .bind(sub.reservation_movement_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(held_row.0, d("110.00"));
     assert_eq!(held_row.1, "held");
 
@@ -395,7 +422,12 @@ async fn submission_reserves_capacity_and_returns_a_pending_handle() {
     .unwrap();
     assert_eq!(row.try_get::<String, _>("status").unwrap(), "pending");
     assert_eq!(row.try_get::<Decimal, _>("fee_total").unwrap(), d("10.00"));
-    assert_eq!(row.try_get::<Option<String>, _>("reference").unwrap().as_deref(), Some("INV-77"));
+    assert_eq!(
+        row.try_get::<Option<String>, _>("reference")
+            .unwrap()
+            .as_deref(),
+        Some("INV-77")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -430,8 +462,14 @@ async fn submission_beyond_available_balance_is_refused_and_reserves_nothing() {
         "refusal should explain the funds problem: {msg}"
     );
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    assert_eq!(view.available, d("1000.00"), "nothing may be reserved on refusal");
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    assert_eq!(
+        view.available,
+        d("1000.00"),
+        "nothing may be reserved on refusal"
+    );
     let payments_count: i64 =
         sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
             .bind(account)

@@ -77,7 +77,9 @@ async fn setup(db: &TestDb) -> (Uuid, Vec<Uuid>) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     sqlx::query(
         "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
@@ -90,7 +92,11 @@ async fn setup(db: &TestDb) -> (Uuid, Vec<Uuid>) {
     .unwrap();
 
     let mut beneficiaries = Vec::new();
-    for name in ["Acme Supplies Ltd", "Globex Corporation", "Blocked Trader Ltd"] {
+    for name in [
+        "Acme Supplies Ltd",
+        "Globex Corporation",
+        "Blocked Trader Ltd",
+    ] {
         let b = payments::add_beneficiary(
             &db.pool,
             AddBeneficiaryRequest {
@@ -159,7 +165,9 @@ async fn batch_reports_per_item_results_and_a_reconciling_total() {
     }
 
     // And the account's money actually moved as the batch said.
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("795.00")); // 1000 - 205 reserved
 
     // The stored batch row agrees with the reported result (FR-409).
@@ -171,7 +179,10 @@ async fn batch_reports_per_item_results_and_a_reconciling_total() {
     .await
     .unwrap();
     assert_eq!(row.try_get::<String, _>("status").unwrap(), "closed");
-    assert_eq!(row.try_get::<Decimal, _>("total_amount").unwrap(), d("175.00"));
+    assert_eq!(
+        row.try_get::<Decimal, _>("total_amount").unwrap(),
+        d("175.00")
+    );
     assert_eq!(row.try_get::<Decimal, _>("total_fee").unwrap(), d("30.00"));
     assert_eq!(row.try_get::<i32, _>("item_count").unwrap(), 3);
 }
@@ -233,17 +244,18 @@ async fn a_failed_item_is_reported_per_item_with_a_reason() {
     assert_eq!(result.total_fees, d("20.00"));
     assert_eq!(result.total_cost, d("170.00"));
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("830.00"));
 
     // Only two payments exist — the rejected item moved nothing.
-    let payments_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let payments_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(payments_count, 2);
 }
 
@@ -260,7 +272,10 @@ async fn batch_resubmission_with_same_key_duplicates_nothing() {
         account_id: account,
         currency: "GBP".into(),
         idempotency_key: "batch-3".into(),
-        items: vec![item(ben[0], "100.00", "INV-1"), item(ben[1], "50.00", "INV-2")],
+        items: vec![
+            item(ben[0], "100.00", "INV-1"),
+            item(ben[1], "50.00", "INV-2"),
+        ],
         actor: "corporate-app".into(),
     };
 
@@ -272,20 +287,24 @@ async fn batch_resubmission_with_same_key_duplicates_nothing() {
     assert_eq!(second.submitted_count, first.submitted_count);
     assert_eq!(second.total_cost, first.total_cost);
     for (a, b) in first.items.iter().zip(second.items.iter()) {
-        assert_eq!(a.payment_id, b.payment_id, "the same payments, not new ones");
+        assert_eq!(
+            a.payment_id, b.payment_id,
+            "the same payments, not new ones"
+        );
     }
 
     // Two payments, not four.
-    let payments_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let payments_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(payments_count, 2);
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("830.00"), "reserved exactly once");
 }
 
@@ -315,7 +334,10 @@ async fn restart_after_partial_failure_replays_the_same_outcomes() {
         account_id: account,
         currency: "GBP".into(),
         idempotency_key: "batch-4".into(),
-        items: vec![item(ben[0], "100.00", "INV-1"), item(ben[1], "50.00", "INV-2")],
+        items: vec![
+            item(ben[0], "100.00", "INV-1"),
+            item(ben[1], "50.00", "INV-2"),
+        ],
         actor: "corporate-app".into(),
     };
 
@@ -330,13 +352,12 @@ async fn restart_after_partial_failure_replays_the_same_outcomes() {
     assert_eq!(second.rejected_count, 1);
 
     // Still exactly one payment — the retry moved nothing.
-    let payments_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let payments_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(payments_count, 1);
 }
 
@@ -372,13 +393,14 @@ async fn batch_beyond_available_balance_is_refused_and_reserves_nothing() {
         "the refusal should explain the funds problem: {msg}"
     );
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("1000.00"), "nothing reserved on refusal");
-    let batches_count: i64 =
-        sqlx::query_scalar("SELECT count(*)::bigint FROM payment_batches")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let batches_count: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM payment_batches")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(batches_count, 0);
 }
 

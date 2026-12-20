@@ -25,13 +25,23 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::service::outbox;
+use crate::service::{outbox, tenancy};
 
 // ---------------------------------------------------------------------------
 // Q-30: the clocks are configuration, never hard-coded
 // ---------------------------------------------------------------------------
 
 pub async fn set_dispute_clock(pool: &PgPool, clock: &str, days: i32, actor: &str) -> Result<()> {
+    set_dispute_clock_in_tenant(pool, "platform", clock, days, actor).await
+}
+
+pub async fn set_dispute_clock_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    clock: &str,
+    days: i32,
+    actor: &str,
+) -> Result<()> {
     if days <= 0 {
         return Err(Error::validation(
             "a dispute clock must be a positive number of days (FR-911, Q-30)",
@@ -39,12 +49,14 @@ pub async fn set_dispute_clock(pool: &PgPool, clock: &str, days: i32, actor: &st
     }
     // WS 2.3: the configuration change and its record commit together.
     let mut tx = pool.begin().await?;
+    tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
-        "INSERT INTO dispute_clock_settings (clock, days, updated_at, actor) \
-         VALUES ($1, $2, now(), $3) \
-         ON CONFLICT (clock) DO UPDATE \
-         SET days = $2, updated_at = now(), actor = $3",
+        "INSERT INTO dispute_clock_settings (tenant_key, clock, days, updated_at, actor) \
+         VALUES ($1, $2, $3, now(), $4) \
+         ON CONFLICT (tenant_key, clock) DO UPDATE \
+         SET days = $3, updated_at = now(), actor = $4",
     )
+    .bind(tenant_key)
     .bind(clock)
     .bind(days)
     .bind(actor)
@@ -58,7 +70,7 @@ pub async fn set_dispute_clock(pool: &PgPool, clock: &str, days: i32, actor: &st
     .bind("dispute_clock_set")
     .bind("dispute_clock")
     .bind(clock)
-    .bind(serde_json::json!({ "clock": clock, "days": days }))
+    .bind(serde_json::json!({ "tenant_key": tenant_key, "clock": clock, "days": days }))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -82,11 +94,15 @@ pub async fn raise_dispute(pool: &PgPool, req: RaiseDisputeRequest) -> Result<Uu
     if req.reason.trim().is_empty() {
         return Err(Error::validation("a dispute needs a reason (FR-905)"));
     }
-    let row = sqlx::query("SELECT account_id, currency, amount FROM movements WHERE id = $1")
-        .bind(req.movement_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("movement {}", req.movement_id)))?;
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT account_id, currency, amount, direction, status, channel \
+         FROM movements WHERE id = $1 FOR SHARE",
+    )
+    .bind(req.movement_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("movement {}", req.movement_id)))?;
     let movement_account: Uuid = row.try_get("account_id")?;
     if movement_account != req.account_id {
         return Err(Error::refused(
@@ -94,19 +110,47 @@ pub async fn raise_dispute(pool: &PgPool, req: RaiseDisputeRequest) -> Result<Uu
              claimant's own movement (FR-905)",
         ));
     }
+    let direction: String = row.try_get("direction")?;
+    let m_status: String = row.try_get("status")?;
+    let m_channel: Option<String> = row.try_get("channel")?;
+    if direction != "debit" || m_status != "cleared" {
+        return Err(Error::refused(format!(
+            "only cleared debit movements can be disputed (movement is {direction} / {m_status})"
+        )));
+    }
+    if m_channel.as_deref() == Some("dispute-provisional-credit") {
+        return Err(Error::refused(
+            "a provisional credit movement cannot be disputed",
+        ));
+    }
+    let active_disputes: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM disputes \
+         WHERE movement_id = $1 AND status IN ('open', 'investigating', 'resolved_upheld')",
+    )
+    .bind(req.movement_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active_disputes > 0 {
+        return Err(Error::refused(
+            "an active or upheld dispute already exists for this movement (FR-905)",
+        ));
+    }
+    let tenant = tenancy::require_active_account_tenant(&mut *tx, req.account_id).await?;
     let currency: String = row.try_get("currency")?;
     let amount: Decimal = row.try_get("amount")?;
 
     // FR-911 / Q-30: deadlines are materialised at raise time from the
     // configured clocks — never hard-coded, never moved afterwards.
-    let clocks = sqlx::query("SELECT clock, days FROM dispute_clock_settings ORDER BY clock")
-        .fetch_all(pool)
-        .await?;
+    let clocks = sqlx::query(
+        "SELECT clock, days FROM dispute_clock_settings WHERE tenant_key = $1 ORDER BY clock",
+    )
+    .bind(&tenant)
+    .fetch_all(&mut *tx)
+    .await?;
 
     // WS 2.3: the dispute, its materialised deadlines and the record
     // commit together — a dispute never exists without its clocks.
     let id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO disputes (id, account_id, movement_id, currency, amount, \
          raised_by, reason) \
@@ -179,39 +223,26 @@ pub async fn add_investigation_note(pool: &PgPool, req: InvestigationNoteRequest
             "an investigation note must say something (FR-905)",
         ));
     }
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM disputes WHERE id = $1")
-        .bind(req.dispute_id)
-        .fetch_optional(pool)
-        .await?;
+    let mut tx = pool.begin().await?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM disputes WHERE id = $1 FOR UPDATE")
+            .bind(req.dispute_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     match status.as_deref() {
-        Some("open") | Some("investigating") => {}
+        Some("open") => {
+            sqlx::query("UPDATE disputes SET status = 'investigating' WHERE id = $1")
+                .bind(req.dispute_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Some("investigating") => {}
         Some(other) => {
             return Err(Error::refused(format!(
                 "the dispute is {other}; no further investigation is recorded (FR-905)"
             )));
         }
         None => return Err(Error::NotFound(format!("dispute {}", req.dispute_id))),
-    }
-    // WS 2.3: the transition, the note and the record commit together —
-    // and the guarded transition's row count is checked, so a dispute
-    // decided concurrently is never annotated afterwards.
-    let mut tx = pool.begin().await?;
-    if status.as_deref() == Some("open") {
-        let updated = sqlx::query(
-            "UPDATE disputes SET status = 'investigating' WHERE id = $1 AND status = 'open'",
-        )
-        .bind(req.dispute_id)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() == 0 {
-            let current: String = sqlx::query_scalar("SELECT status FROM disputes WHERE id = $1")
-                .bind(req.dispute_id)
-                .fetch_one(&mut *tx)
-                .await?;
-            return Err(Error::refused(format!(
-                "the dispute is {current}; no further investigation is recorded (FR-905)"
-            )));
-        }
     }
     sqlx::query(
         "INSERT INTO dispute_events (id, dispute_id, kind, actor, detail) \
@@ -250,19 +281,21 @@ pub struct ProvisionalCreditRequest {
     pub on_date: NaiveDate,
 }
 
-pub async fn issue_provisional_credit(pool: &PgPool, req: ProvisionalCreditRequest) -> Result<Uuid> {
+pub async fn issue_provisional_credit(
+    pool: &PgPool,
+    req: ProvisionalCreditRequest,
+) -> Result<Uuid> {
     if req.amount <= Decimal::ZERO {
         return Err(Error::validation(
             "a provisional credit must be positive (FR-905)",
         ));
     }
-    let row = sqlx::query(
-        "SELECT account_id, currency, amount, status FROM disputes WHERE id = $1",
-    )
-    .bind(req.dispute_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| Error::NotFound(format!("dispute {}", req.dispute_id)))?;
+    let row =
+        sqlx::query("SELECT account_id, currency, amount, status FROM disputes WHERE id = $1")
+            .bind(req.dispute_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("dispute {}", req.dispute_id)))?;
     let status: String = row.try_get("status")?;
     if status.starts_with("resolved") {
         return Err(Error::refused(format!(
@@ -418,9 +451,7 @@ pub struct ResolveDisputeRequest {
 
 pub async fn resolve_dispute(pool: &PgPool, req: ResolveDisputeRequest) -> Result<()> {
     if req.reason.trim().is_empty() {
-        return Err(Error::validation(
-            "a resolution needs a reason (FR-905)",
-        ));
+        return Err(Error::validation("a resolution needs a reason (FR-905)"));
     }
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM disputes WHERE id = $1")
         .bind(req.dispute_id)
@@ -545,7 +576,11 @@ pub struct DisputeView {
 /// FR-905: the whole linked story at a glance — claim, movement,
 /// investigation, outcome and any provisional credit, with every deadline
 /// in its own state (FR-911).
-pub async fn dispute_view(pool: &PgPool, dispute_id: Uuid, as_of: NaiveDate) -> Result<DisputeView> {
+pub async fn dispute_view(
+    pool: &PgPool,
+    dispute_id: Uuid,
+    as_of: NaiveDate,
+) -> Result<DisputeView> {
     let row = sqlx::query(
         "SELECT id, account_id, movement_id, currency, amount, status, \
          raised_by, reason, created_at, resolved_at FROM disputes WHERE id = $1",

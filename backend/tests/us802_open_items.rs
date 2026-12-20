@@ -38,7 +38,7 @@ use corebank_backend::error::Error;
 use corebank_backend::money::Currency;
 use corebank_backend::service::deposits;
 use corebank_backend::service::migration::{
-    self, OpenItemKind, ReceiveBookRequest, StageOpeningRequest, StageOpenItemRequest,
+    self, OpenItemKind, ReceiveBookRequest, StageOpenItemRequest, StageOpeningRequest,
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -155,7 +155,10 @@ async fn open_items_continue_across_the_seam() {
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
 
     item(
-        &db, batch, OpenItemKind::Beneficiary, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Beneficiary,
+        "SRC-1",
         serde_json::json!({
             "source_beneficiary_id": "SB-1",
             "name": "Acme Supplies Ltd",
@@ -166,7 +169,10 @@ async fn open_items_continue_across_the_seam() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Schedule,
+        "SRC-1",
         serde_json::json!({
             "schedule_kind": "payment",
             "currency": "GBP",
@@ -180,7 +186,10 @@ async fn open_items_continue_across_the_seam() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::Hold, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Hold,
+        "SRC-1",
         serde_json::json!({
             "currency": "GBP",
             "amount": "200.00",
@@ -191,7 +200,10 @@ async fn open_items_continue_across_the_seam() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::InflightPayment, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::InflightPayment,
+        "SRC-1",
         serde_json::json!({
             "source_payment_ref": "SRC-PAY-9",
             "currency": "GBP",
@@ -202,7 +214,9 @@ async fn open_items_continue_across_the_seam() {
     .await
     .unwrap();
 
-    let result = migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
     assert_eq!(result.accounts_created, 1);
     let account = account_of(&db, batch, "SRC-1").await;
 
@@ -228,12 +242,17 @@ async fn open_items_continue_across_the_seam() {
     assert_eq!(sched.0, "active");
     assert_eq!(sched.1, d("50.00"));
     assert_eq!(sched.2, date("2026-03-15"));
-    assert!(sched.3.is_some(), "the payment schedule is linked to the carried beneficiary");
+    assert!(
+        sched.3.is_some(),
+        "the payment schedule is linked to the carried beneficiary"
+    );
     assert_eq!(sched.4, "migration-lead");
 
     // The hold continues — the ledger's own hold semantics: booked
     // unchanged, availability reduced.
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.booked, d("1000.00"));
     assert_eq!(view.available, d("800.00"));
     let hold: (String, Decimal, String) = sqlx::query_as(
@@ -248,14 +267,16 @@ async fn open_items_continue_across_the_seam() {
     assert!(hold.2.contains("source investigation"));
 
     // The in-flight payment is shadowed — never re-sent.
-    let shadow_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(shadow_count, 0, "an in-flight source payment is never re-sent");
+    let shadow_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        shadow_count, 0,
+        "an in-flight source payment is never re-sent"
+    );
     let shadow: (String, Decimal, String, String) = sqlx::query_as(
         "SELECT state, amount, source_payment_ref, in_flight_at FROM migration_shadows \
          WHERE account_id = $1",
@@ -282,7 +303,10 @@ async fn inflight_shadow_settles_then_reconciles() {
     let batch = book(&db, "platform").await;
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
     item(
-        &db, batch, OpenItemKind::InflightPayment, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::InflightPayment,
+        "SRC-1",
         serde_json::json!({
             "source_payment_ref": "SRC-PAY-9",
             "currency": "GBP",
@@ -293,7 +317,10 @@ async fn inflight_shadow_settles_then_reconciles() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::InflightPayment, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::InflightPayment,
+        "SRC-1",
         serde_json::json!({
             "source_payment_ref": "SRC-PAY-10",
             "currency": "GBP",
@@ -303,7 +330,9 @@ async fn inflight_shadow_settles_then_reconciles() {
     )
     .await
     .unwrap();
-    migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
 
     let shadows: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM migration_shadows WHERE batch_id = $1 ORDER BY source_payment_ref",
@@ -324,17 +353,20 @@ async fn inflight_shadow_settles_then_reconciles() {
     )
     .await
     .unwrap();
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM migration_shadows WHERE id = $1")
-            .bind(shadows[0])
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let state: String = sqlx::query_scalar("SELECT state FROM migration_shadows WHERE id = $1")
+        .bind(shadows[0])
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(state, "settled_completed");
 
     // ...reconciliation happens once, and is audited.
     let err = migration::record_shadow_settlement(
-        &db.pool, shadows[0], "failed", None, "scheme-interface",
+        &db.pool,
+        shadows[0],
+        "failed",
+        None,
+        "scheme-interface",
     )
     .await
     .unwrap_err();
@@ -352,24 +384,27 @@ async fn inflight_shadow_settles_then_reconciles() {
 
     // The correspondent's item settles as failed.
     migration::record_shadow_settlement(
-        &db.pool, shadows[1], "failed", Some("RJCT from correspondent"), "scheme-interface",
+        &db.pool,
+        shadows[1],
+        "failed",
+        Some("RJCT from correspondent"),
+        "scheme-interface",
     )
     .await
     .unwrap();
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM migration_shadows WHERE id = $1")
-            .bind(shadows[1])
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let state: String = sqlx::query_scalar("SELECT state FROM migration_shadows WHERE id = $1")
+        .bind(shadows[1])
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(state, "settled_failed");
 
     // An unknown shadow is not found.
-    assert!(migration::record_shadow_settlement(
-        &db.pool, Uuid::now_v7(), "completed", None, "ops",
-    )
-    .await
-    .is_err());
+    assert!(
+        migration::record_shadow_settlement(&db.pool, Uuid::now_v7(), "completed", None, "ops",)
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +419,10 @@ async fn imported_dates_reconstructible() {
     let batch = book(&db, "platform").await;
     opening(&db, batch, "SRC-1", x, "GBP", "1000.00").await;
     item(
-        &db, batch, OpenItemKind::Beneficiary, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Beneficiary,
+        "SRC-1",
         serde_json::json!({
             "source_beneficiary_id": "SB-1",
             "name": "Acme Supplies Ltd",
@@ -395,7 +433,10 @@ async fn imported_dates_reconstructible() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Schedule,
+        "SRC-1",
         serde_json::json!({
             "schedule_kind": "payment",
             "currency": "GBP",
@@ -408,7 +449,10 @@ async fn imported_dates_reconstructible() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::Hold, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Hold,
+        "SRC-1",
         serde_json::json!({
             "currency": "GBP",
             "amount": "100.00",
@@ -418,27 +462,27 @@ async fn imported_dates_reconstructible() {
     )
     .await
     .unwrap();
-    migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
     let account = account_of(&db, batch, "SRC-1").await;
 
     // The schedule's next run date, exactly as the source showed it.
-    let next_run: NaiveDate = sqlx::query_scalar(
-        "SELECT next_run_date FROM payment_schedules WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let next_run: NaiveDate =
+        sqlx::query_scalar("SELECT next_run_date FROM payment_schedules WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(next_run, date("2026-04-01"));
 
     // The hold's expiry: cutover + expiry_days, exactly.
-    let expires: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT expires_at FROM hold_details WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let expires: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM hold_details WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(expires.date_naive(), date("2026-03-06"));
 
     // The opening movement sits on the exact cutover date.
@@ -467,12 +511,18 @@ async fn unmapped_open_items_fail() {
 
     // An item for an account the book does not carry fails.
     let err = item(
-        &db, batch, OpenItemKind::Hold, "SRC-9",
+        &db,
+        batch,
+        OpenItemKind::Hold,
+        "SRC-9",
         serde_json::json!({"currency": "GBP", "amount": "10.00", "reason": "r", "expiry_days": 1}),
     )
     .await
     .unwrap_err();
-    assert!(format!("{err}").to_lowercase().contains("carry"), "names the problem: {err}");
+    assert!(
+        format!("{err}").to_lowercase().contains("carry"),
+        "names the problem: {err}"
+    );
 
     // A hold on a currency the book does not carry fails.
     assert!(item(
@@ -492,7 +542,10 @@ async fn unmapped_open_items_fail() {
 
     // One hold per source account and currency.
     item(
-        &db, batch, OpenItemKind::Hold, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Hold,
+        "SRC-1",
         serde_json::json!({"currency": "GBP", "amount": "100.00", "reason": "r", "expiry_days": 1}),
     )
     .await
@@ -505,53 +558,74 @@ async fn unmapped_open_items_fail() {
     .is_err());
 
     // A transfer destination the book does not carry fails.
-    assert!(item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
-        serde_json::json!({
-            "schedule_kind": "transfer", "currency": "GBP", "amount": "10.00",
-            "frequency": "weekly", "next_run_date": "2026-03-08", "to_account_ref": "SRC-9",
-        }),
-    )
-    .await
-    .is_err());
+    assert!(
+        item(
+            &db,
+            batch,
+            OpenItemKind::Schedule,
+            "SRC-1",
+            serde_json::json!({
+                "schedule_kind": "transfer", "currency": "GBP", "amount": "10.00",
+                "frequency": "weekly", "next_run_date": "2026-03-08", "to_account_ref": "SRC-9",
+            }),
+        )
+        .await
+        .is_err()
+    );
 
     // A schedule referencing a beneficiary the book does not carry fails —
     // beneficiaries are staged before the instructions that use them.
-    assert!(item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
-        serde_json::json!({
-            "schedule_kind": "payment", "currency": "GBP", "amount": "10.00",
-            "frequency": "weekly", "next_run_date": "2026-03-08", "beneficiary_ref": "SB-9",
-        }),
-    )
-    .await
-    .is_err());
+    assert!(
+        item(
+            &db,
+            batch,
+            OpenItemKind::Schedule,
+            "SRC-1",
+            serde_json::json!({
+                "schedule_kind": "payment", "currency": "GBP", "amount": "10.00",
+                "frequency": "weekly", "next_run_date": "2026-03-08", "beneficiary_ref": "SB-9",
+            }),
+        )
+        .await
+        .is_err()
+    );
 
     // Malformed payloads fail: no implicit defaults.
-    assert!(item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
-        serde_json::json!({
-            "schedule_kind": "payment", "currency": "GBP", "amount": "10.00",
-            "frequency": "weekly", "beneficiary_ref": "SB-1",
-        }),
-    )
-    .await
-    .is_err(), "a schedule without a run date fails (FR-1105)");
+    assert!(
+        item(
+            &db,
+            batch,
+            OpenItemKind::Schedule,
+            "SRC-1",
+            serde_json::json!({
+                "schedule_kind": "payment", "currency": "GBP", "amount": "10.00",
+                "frequency": "weekly", "beneficiary_ref": "SB-1",
+            }),
+        )
+        .await
+        .is_err(),
+        "a schedule without a run date fails (FR-1105)"
+    );
     assert!(item(
         &db, batch, OpenItemKind::Hold, "SRC-1",
         serde_json::json!({"currency": "GBP", "amount": "0.00", "reason": "r", "expiry_days": 1}),
     )
     .await
     .is_err());
-    assert!(item(
-        &db, batch, OpenItemKind::InflightPayment, "SRC-1",
-        serde_json::json!({
-            "source_payment_ref": "SRC-PAY-1", "currency": "GBP",
-            "amount": "10.00", "in_flight_at": "bank",
-        }),
-    )
-    .await
-    .is_err());
+    assert!(
+        item(
+            &db,
+            batch,
+            OpenItemKind::InflightPayment,
+            "SRC-1",
+            serde_json::json!({
+                "source_payment_ref": "SRC-PAY-1", "currency": "GBP",
+                "amount": "10.00", "in_flight_at": "bank",
+            }),
+        )
+        .await
+        .is_err()
+    );
     assert!(item(
         &db, batch, OpenItemKind::Beneficiary, "SRC-1",
         serde_json::json!({"source_beneficiary_id": "SB-1", "currency": "GBP", "scheme_details": {}}),
@@ -561,7 +635,10 @@ async fn unmapped_open_items_fail() {
 
     // The valid items still commit.
     item(
-        &db, batch, OpenItemKind::Beneficiary, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Beneficiary,
+        "SRC-1",
         serde_json::json!({
             "source_beneficiary_id": "SB-2", "name": "Valid Trader", "currency": "GBP",
             "scheme_details": {"sort_code": "40-01-20", "account": "87654321"},
@@ -569,8 +646,13 @@ async fn unmapped_open_items_fail() {
     )
     .await
     .unwrap();
-    let result = migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
-    assert_eq!(result.open_items_committed, 2, "one hold and one beneficiary");
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.open_items_committed, 2,
+        "one hold and one beneficiary"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -588,18 +670,26 @@ async fn transfer_schedule_and_ordering() {
 
     // The order rule: a schedule referencing a beneficiary that has not
     // been staged yet fails.
-    assert!(item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
-        serde_json::json!({
-            "schedule_kind": "payment", "currency": "GBP", "amount": "25.00",
-            "frequency": "weekly", "next_run_date": "2026-03-08", "beneficiary_ref": "SB-1",
-        }),
-    )
-    .await
-    .is_err());
+    assert!(
+        item(
+            &db,
+            batch,
+            OpenItemKind::Schedule,
+            "SRC-1",
+            serde_json::json!({
+                "schedule_kind": "payment", "currency": "GBP", "amount": "25.00",
+                "frequency": "weekly", "next_run_date": "2026-03-08", "beneficiary_ref": "SB-1",
+            }),
+        )
+        .await
+        .is_err()
+    );
 
     item(
-        &db, batch, OpenItemKind::Beneficiary, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Beneficiary,
+        "SRC-1",
         serde_json::json!({
             "source_beneficiary_id": "SB-1", "name": "Weekly Grocer", "currency": "GBP",
             "scheme_details": {"sort_code": "40-01-20", "account": "11223344"},
@@ -608,7 +698,10 @@ async fn transfer_schedule_and_ordering() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Schedule,
+        "SRC-1",
         serde_json::json!({
             "schedule_kind": "payment", "currency": "GBP", "amount": "25.00",
             "frequency": "weekly", "next_run_date": "2026-03-08", "beneficiary_ref": "SB-1",
@@ -617,7 +710,10 @@ async fn transfer_schedule_and_ordering() {
     .await
     .unwrap();
     item(
-        &db, batch, OpenItemKind::Schedule, "SRC-1",
+        &db,
+        batch,
+        OpenItemKind::Schedule,
+        "SRC-1",
         serde_json::json!({
             "schedule_kind": "transfer", "currency": "GBP", "amount": "75.00",
             "frequency": "weekly", "next_run_date": "2026-03-08", "to_account_ref": "SRC-2",
@@ -625,7 +721,9 @@ async fn transfer_schedule_and_ordering() {
     )
     .await
     .unwrap();
-    migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
 
     let a1 = account_of(&db, batch, "SRC-1").await;
     let a2 = account_of(&db, batch, "SRC-2").await;
@@ -638,7 +736,13 @@ async fn transfer_schedule_and_ordering() {
     .await
     .unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0], ("payment".to_string(), rows[0].1, None, d("25.00")));
+    assert_eq!(
+        rows[0],
+        ("payment".to_string(), rows[0].1, None, d("25.00"))
+    );
     assert!(rows[0].1.is_some(), "the payment schedule is linked");
-    assert_eq!(rows[1], ("transfer".to_string(), None, Some(a2), d("75.00")));
+    assert_eq!(
+        rows[1],
+        ("transfer".to_string(), None, Some(a2), d("75.00"))
+    );
 }

@@ -7,6 +7,9 @@ pub enum Error {
     #[error("db error: {0}")]
     Db(#[from] sqlx::Error),
 
+    #[error("migration error: {0}")]
+    Migration(#[from] sqlx::migrate::MigrateError),
+
     #[error("{0}")]
     Validation(String),
 
@@ -23,9 +26,7 @@ impl Error {
     }
 
     pub fn refused(msg: impl Into<String>) -> Self {
-        Error::Refused {
-            reason: msg.into(),
-        }
+        Error::Refused { reason: msg.into() }
     }
 }
 

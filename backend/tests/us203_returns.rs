@@ -82,7 +82,9 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     sqlx::query(
         "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
@@ -94,7 +96,11 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     .await
     .unwrap();
 
-    for (code, state) in [("ACSP", "pending"), ("ACSC", "completed"), ("RJCT", "failed")] {
+    for (code, state) in [
+        ("ACSP", "pending"),
+        ("ACSC", "completed"),
+        ("RJCT", "failed"),
+    ] {
         sqlx::query(
             "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
              VALUES ('fps', $1, $2)",
@@ -123,7 +129,12 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
 }
 
 /// Submit + complete a payment; returns (payment_id, reservation_id).
-async fn submitted_and_completed(db: &TestDb, account: Uuid, beneficiary: Uuid, reference: &str) -> (Uuid, Uuid) {
+async fn submitted_and_completed(
+    db: &TestDb,
+    account: Uuid,
+    beneficiary: Uuid,
+    reference: &str,
+) -> (Uuid, Uuid) {
     let sub = payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
@@ -165,7 +176,8 @@ async fn submitted_and_completed(db: &TestDb, account: Uuid, beneficiary: Uuid, 
 async fn return_posts_a_new_linked_credit_and_never_changes_the_status() {
     let db = TestDb::new().await;
     let (account, beneficiary) = setup(&db).await;
-    let (payment, _reservation) = submitted_and_completed(&db, account, beneficiary, "INV-77").await;
+    let (payment, _reservation) =
+        submitted_and_completed(&db, account, beneficiary, "INV-77").await;
 
     let result = payments::record_payment_return(
         &db.pool,
@@ -202,7 +214,8 @@ async fn return_posts_a_new_linked_credit_and_never_changes_the_status() {
     .collect();
     assert!(
         events.iter().any(|(t, detail)| t == "return"
-            && detail["credit_movement_id"].as_str() == Some(&result.credit_movement_id.to_string())),
+            && detail["credit_movement_id"].as_str()
+                == Some(&result.credit_movement_id.to_string())),
         "the return event must link the new credit: {events:?}"
     );
 
@@ -287,7 +300,9 @@ async fn return_refunds_the_full_cost_and_balances_reconcile() {
         (sub.payment_id, sub.reservation_movement_id)
     };
 
-    let held = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let held = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(held.available, d("890.00"));
 
     // Completion captures the reservation: the hold becomes a real debit.
@@ -309,8 +324,13 @@ async fn return_refunds_the_full_cost_and_balances_reconcile() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(captured, "cleared", "completion must capture the reservation");
-    let after_complete = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    assert_eq!(
+        captured, "cleared",
+        "completion must capture the reservation"
+    );
+    let after_complete = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(after_complete.booked, d("890.00"));
     assert_eq!(after_complete.held, Decimal::ZERO);
 
@@ -328,7 +348,9 @@ async fn return_refunds_the_full_cost_and_balances_reconcile() {
     .unwrap();
     assert_eq!(result.amount_returned, d("110.00"));
 
-    let after_return = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let after_return = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(after_return.booked, d("1000.00"));
     assert_eq!(after_return.available, d("1000.00"));
 }
@@ -455,13 +477,12 @@ async fn recall_request_is_an_event_and_never_a_status_change() {
     .unwrap();
 
     // The event exists and is attached to the payment.
-    let event_type: String = sqlx::query_scalar(
-        "SELECT event_type FROM payment_events WHERE id = $1",
-    )
-    .bind(event_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let event_type: String =
+        sqlx::query_scalar("SELECT event_type FROM payment_events WHERE id = $1")
+            .bind(event_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(event_type, "recall_request");
 
     // The status is untouched.

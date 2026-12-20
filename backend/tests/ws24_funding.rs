@@ -10,8 +10,8 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{NaiveDate, Utc};
 use common::TestDb;
@@ -89,7 +89,9 @@ async fn make_actor(db: &TestDb) -> (Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     let b = payments::add_beneficiary(
         &db.pool,
         AddBeneficiaryRequest {
@@ -274,7 +276,11 @@ async fn scheme_failure_restores_the_reserved_position() {
     let (a, b) = make_actor(&db).await;
 
     let sub = submit_from(&db.pool, a, b, "100.00", false).await;
-    assert_eq!(funding_available(&db).await, d("890.00"), "reserved at acceptance");
+    assert_eq!(
+        funding_available(&db).await,
+        d("890.00"),
+        "reserved at acceptance"
+    );
 
     payments::record_scheme_status(
         &db.pool,
@@ -294,7 +300,9 @@ async fn scheme_failure_restores_the_reserved_position() {
         d("1000.00"),
         "scheme failure restores the position"
     );
-    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id)
+        .await
+        .unwrap();
     assert_eq!(status.state, "failed");
 }
 
@@ -350,7 +358,11 @@ async fn settlement_consumes_the_reservation() {
     let (a, b) = make_actor(&db).await;
 
     let sub = submit_from(&db.pool, a, b, "100.00", false).await;
-    assert_eq!(funding_available(&db).await, d("890.00"), "reserved at acceptance");
+    assert_eq!(
+        funding_available(&db).await,
+        d("890.00"),
+        "reserved at acceptance"
+    );
 
     payments::record_scheme_status(
         &db.pool,
@@ -370,6 +382,8 @@ async fn settlement_consumes_the_reservation() {
         d("890.00"),
         "the reservation is consumed at settlement"
     );
-    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id)
+        .await
+        .unwrap();
     assert_eq!(status.state, "completed");
 }

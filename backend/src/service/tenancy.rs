@@ -40,24 +40,92 @@ pub async fn tenant_of_account(pool: &PgPool, account_id: Uuid) -> Result<String
     .ok_or_else(|| Error::NotFound(format!("account {account_id}")))
 }
 
+/// FR-1008: verify that a tenant is registered and active.
+pub async fn require_active_tenant<'e, E>(exec: E, tenant_key: &str) -> Result<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM tenants WHERE tenant_key = $1")
+            .bind(tenant_key)
+            .fetch_optional(exec)
+            .await?;
+    match status.as_deref() {
+        Some("active") => Ok(()),
+        Some("suspended") => Err(Error::refused(format!(
+            "tenant '{tenant_key}' is suspended (FR-1008)"
+        ))),
+        Some(other) => Err(Error::refused(format!(
+            "tenant '{tenant_key}' is not active (status={other}) (FR-1008)"
+        ))),
+        None => Err(Error::refused(format!(
+            "tenant '{tenant_key}' is not registered (FR-1008)"
+        ))),
+    }
+}
+
+/// FR-1008: resolve an account's tenant and verify that it is active.
+pub async fn require_active_account_tenant<'e, E>(exec: E, account_id: Uuid) -> Result<String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.tenant_key, t.status \
+         FROM accounts a \
+         JOIN products p ON p.id = a.product_id \
+         JOIN tenants t ON t.tenant_key = p.tenant_key \
+         WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(exec)
+    .await?;
+    match row {
+        Some((tenant_key, status)) if status == "active" => Ok(tenant_key),
+        Some((tenant_key, _)) => Err(Error::refused(format!(
+            "tenant '{tenant_key}' is suspended (FR-1008)"
+        ))),
+        None => Err(Error::NotFound(format!("account {account_id}"))),
+    }
+}
+
 /// FR-411: read back the stored outcome of a previously executed command,
 /// scoped to the tenant the key lives in.
-pub async fn operation_result(
-    pool: &PgPool,
+pub async fn operation_result<'e, E>(
+    pool: E,
     tenant_key: &str,
     idempotency_key: &str,
-) -> Result<Option<serde_json::Value>> {
-    let row = sqlx::query(
-        "SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2",
-    )
-    .bind(tenant_key)
-    .bind(idempotency_key)
-    .fetch_optional(pool)
-    .await?;
+) -> Result<Option<serde_json::Value>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let row =
+        sqlx::query("SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2")
+            .bind(tenant_key)
+            .bind(idempotency_key)
+            .fetch_optional(pool)
+            .await?;
     match row {
         Some(r) => Ok(Some(r.try_get("result")?)),
         None => Ok(None),
     }
+}
+
+/// TR-14: serialise concurrent commands sharing one idempotency key for the
+/// life of the transaction, so exactly one of them executes and the rest
+/// replay its stored outcome.
+pub async fn lock_idempotency_key<'e, E>(
+    exec: E,
+    tenant_key: &str,
+    idempotency_key: &str,
+) -> Result<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("{tenant_key}\u{1f}{idempotency_key}"))
+        .execute(exec)
+        .await?;
+    Ok(())
 }
 
 /// FR-411: record a command's outcome against its tenant-scoped idempotency
@@ -86,14 +154,17 @@ where
     Ok(())
 }
 
-async fn audit(
-    pool: &PgPool,
+async fn audit<'e, E>(
+    exec: E,
     actor: &str,
     action: &str,
     entity_type: &str,
     entity_id: &str,
     detail: serde_json::Value,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -103,7 +174,7 @@ async fn audit(
     .bind(entity_type)
     .bind(entity_id)
     .bind(detail)
-    .execute(pool)
+    .execute(exec)
     .await?;
     Ok(())
 }
@@ -124,18 +195,19 @@ pub async fn register_tenant(
         ));
     }
     if name.trim().is_empty() {
-        return Err(Error::validation(
-            "a tenant is named (FR-1008)",
-        ));
+        return Err(Error::validation("a tenant is named (FR-1008)"));
     }
+    let key = tenant_key.trim();
+    let trimmed_name = name.trim();
+    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         "INSERT INTO tenants (tenant_key, name, actor) VALUES ($1, $2, $3) \
          ON CONFLICT (tenant_key) DO NOTHING",
     )
-    .bind(tenant_key.trim())
-    .bind(name.trim())
+    .bind(key)
+    .bind(trimmed_name)
     .bind(actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(Error::refused(format!(
@@ -143,14 +215,15 @@ pub async fn register_tenant(
         )));
     }
     audit(
-        pool,
+        &mut *tx,
         actor,
         "tenant_registered",
         "tenant",
-        tenant_key.trim(),
-        serde_json::json!({ "name": name.trim() }),
+        key,
+        serde_json::json!({ "name": trimmed_name }),
     )
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -165,22 +238,26 @@ pub async fn set_tenant_status(
             "a tenant is 'active' or 'suspended' (FR-1008)",
         ));
     }
+    let mut tx = pool.begin().await?;
     let current: Option<String> =
-        sqlx::query_scalar("SELECT status FROM tenants WHERE tenant_key = $1")
+        sqlx::query_scalar("SELECT status FROM tenants WHERE tenant_key = $1 FOR UPDATE")
             .bind(tenant_key)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?;
     match current {
         None => Err(Error::NotFound(format!("tenant {tenant_key}"))),
-        Some(cur) if cur == status => Ok(()),
+        Some(cur) if cur == status => {
+            tx.commit().await?;
+            Ok(())
+        }
         Some(_) => {
             sqlx::query("UPDATE tenants SET status = $2 WHERE tenant_key = $1")
                 .bind(tenant_key)
                 .bind(status)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             audit(
-                pool,
+                &mut *tx,
                 actor,
                 "tenant_status_changed",
                 "tenant",
@@ -188,6 +265,7 @@ pub async fn set_tenant_status(
                 serde_json::json!({ "status": status }),
             )
             .await?;
+            tx.commit().await?;
             Ok(())
         }
     }
@@ -219,39 +297,58 @@ pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<
         ));
     }
     if req.text.trim().is_empty() {
-        return Err(Error::validation(
-            "a disclosure carries its text (FR-1009)",
-        ));
+        return Err(Error::validation("a disclosure carries its text (FR-1009)"));
     }
     if req.version <= 0 {
         return Err(Error::validation(
             "a disclosure version is positive (FR-1009)",
         ));
     }
-    if let Some(to) = req.effective_to && to < req.effective_from {
+    if let Some(to) = req.effective_to
+        && to < req.effective_from
+    {
         return Err(Error::validation(
             "effective_to must not precede effective_from",
         ));
     }
-    let tenant_exists: Option<String> = sqlx::query_scalar(
-        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
-    )
-    .bind(&req.tenant_key)
-    .fetch_optional(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    let tenant_exists: Option<String> =
+        sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
+            .bind(&req.tenant_key)
+            .fetch_optional(&mut *tx)
+            .await?;
     if tenant_exists.is_none() {
         return Err(Error::refused(format!(
             "tenant '{}' is not registered (FR-1008)",
             req.tenant_key
         )));
     }
-    let product = req.product_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let product = req
+        .product_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(code) = product {
+        let prod_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM products WHERE tenant_key = $1 AND code = $2")
+                .bind(&req.tenant_key)
+                .bind(code)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if prod_exists.is_none() {
+            return Err(Error::NotFound(format!(
+                "product {code} for tenant {}",
+                req.tenant_key
+            )));
+        }
+    }
     let id = Uuid::now_v7();
     let res = sqlx::query(
         "INSERT INTO tenant_disclosures (id, tenant_key, product_code, doc_type, \
          jurisdiction, version, text, effective_from, effective_to, actor) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-         ON CONFLICT (tenant_key, doc_type, version) DO NOTHING",
+         ON CONFLICT (tenant_key, doc_type, (coalesce(product_code, '')), \
+         (coalesce(jurisdiction, '')), version) DO NOTHING",
     )
     .bind(id)
     .bind(&req.tenant_key)
@@ -263,7 +360,7 @@ pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<
     .bind(req.effective_from)
     .bind(req.effective_to)
     .bind(&req.actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if res.rows_affected() == 0 {
         return Err(Error::refused(format!(
@@ -273,7 +370,7 @@ pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<
         )));
     }
     audit(
-        pool,
+        &mut *tx,
         &req.actor,
         "disclosure_set",
         "tenant",
@@ -288,6 +385,7 @@ pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<
         }),
     )
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 

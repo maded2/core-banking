@@ -109,7 +109,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn beneficiary(db: &TestDb, account: Uuid) -> Uuid {
@@ -215,7 +217,10 @@ async fn joint_all_accounts_refuse_payments_and_batches() {
     )
     .await;
     let err = pay.expect_err("a payment cannot move directly under 'all' (FR-106)");
-    assert!(err.to_string().contains("FR-106"), "the refusal names the rule: {err}");
+    assert!(
+        err.to_string().contains("FR-106"),
+        "the refusal names the rule: {err}"
+    );
 
     let batch = batches::submit_batch(
         &db.pool,
@@ -305,7 +310,10 @@ async fn conversions_enforce_joint_all_and_outflow_limits() {
     )
     .await;
     let err = ex.expect_err("a conversion cannot move directly under 'all' (FR-106)");
-    assert!(err.to_string().contains("FR-106"), "the refusal names the rule: {err}");
+    assert!(
+        err.to_string().contains("FR-106"),
+        "the refusal names the rule: {err}"
+    );
     set_instructions(&db, a, "any").await;
 
     // FR-803/FR-806: the conversion's debit side consumes daily_out.
@@ -322,7 +330,10 @@ async fn conversions_enforce_joint_all_and_outflow_limits() {
     )
     .await;
     let err = ex.expect_err("150 GBP ≈ 150 against a 100 daily limit must be refused");
-    assert!(err.to_string().contains("limit"), "the refusal names the limit: {err}");
+    assert!(
+        err.to_string().contains("limit"),
+        "the refusal names the limit: {err}"
+    );
 
     // Control — inside the limit, the conversion executes.
     let q = quote_gbp_eur(&db, a, "50.00").await;

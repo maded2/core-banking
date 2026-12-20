@@ -126,6 +126,65 @@ pub(crate) async fn require_lifecycle(
 /// limit. Accounts with no mandates at all are not yet mandate-controlled
 /// (documented activation boundary) — the gate is open for them, and the
 /// lifecycle still applies.
+fn parse_mandate_cap(limits: &serde_json::Value, currency: &str) -> Result<Option<Decimal>> {
+    let Some(obj) = limits.as_object() else {
+        return Err(Error::refused(
+            "mandate limits configuration is malformed — failing closed (FR-104)",
+        ));
+    };
+    let Some(val) = obj.get(currency) else {
+        return Ok(None);
+    };
+    let cap = match val {
+        serde_json::Value::String(s) => Decimal::from_str_exact(s.trim()).map_err(|_| {
+            Error::refused(format!(
+                "mandate limit for {currency} is invalid — failing closed (FR-104)"
+            ))
+        })?,
+        serde_json::Value::Number(n) => Decimal::from_str_exact(&n.to_string()).map_err(|_| {
+            Error::refused(format!(
+                "mandate limit for {currency} is invalid — failing closed (FR-104)"
+            ))
+        })?,
+        _ => {
+            return Err(Error::refused(format!(
+                "mandate limit for {currency} is invalid — failing closed (FR-104)"
+            )));
+        }
+    };
+    if cap <= Decimal::ZERO {
+        return Err(Error::refused(format!(
+            "mandate limit for {currency} must be positive — failing closed (FR-104)"
+        )));
+    }
+    Ok(Some(cap))
+}
+
+fn validate_mandate_limits(limits: &serde_json::Value) -> Result<()> {
+    let Some(obj) = limits.as_object() else {
+        return Err(Error::validation("mandate limits must be a JSON object"));
+    };
+    for (key, val) in obj {
+        let cap = match val {
+            serde_json::Value::String(s) => Decimal::from_str_exact(s.trim())
+                .map_err(|_| Error::validation(format!("invalid limit amount for {key}")))?,
+            serde_json::Value::Number(n) => Decimal::from_str_exact(&n.to_string())
+                .map_err(|_| Error::validation(format!("invalid limit amount for {key}")))?,
+            _ => {
+                return Err(Error::validation(format!(
+                    "limit for {key} must be a positive decimal"
+                )));
+            }
+        };
+        if cap <= Decimal::ZERO {
+            return Err(Error::validation(format!(
+                "mandate limit for {key} must be positive"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn require_initiate(
     pool: &PgPool,
     account_id: Uuid,
@@ -134,6 +193,10 @@ pub async fn require_initiate(
     amount: Decimal,
     on_date: NaiveDate,
 ) -> Result<()> {
+    let principal = principal.trim();
+    if principal.is_empty() {
+        return Err(Error::validation("principal must not be empty (FR-104)"));
+    }
     require_lifecycle(pool, account_id, Operation::Outbound, "account").await?;
 
     let controlled: i64 =
@@ -171,10 +234,7 @@ pub async fn require_initiate(
     // FR-104 limits: per operation, per currency. A currency absent from
     // the map is uncapped for this mandate (composition is US-502).
     let limits: serde_json::Value = row.try_get("limits")?;
-    if let Some(cap) = limits
-        .get(currency)
-        .and_then(|v| v.as_str())
-        .and_then(|s| Decimal::from_str_exact(s).ok())
+    if let Some(cap) = parse_mandate_cap(&limits, currency)?
         && amount > cap
     {
         return Err(Error::refused(format!(
@@ -237,6 +297,14 @@ async fn audit(
 /// administer mandate holder may grant or revoke. The first mandate on an
 /// account is the activation grant: open to the setup staff, and audited.
 pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uuid> {
+    let principal = req.principal.trim();
+    let granted_by = req.granted_by.trim();
+    if principal.is_empty() || granted_by.is_empty() {
+        return Err(Error::validation(
+            "mandate principal and grantor must not be empty (FR-104)",
+        ));
+    }
+    validate_mandate_limits(&req.limits)?;
     require_lifecycle(pool, req.account_id, Operation::Admin, "account").await?;
 
     let existing: i64 =
@@ -244,11 +312,17 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
             .bind(req.account_id)
             .fetch_one(pool)
             .await?;
-    if existing > 0 && !holds_administer(pool, &req.account_id, &req.granted_by, req.granted_on).await? {
+    if existing == 0 && req.role == MandateRole::View {
+        return Err(Error::refused(
+            "the first mandate activating mandate control on an account cannot be 'view' alone \
+             — that would permanently lock out administration and outflows (FR-104)",
+        ));
+    }
+    if existing > 0 && !holds_administer(pool, &req.account_id, granted_by, req.granted_on).await? {
         return Err(Error::refused(format!(
-            "{} does not hold an active administer mandate on this account as of {}; \
+            "{granted_by} does not hold an active administer mandate on this account as of {}; \
              only an administer mandate holder can grant mandates (FR-104)",
-            req.granted_by, req.granted_on
+            req.granted_on
         )));
     }
 
@@ -258,14 +332,13 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
            AND (revoked_on IS NULL OR revoked_on > $3)",
     )
     .bind(req.account_id)
-    .bind(&req.principal)
+    .bind(principal)
     .bind(req.granted_on)
     .fetch_one(pool)
     .await?;
     if active > 0 {
         return Err(Error::refused(format!(
-            "{} already holds an active mandate on this account",
-            req.principal
+            "{principal} already holds an active mandate on this account"
         )));
     }
 
@@ -276,22 +349,22 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
     )
     .bind(id)
     .bind(req.account_id)
-    .bind(&req.principal)
+    .bind(principal)
     .bind(req.role.as_str())
     .bind(&req.limits)
     .bind(req.granted_on)
-    .bind(&req.granted_by)
+    .bind(granted_by)
     .execute(pool)
     .await?;
 
     audit(
         pool,
-        &req.granted_by,
+        granted_by,
         "mandate_granted",
         "account",
         &req.account_id.to_string(),
         serde_json::json!({
-            "principal": req.principal,
+            "principal": principal,
             "role": req.role.as_str(),
             "limits": req.limits,
             "granted_on": req.granted_on.to_string(),
@@ -466,13 +539,11 @@ pub struct SubmitApprovalRequest {
 /// the approval rail instead of moving directly. The initiator's authority
 /// is checked at submission (the moment of action).
 pub async fn submit_for_approval(pool: &PgPool, req: SubmitApprovalRequest) -> Result<Uuid> {
-    let row = sqlx::query(
-        "SELECT status, operating_instructions FROM accounts WHERE id = $1",
-    )
-    .bind(req.from_account)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| Error::NotFound(format!("account {}", req.from_account)))?;
+    let row = sqlx::query("SELECT status, operating_instructions FROM accounts WHERE id = $1")
+        .bind(req.from_account)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("account {}", req.from_account)))?;
     let status: String = row.try_get("status")?;
     check_lifecycle(&status, Operation::Outbound, "account")?;
     let instructions: String = row.try_get("operating_instructions")?;
@@ -566,6 +637,11 @@ pub struct DecidedApproval {
 /// voids the request; approval then executes the transfer and stamps both
 /// actors onto the movements (FR-801).
 pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Result<DecidedApproval> {
+    let decided_by = req.decided_by.trim();
+    if decided_by.is_empty() {
+        return Err(Error::validation("approver must not be empty (FR-802)"));
+    }
+
     let row = sqlx::query(
         "SELECT account_id, payload, initiated_by, status \
          FROM approval_requests WHERE id = $1",
@@ -582,9 +658,10 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
     }
     let account_id: Uuid = row.try_get("account_id")?;
     let initiated_by: String = row.try_get("initiated_by")?;
+    let payload: serde_json::Value = row.try_get("payload")?;
 
     // FR-802: segregation of duties is structural.
-    if req.decided_by == initiated_by {
+    if decided_by == initiated_by.trim() {
         return Err(Error::refused(
             "the initiator cannot approve their own request — segregation of duties (FR-802)",
         ));
@@ -598,41 +675,52 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
             .fetch_one(pool)
             .await?;
     if controlled > 0 {
-        let approver_role: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM account_mandates \
+        let approver_row = sqlx::query(
+            "SELECT role, limits FROM account_mandates \
              WHERE account_id = $1 AND principal = $2 AND granted_on <= $3 \
                AND (revoked_on IS NULL OR revoked_on > $3)",
         )
         .bind(account_id)
-        .bind(&req.decided_by)
+        .bind(decided_by)
         .bind(req.on_date)
         .fetch_optional(pool)
         .await?;
-        match approver_role.as_deref() {
-            Some("approve") => {}
-            Some(other) => {
+        let Some(arow) = approver_row else {
+            return Err(Error::refused(format!(
+                "{decided_by} holds no active mandate on this account as of {} (FR-104)",
+                req.on_date
+            )));
+        };
+        let approver_role: String = arow.try_get("role")?;
+        if approver_role != "approve" {
+            return Err(Error::refused(format!(
+                "{decided_by}'s mandate role is '{approver_role}'; approving requires 'approve' (FR-104)"
+            )));
+        }
+        if req.decision == Decision::Approved {
+            let limits: serde_json::Value = arow.try_get("limits")?;
+            if let (Some(ccy), Some(amt_str)) =
+                (payload["currency"].as_str(), payload["amount"].as_str())
+                && let Ok(amt) = Decimal::from_str_exact(amt_str)
+                && let Some(cap) = parse_mandate_cap(&limits, ccy)?
+                && amt > cap
+            {
                 return Err(Error::refused(format!(
-                    "{}'s mandate role is '{other}'; approving requires 'approve' (FR-104)",
-                    req.decided_by
-                )));
-            }
-            None => {
-                return Err(Error::refused(format!(
-                    "{} holds no active mandate on this account as of {} (FR-104)",
-                    req.decided_by, req.on_date
+                    "{decided_by}'s approve mandate caps {ccy} approvals at {cap}; \
+                     attempted {amt} (FR-104)"
                 )));
             }
         }
 
-        // Q-04: a revocation of the initiator before the point of
-        // irrevocability voids the request.
+        // Q-04: a revocation of the initiator's 'initiate' authority before the
+        // point of irrevocability voids the request.
         let initiator_active: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM account_mandates \
-             WHERE account_id = $1 AND principal = $2 AND granted_on <= $3 \
-               AND (revoked_on IS NULL OR revoked_on > $3)",
+             WHERE account_id = $1 AND principal = $2 AND role = 'initiate' \
+               AND granted_on <= $3 AND (revoked_on IS NULL OR revoked_on > $3)",
         )
         .bind(account_id)
-        .bind(&initiated_by)
+        .bind(initiated_by.trim())
         .bind(req.on_date)
         .fetch_one(pool)
         .await?;
@@ -645,7 +733,9 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
             )
             .bind(req.request_id)
             .bind(&req.decided_by)
-            .bind("the initiator's authority was revoked before the point of irrevocability (FR-105)")
+            .bind(
+                "the initiator's authority was revoked before the point of irrevocability (FR-105)",
+            )
             .execute(pool)
             .await?;
             audit(
@@ -668,12 +758,9 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
         Decision::Approved => {
             let payload: serde_json::Value = row.try_get("payload")?;
             let field = |name: &str| -> Result<String> {
-                payload[name]
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        Error::validation(format!("stored approval payload is malformed: {name}"))
-                    })
+                payload[name].as_str().map(str::to_owned).ok_or_else(|| {
+                    Error::validation(format!("stored approval payload is malformed: {name}"))
+                })
             };
             let tr = transfers::TransferRequest {
                 from_account: Uuid::parse_str(&field("from_account")?)

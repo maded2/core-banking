@@ -148,7 +148,9 @@ async fn statement_includes_failed_and_reversed_items() {
 
     // A deposit that is cleared and then reversed.
     let m_ok = deposit_on(&db, account, "120.00", "2026-02-06").await;
-    deposits::clear_deposit(&db.pool, m_ok, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m_ok, "sys")
+        .await
+        .unwrap();
     deposits::reverse_deposit(
         &db.pool,
         ReverseRequest {
@@ -182,7 +184,11 @@ async fn statement_includes_failed_and_reversed_items() {
     assert!(statuses.contains(&MovementStatus::Cleared));
 
     // The failed item never counted toward the booked balance.
-    let failed_line = stmt.lines.iter().find(|l| l.movement.status == MovementStatus::Failed).unwrap();
+    let failed_line = stmt
+        .lines
+        .iter()
+        .find(|l| l.movement.status == MovementStatus::Failed)
+        .unwrap();
     assert!(!failed_line.affects_booked);
     // Closing booked reflects only what counts: 120 - 120 = 0.
     assert_eq!(stmt.closing.booked, d("0.00"));
@@ -250,7 +256,9 @@ async fn statement_figures_label_which_balance_they_are() {
 
     let m = deposit_on(&db, account, "100.00", "2026-02-01").await;
     // Held: booked but not available.
-    deposits::hold_deposit(&db.pool, m, "review", "risk").await.unwrap();
+    deposits::hold_deposit(&db.pool, m, "review", "risk")
+        .await
+        .unwrap();
 
     let stmt = statements::statement(
         &db.pool,
@@ -266,8 +274,11 @@ async fn statement_figures_label_which_balance_they_are() {
 
     // The basis explains the figures rather than leaving "balance" bare.
     let basis = stmt.basis.to_lowercase();
-    assert!(basis.contains("booked") && basis.contains("available"),
-        "basis must distinguish the balances: {}", stmt.basis);
+    assert!(
+        basis.contains("booked") && basis.contains("available"),
+        "basis must distinguish the balances: {}",
+        stmt.basis
+    );
     assert_eq!(stmt.closing.booked, d("100.00"));
     assert_eq!(stmt.closing.available, d("0.00"));
     assert_eq!(stmt.closing.held, d("100.00"));
@@ -349,7 +360,11 @@ async fn negative_balance_is_disclosed_as_debt_in_the_temporal_view() {
         .await
         .unwrap();
     assert_eq!(snap.booked, d("-50.00"));
-    let debt = snap.negative_debt.expect("negative balance must be disclosed");
-    assert!(debt.to_lowercase().contains("debt") || debt.to_lowercase().contains("owe"),
-        "disclosure should name the debt: {debt}");
+    let debt = snap
+        .negative_debt
+        .expect("negative balance must be disclosed");
+    assert!(
+        debt.to_lowercase().contains("debt") || debt.to_lowercase().contains("owe"),
+        "disclosure should name the debt: {debt}"
+    );
 }

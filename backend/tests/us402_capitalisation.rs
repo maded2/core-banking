@@ -109,7 +109,9 @@ async fn fund(db: &TestDb, account: Uuid, amount: &str, value: &str) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     m.id
 }
 
@@ -242,13 +244,11 @@ async fn rounding_happens_once_at_capitalisation() {
     assert!(posting.accrued_total > d("0.41") && posting.accrued_total < d("0.42"));
 
     // The movement pays the rounded figure.
-    let amount: Decimal = sqlx::query_scalar(
-        "SELECT amount FROM movements WHERE id = $1",
-    )
-    .bind(posting.movement_id.expect("a movement"))
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let amount: Decimal = sqlx::query_scalar("SELECT amount FROM movements WHERE id = $1")
+        .bind(posting.movement_id.expect("a movement"))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(amount, d("0.41"));
 }
 
@@ -274,13 +274,11 @@ async fn withholding_tax_is_computed_deducted_and_reported() {
     assert_eq!(posting.withholding, d("0.73"));
     assert_eq!(posting.net, d("2.92"), "only the net is paid in");
 
-    let amount: Decimal = sqlx::query_scalar(
-        "SELECT amount FROM movements WHERE id = $1",
-    )
-    .bind(posting.movement_id.expect("a movement"))
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let amount: Decimal = sqlx::query_scalar("SELECT amount FROM movements WHERE id = $1")
+        .bind(posting.movement_id.expect("a movement"))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(amount, d("2.92"));
     assert_eq!(booked(&db, account, "2026-01-31").await, d("36502.92"));
 
@@ -346,7 +344,12 @@ async fn closing_before_capitalisation_pays_accrued_interest() {
     assert_eq!(again.id, posting.id);
 
     // The month-end capitalisation must not re-post settled accruals.
-    assert!(capitalise(&db, account, "2026-01-31").await.unwrap().is_none());
+    assert!(
+        capitalise(&db, account, "2026-01-31")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(booked(&db, account, "2026-01-15").await, d("36510.95"));
 }
 
@@ -364,9 +367,17 @@ async fn rate_change_applies_pro_rata_within_period() {
     fund(&db, account, "36500.00", "2026-01-01").await;
 
     let before = accrue(&db, account, "2026-01-14").await;
-    assert_eq!(before.accrued_amount, d("3.65"), "old rate on the last old day");
+    assert_eq!(
+        before.accrued_amount,
+        d("3.65"),
+        "old rate on the last old day"
+    );
     let after = accrue(&db, account, "2026-01-15").await;
-    assert_eq!(after.accrued_amount, d("7.30"), "new rate from its effective date");
+    assert_eq!(
+        after.accrued_amount,
+        d("7.30"),
+        "new rate from its effective date"
+    );
 
     let posting = capitalise(&db, account, "2026-01-31")
         .await
@@ -388,8 +399,14 @@ async fn last_day_rate_change_takes_effect_that_day() {
     let account = open_savings(&db).await;
     fund(&db, account, "36500.00", "2026-01-01").await;
 
-    assert_eq!(accrue(&db, account, "2026-01-30").await.accrued_amount, d("3.65"));
-    assert_eq!(accrue(&db, account, "2026-01-31").await.accrued_amount, d("7.30"));
+    assert_eq!(
+        accrue(&db, account, "2026-01-30").await.accrued_amount,
+        d("3.65")
+    );
+    assert_eq!(
+        accrue(&db, account, "2026-01-31").await.accrued_amount,
+        d("7.30")
+    );
 
     let posting = capitalise(&db, account, "2026-01-31")
         .await
@@ -434,7 +451,12 @@ async fn zero_and_negative_balances_post_nothing() {
     // Zero balance.
     let empty = open_savings(&db).await;
     accrue(&db, empty, "2026-01-31").await;
-    assert!(capitalise(&db, empty, "2026-01-31").await.unwrap().is_none());
+    assert!(
+        capitalise(&db, empty, "2026-01-31")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Transient negative (over-reversal, US-002 mechanics).
     let neg = open_savings(&db).await;
@@ -455,12 +477,11 @@ async fn zero_and_negative_balances_post_nothing() {
     assert!(capitalise(&db, neg, "2026-01-31").await.unwrap().is_none());
 
     // No interest movements anywhere.
-    let interest_movements: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM movements WHERE channel LIKE 'interest%'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let interest_movements: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM movements WHERE channel LIKE 'interest%'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(interest_movements, 0);
     assert_eq!(booked(&db, neg, "2026-01-31").await, d("-50.00"));
 }
@@ -478,8 +499,14 @@ async fn mid_period_opening_capitalises_only_what_accrued() {
     fund(&db, account, "36500.00", "2026-01-20").await;
 
     // Before the money arrived: nothing accrues.
-    assert_eq!(accrue(&db, account, "2026-01-10").await.accrued_amount, Decimal::ZERO);
-    assert_eq!(accrue(&db, account, "2026-01-31").await.accrued_amount, d("3.65"));
+    assert_eq!(
+        accrue(&db, account, "2026-01-10").await.accrued_amount,
+        Decimal::ZERO
+    );
+    assert_eq!(
+        accrue(&db, account, "2026-01-31").await.accrued_amount,
+        d("3.65")
+    );
 
     let posting = capitalise(&db, account, "2026-01-31")
         .await
@@ -497,13 +524,22 @@ async fn mid_period_opening_capitalises_only_what_accrued() {
 #[tokio::test]
 async fn advertised_apy_exceeds_nominal_and_compounds_monthly() {
     let apy = interest::advertised_apy(d("0.05"), 2026);
-    assert!(apy > d("0.05"), "monthly capitalisation compounds above nominal: {apy}");
-    assert!(apy < d("0.052"), "sanity ceiling (~5.11% for 5% nominal): {apy}");
+    assert!(
+        apy > d("0.05"),
+        "monthly capitalisation compounds above nominal: {apy}"
+    );
+    assert!(
+        apy < d("0.052"),
+        "sanity ceiling (~5.11% for 5% nominal): {apy}"
+    );
 
     // 366 accrual days compound more than 365.
     let leap = interest::advertised_apy(d("0.05"), 2024);
     assert!(leap > apy, "leap year APY {leap} should exceed {apy}");
 
     assert_eq!(interest::advertised_apy(Decimal::ZERO, 2026), Decimal::ZERO);
-    assert!(interest::advertised_apy(d("0.10"), 2026) > apy, "monotonic in rate");
+    assert!(
+        interest::advertised_apy(d("0.10"), 2026) > apy,
+        "monotonic in rate"
+    );
 }

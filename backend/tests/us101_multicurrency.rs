@@ -83,7 +83,9 @@ async fn deposit_cleared(db: &TestDb, account: Uuid, m: Money, on: &str) -> Uuid
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, mv.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, mv.id, "sys")
+        .await
+        .unwrap();
     mv.id
 }
 
@@ -99,8 +101,12 @@ async fn one_account_holds_independent_balances_per_currency() {
     deposit_cleared(&db, account, money(Currency::Gbp, "100.00"), "2026-02-01").await;
     deposit_cleared(&db, account, money(Currency::Eur, "50.00"), "2026-02-01").await;
 
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(gbp.booked, d("100.00"));
     assert_eq!(eur.booked, d("50.00"));
     assert_eq!(gbp.available, d("100.00"));
@@ -119,10 +125,18 @@ async fn a_credit_in_eur_never_touches_the_gbp_balance() {
 
     deposit_cleared(&db, account, money(Currency::Eur, "250.00"), "2026-02-01").await;
 
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(eur.booked, d("250.00"));
-    assert_eq!(gbp.booked, d("0.00"), "the other currency must not be touched");
+    assert_eq!(
+        gbp.booked,
+        d("0.00"),
+        "the other currency must not be touched"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -138,13 +152,23 @@ async fn holds_are_per_currency_and_do_not_leak_across_balances() {
     let gbp_m = deposit_cleared(&db, account, money(Currency::Gbp, "100.00"), "2026-02-01").await;
     deposit_cleared(&db, account, money(Currency::Eur, "100.00"), "2026-02-01").await;
 
-    deposits::hold_deposit(&db.pool, gbp_m, "review", "risk-1").await.unwrap();
+    deposits::hold_deposit(&db.pool, gbp_m, "review", "risk-1")
+        .await
+        .unwrap();
 
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(gbp.available, d("0.00"));
     assert_eq!(gbp.held, d("100.00"));
-    assert_eq!(eur.available, d("100.00"), "EUR availability must be unaffected");
+    assert_eq!(
+        eur.available,
+        d("100.00"),
+        "EUR availability must be unaffected"
+    );
     assert_eq!(eur.held, d("0.00"));
 }
 
@@ -219,8 +243,11 @@ async fn receiving_details_state_accepted_currencies_and_the_payment_currency_ru
         "details must state the payment-currency rule: {}",
         details.statement
     );
-    assert!(statement.contains("gbp") && statement.contains("eur"),
-        "details must list the accepted currencies: {}", details.statement);
+    assert!(
+        statement.contains("gbp") && statement.contains("eur"),
+        "details must list the accepted currencies: {}",
+        details.statement
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -237,12 +264,19 @@ async fn an_unknown_currency_is_rejected_not_defaulted() {
     // The currency boundary rejects unknown codes: there is no path by
     // which an unrecognised currency can produce a movement.
     assert!(Currency::parse("XYZ").is_err());
-    assert!(Currency::parse("gbp").is_ok(), "case-insensitive at the boundary");
+    assert!(
+        Currency::parse("gbp").is_ok(),
+        "case-insensitive at the boundary"
+    );
 
     // Both eligible balances remain untouched at zero — nothing was
     // guessed into them.
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(gbp.booked, Decimal::ZERO);
     assert_eq!(eur.booked, Decimal::ZERO);
 }

@@ -80,7 +80,9 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     sqlx::query(
         "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
@@ -93,7 +95,11 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     .unwrap();
 
     // The declared mapping (FR-416): one vocabulary, declared per scheme.
-    for (code, state) in [("ACSP", "pending"), ("ACSC", "completed"), ("RJCT", "failed")] {
+    for (code, state) in [
+        ("ACSP", "pending"),
+        ("ACSC", "completed"),
+        ("RJCT", "failed"),
+    ] {
         sqlx::query(
             "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
              VALUES ('fps', $1, $2)",
@@ -338,10 +344,18 @@ async fn failed_payment_always_carries_a_readable_reason() {
     .unwrap();
 
     assert_eq!(view.state, "failed");
-    let reason = view.failure_reason.expect("Failed must carry a readable reason");
-    assert!(reason.len() > 5, "the reason must be a real sentence: {reason}");
+    let reason = view
+        .failure_reason
+        .expect("Failed must carry a readable reason");
+    assert!(
+        reason.len() > 5,
+        "the reason must be a real sentence: {reason}"
+    );
     // And it is plain language, not the scheme code (FR-417).
-    assert!(!reason.contains("RJCT"), "scheme-native codes never surface: {reason}");
+    assert!(
+        !reason.contains("RJCT"),
+        "scheme-native codes never surface: {reason}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +388,9 @@ async fn status_enquiry_is_available() {
     assert_eq!(view.state, "completed");
 
     // Unknown payment: a clear NotFound, never a silent default.
-    let err = payments::payment_status(&db.pool, Uuid::now_v7()).await.unwrap_err();
+    let err = payments::payment_status(&db.pool, Uuid::now_v7())
+        .await
+        .unwrap_err();
     assert!(matches!(err, corebank_backend::error::Error::NotFound(_)));
 
     // The stored row carries the same facts (the row is the record, the

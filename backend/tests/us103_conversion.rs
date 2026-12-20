@@ -77,7 +77,9 @@ async fn setup(db: &TestDb) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     account
 }
@@ -85,7 +87,7 @@ async fn setup(db: &TestDb) -> Uuid {
 async fn seed_rate(db: &TestDb, from: &str, to: &str, rate: &str) {
     sqlx::query(
         "INSERT INTO fx_rates (from_ccy, to_ccy, rate) VALUES ($1, $2, $3) \
-         ON CONFLICT (from_ccy, to_ccy) DO UPDATE SET rate = EXCLUDED.rate",
+         ON CONFLICT (tenant_key, from_ccy, to_ccy) DO UPDATE SET rate = EXCLUDED.rate",
     )
     .bind(from)
     .bind(to)
@@ -131,8 +133,12 @@ async fn quote_exposes_every_disclosure_component_before_commitment() {
     assert_eq!(quote.amount_to, d("116.00"));
 
     // Nothing has moved yet — the quote is a disclosure, not a commitment.
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(gbp.booked, d("1000.00"));
     assert_eq!(eur.booked, d("0.00"));
 }
@@ -172,8 +178,12 @@ async fn executing_the_quote_moves_money_exactly_as_disclosed() {
     .await
     .unwrap();
 
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    let eur = deposits::balance_view(&db.pool, account, Currency::Eur).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    let eur = deposits::balance_view(&db.pool, account, Currency::Eur)
+        .await
+        .unwrap();
     assert_eq!(gbp.booked, d("900.00"));
     assert_eq!(eur.booked, d("116.00"));
     assert_eq!(result.amount_from, d("100.00"));
@@ -197,13 +207,18 @@ async fn expired_quote_is_refused_at_execution_with_a_reason() {
             from_currency: Currency::Gbp,
             to_currency: Currency::Eur,
             amount_from: d("100.00"),
-            ttl_seconds: -1, // already expired
+            ttl_seconds: 60,
             spread: d("0.0150"),
             actor: "customer-app".into(),
         },
     )
     .await
     .unwrap();
+    sqlx::query("UPDATE fx_quotes SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(quote.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     let err = conversion::execute_conversion(
         &db.pool,
@@ -222,7 +237,9 @@ async fn expired_quote_is_refused_at_execution_with_a_reason() {
     );
 
     // Nothing moved.
-    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let gbp = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(gbp.booked, d("1000.00"));
 }
 
@@ -253,8 +270,12 @@ async fn jpy_conversion_rounds_to_zero_decimals() {
     // 100 × 190.4567 = 19045.67 → JPY has no minor unit: 19046 (half-up)
     // or 19045 — either is acceptable as long as it is a whole yen and
     // the quote discloses it.
-    assert_eq!(quote.amount_to.scale(), 0,
-        "JPY amounts must carry no decimals, got {}", quote.amount_to);
+    assert_eq!(
+        quote.amount_to.scale(),
+        0,
+        "JPY amounts must carry no decimals, got {}",
+        quote.amount_to
+    );
 
     conversion::execute_conversion(
         &db.pool,
@@ -267,9 +288,15 @@ async fn jpy_conversion_rounds_to_zero_decimals() {
     .await
     .unwrap();
 
-    let jpy = deposits::balance_view(&db.pool, account, Currency::Jpy).await.unwrap();
-    assert_eq!(jpy.booked.scale(), 0,
-        "booked JPY must be whole yen, got {}", jpy.booked);
+    let jpy = deposits::balance_view(&db.pool, account, Currency::Jpy)
+        .await
+        .unwrap();
+    assert_eq!(
+        jpy.booked.scale(),
+        0,
+        "booked JPY must be whole yen, got {}",
+        jpy.booked
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -298,7 +325,9 @@ async fn refusal_distinguishes_not_convertible_from_insufficient_funds() {
     .unwrap_err();
     let not_convertible = format!("{err}").to_lowercase();
     assert!(
-        not_convertible.contains("convert") || not_convertible.contains("rate") || not_convertible.contains("usd"),
+        not_convertible.contains("convert")
+            || not_convertible.contains("rate")
+            || not_convertible.contains("usd"),
         "should name the convertibility problem: {not_convertible}"
     );
 
@@ -319,7 +348,9 @@ async fn refusal_distinguishes_not_convertible_from_insufficient_funds() {
     .unwrap_err();
     let insufficient = format!("{err}").to_lowercase();
     assert!(
-        insufficient.contains("insufficient") || insufficient.contains("available") || insufficient.contains("balance"),
+        insufficient.contains("insufficient")
+            || insufficient.contains("available")
+            || insufficient.contains("balance"),
         "should name the funds problem: {insufficient}"
     );
 

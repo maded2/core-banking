@@ -97,7 +97,9 @@ async fn deposit_records_channel_counterparty_and_value_date() {
     assert_eq!(m.counterparty.as_deref(), Some("walk-in customer"));
 
     // FR-302: received is booked but not available yet.
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.booked, d("100.00"));
     assert_eq!(view.available, d("0.00"));
     assert_eq!(view.pending, d("100.00"));
@@ -129,20 +131,25 @@ async fn clearing_makes_the_deposit_available() {
     .await
     .unwrap();
 
-    deposits::clear_deposit(&db.pool, m.id, "clearing-system").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "clearing-system")
+        .await
+        .unwrap();
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.booked, d("250.50"));
     assert_eq!(view.available, d("250.50"));
     assert_eq!(view.pending, d("0.00"));
 
     // The transition is a status change on the same movement — never an
     // edit of the money fields (FR-902).
-    let row = sqlx::query("SELECT amount, currency, value_date, status FROM movements WHERE id = $1")
-        .bind(m.id)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let row =
+        sqlx::query("SELECT amount, currency, value_date, status FROM movements WHERE id = $1")
+            .bind(m.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(row.try_get::<Decimal, _>("amount").unwrap(), d("250.50"));
     assert_eq!(row.try_get::<String, _>("status").unwrap(), "cleared");
 }
@@ -172,10 +179,16 @@ async fn hold_reduces_availability_and_release_restores_it() {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "clearing-system").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "clearing-system")
+        .await
+        .unwrap();
 
-    deposits::hold_deposit(&db.pool, m.id, "cheque under review", "risk-1").await.unwrap();
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    deposits::hold_deposit(&db.pool, m.id, "cheque under review", "risk-1")
+        .await
+        .unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.booked, d("500.00"));
     assert_eq!(view.available, d("0.00"));
     assert_eq!(view.held, d("500.00"));
@@ -186,11 +199,18 @@ async fn hold_reduces_availability_and_release_restores_it() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(row.try_get::<String, _>("reason").unwrap(), "cheque under review");
+    assert_eq!(
+        row.try_get::<String, _>("reason").unwrap(),
+        "cheque under review"
+    );
     assert_eq!(row.try_get::<String, _>("status").unwrap(), "held");
 
-    deposits::release_hold(&db.pool, m.id, "risk-1").await.unwrap();
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    deposits::release_hold(&db.pool, m.id, "risk-1")
+        .await
+        .unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("500.00"));
     assert_eq!(view.held, d("0.00"));
 }
@@ -235,13 +255,14 @@ async fn reversal_is_a_linked_movement_not_an_edit() {
     .unwrap();
 
     // Two movements exist: the original credit and the reversal debit.
-    let count: i64 = sqlx::query("SELECT count(*)::bigint AS n FROM movements WHERE account_id = $1")
-        .bind(account)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap()
-        .try_get("n")
-        .unwrap();
+    let count: i64 =
+        sqlx::query("SELECT count(*)::bigint AS n FROM movements WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap();
     assert_eq!(count, 2);
 
     // The reversal is linked to the original and carries the reason.
@@ -250,7 +271,9 @@ async fn reversal_is_a_linked_movement_not_an_edit() {
     assert_eq!(rev.reason.as_deref(), Some("sender recalled the payment"));
 
     // Balance nets to zero; the original movement is untouched.
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.booked, d("0.00"));
     let orig = sqlx::query("SELECT amount, status FROM movements WHERE id = $1")
         .bind(m.id)
@@ -301,12 +324,18 @@ async fn reversal_beyond_available_balance_discloses_a_debt() {
     .unwrap();
     assert_eq!(rev.amount, d("150.00"));
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.booked, d("-50.00"));
     // FR-211: a transient negative is disclosed as a debt.
-    let debt = view.negative_debt.expect("negative balance must be disclosed as debt");
-    assert!(debt.to_lowercase().contains("debt") || debt.to_lowercase().contains("owe"),
-        "disclosure should name the debt: {debt}");
+    let debt = view
+        .negative_debt
+        .expect("negative balance must be disclosed as debt");
+    assert!(
+        debt.to_lowercase().contains("debt") || debt.to_lowercase().contains("owe"),
+        "disclosure should name the debt: {debt}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -341,7 +370,10 @@ async fn deposit_to_a_closed_account_is_refused_with_a_reason() {
     .await
     .unwrap_err();
     let msg = format!("{err}").to_lowercase();
-    assert!(msg.contains("closed"), "reason should say the account is closed: {msg}");
+    assert!(
+        msg.contains("closed"),
+        "reason should say the account is closed: {msg}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -368,7 +400,10 @@ async fn source_of_funds_is_recorded_when_required() {
     )
     .await
     .unwrap();
-    assert_eq!(m.source_of_funds.as_deref(), Some("sale of a vehicle, receipt V-123"));
+    assert_eq!(
+        m.source_of_funds.as_deref(),
+        Some("sale of a vehicle, receipt V-123")
+    );
 
     // And it survives: the stored row carries it.
     let row = sqlx::query("SELECT source_of_funds FROM movements WHERE id = $1")
@@ -376,10 +411,11 @@ async fn source_of_funds_is_recorded_when_required() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert!(row
-        .try_get::<Option<String>, _>("source_of_funds")
-        .unwrap()
-        .is_some());
+    assert!(
+        row.try_get::<Option<String>, _>("source_of_funds")
+            .unwrap()
+            .is_some()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -392,37 +428,83 @@ async fn movements_reconcile_to_the_booked_balance() {
     let account = open_current(&db, &["GBP"]).await;
 
     // 100 received, not cleared.
-    deposits::deposit(&db.pool, DepositRequest {
-        idempotency_key: Uuid::now_v7().to_string(),
-        account_id: account, money: gbp("100.00"), channel: "cash".into(),
-        counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
-        source_of_funds: None, actor: "t".into(),
-    }).await.unwrap();
+    deposits::deposit(
+        &db.pool,
+        DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: account,
+            money: gbp("100.00"),
+            channel: "cash".into(),
+            counterparty: None,
+            value_date: date("2026-02-01"),
+            booking_date: date("2026-02-01"),
+            source_of_funds: None,
+            actor: "t".into(),
+        },
+    )
+    .await
+    .unwrap();
 
     // 200 cleared then held.
-    let m2 = deposits::deposit(&db.pool, DepositRequest {
-        idempotency_key: Uuid::now_v7().to_string(),
-        account_id: account, money: gbp("200.00"), channel: "cheque".into(),
-        counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
-        source_of_funds: None, actor: "t".into(),
-    }).await.unwrap();
-    deposits::clear_deposit(&db.pool, m2.id, "sys").await.unwrap();
-    deposits::hold_deposit(&db.pool, m2.id, "review", "risk").await.unwrap();
+    let m2 = deposits::deposit(
+        &db.pool,
+        DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: account,
+            money: gbp("200.00"),
+            channel: "cheque".into(),
+            counterparty: None,
+            value_date: date("2026-02-01"),
+            booking_date: date("2026-02-01"),
+            source_of_funds: None,
+            actor: "t".into(),
+        },
+    )
+    .await
+    .unwrap();
+    deposits::clear_deposit(&db.pool, m2.id, "sys")
+        .await
+        .unwrap();
+    deposits::hold_deposit(&db.pool, m2.id, "review", "risk")
+        .await
+        .unwrap();
 
     // 50 cleared, then fully reversed.
-    let m3 = deposits::deposit(&db.pool, DepositRequest {
-        idempotency_key: Uuid::now_v7().to_string(),
-        account_id: account, money: gbp("50.00"), channel: "cash".into(),
-        counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
-        source_of_funds: None, actor: "t".into(),
-    }).await.unwrap();
-    deposits::clear_deposit(&db.pool, m3.id, "sys").await.unwrap();
-    deposits::reverse_deposit(&db.pool, ReverseRequest {
-        movement_id: m3.id, amount: gbp("50.00"), reason: "recall".into(),
-        value_date: date("2026-02-02"), actor: "ops".into(),
-    }).await.unwrap();
+    let m3 = deposits::deposit(
+        &db.pool,
+        DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: account,
+            money: gbp("50.00"),
+            channel: "cash".into(),
+            counterparty: None,
+            value_date: date("2026-02-01"),
+            booking_date: date("2026-02-01"),
+            source_of_funds: None,
+            actor: "t".into(),
+        },
+    )
+    .await
+    .unwrap();
+    deposits::clear_deposit(&db.pool, m3.id, "sys")
+        .await
+        .unwrap();
+    deposits::reverse_deposit(
+        &db.pool,
+        ReverseRequest {
+            movement_id: m3.id,
+            amount: gbp("50.00"),
+            reason: "recall".into(),
+            value_date: date("2026-02-02"),
+            actor: "ops".into(),
+        },
+    )
+    .await
+    .unwrap();
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     // booked = 100 + 200 + 50 - 50 = 300; available = booked - held(200)
     // - pending(100) = 0 — the cleared 50 was reversed, so nothing is
     // spendable.
@@ -455,12 +537,22 @@ async fn deposits_are_audited_with_actor() {
     let db = TestDb::new().await;
     let account = open_current(&db, &["GBP"]).await;
 
-    let m = deposits::deposit(&db.pool, DepositRequest {
-        idempotency_key: Uuid::now_v7().to_string(),
-        account_id: account, money: gbp("10.00"), channel: "cash".into(),
-        counterparty: None, value_date: date("2026-02-01"), booking_date: date("2026-02-01"),
-        source_of_funds: None, actor: "teller-42".into(),
-    }).await.unwrap();
+    let m = deposits::deposit(
+        &db.pool,
+        DepositRequest {
+            idempotency_key: Uuid::now_v7().to_string(),
+            account_id: account,
+            money: gbp("10.00"),
+            channel: "cash".into(),
+            counterparty: None,
+            value_date: date("2026-02-01"),
+            booking_date: date("2026-02-01"),
+            source_of_funds: None,
+            actor: "teller-42".into(),
+        },
+    )
+    .await
+    .unwrap();
 
     let actor: String = sqlx::query_scalar(
         "SELECT actor FROM audit_log WHERE action = 'deposit_recorded' \

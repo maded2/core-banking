@@ -122,7 +122,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn beneficiary(db: &TestDb, account: Uuid) -> Uuid {
@@ -228,8 +230,12 @@ async fn a_replayed_deposit_returns_the_original_movement() {
         actor: "teller".into(),
     };
 
-    let m1 = deposits::deposit(&db.pool, dep("dep-replay-1")).await.unwrap();
-    let m2 = deposits::deposit(&db.pool, dep("dep-replay-1")).await.unwrap();
+    let m1 = deposits::deposit(&db.pool, dep("dep-replay-1"))
+        .await
+        .unwrap();
+    let m2 = deposits::deposit(&db.pool, dep("dep-replay-1"))
+        .await
+        .unwrap();
     assert_eq!(m2.id, m1.id, "the replay returns the original movement");
     assert_eq!(m2.amount, m1.amount);
 
@@ -268,8 +274,12 @@ async fn a_replayed_credit_applies_once() {
         actor: "message-router".into(),
     };
 
-    let o1 = credits::credit(&db.pool, cred("credit-replay-1")).await.unwrap();
-    let o2 = credits::credit(&db.pool, cred("credit-replay-1")).await.unwrap();
+    let o1 = credits::credit(&db.pool, cred("credit-replay-1"))
+        .await
+        .unwrap();
+    let o2 = credits::credit(&db.pool, cred("credit-replay-1"))
+        .await
+        .unwrap();
     match (&o1, &o2) {
         (
             CreditOutcome::Applied {
@@ -328,8 +338,12 @@ async fn a_replayed_credit_on_a_frozen_account_suspends_once() {
         actor: "message-router".into(),
     };
 
-    let o1 = credits::credit(&db.pool, cred("credit-susp-1")).await.unwrap();
-    let o2 = credits::credit(&db.pool, cred("credit-susp-1")).await.unwrap();
+    let o1 = credits::credit(&db.pool, cred("credit-susp-1"))
+        .await
+        .unwrap();
+    let o2 = credits::credit(&db.pool, cred("credit-susp-1"))
+        .await
+        .unwrap();
     match (&o1, &o2) {
         (
             CreditOutcome::Suspended {
@@ -394,9 +408,13 @@ async fn a_replayed_conversion_executes_once() {
         actor: "customer-app".into(),
     };
 
-    let r1 = conversion::execute_conversion(&db.pool, ex()).await.unwrap();
+    let r1 = conversion::execute_conversion(&db.pool, ex())
+        .await
+        .unwrap();
     assert!(!r1.duplicated);
-    let r2 = conversion::execute_conversion(&db.pool, ex()).await.unwrap();
+    let r2 = conversion::execute_conversion(&db.pool, ex())
+        .await
+        .unwrap();
     assert!(r2.duplicated, "the replay must be recognised");
     assert_eq!(r2.debit_movement_id, r1.debit_movement_id);
     assert_eq!(r2.credit_movement_id, r1.credit_movement_id);
@@ -429,10 +447,12 @@ async fn a_replayed_conversion_executes_once() {
 #[tokio::test]
 async fn the_same_key_under_two_tenants_is_two_commands() {
     let db = TestDb::new().await;
-    sqlx::query("INSERT INTO tenants (tenant_key, name, actor) VALUES ('acme', 'Acme Bank', 'test')")
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (tenant_key, name, actor) VALUES ('acme', 'Acme Bank', 'test')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     seed_product(&db, "CURRENT", &["GBP"]).await;
     seed_tenant_product(&db, "acme", "ACME-CURRENT", &["GBP"]).await;
     let platform_acct = open_acct(&db, "CURRENT").await;
@@ -465,7 +485,9 @@ async fn the_same_key_under_two_tenants_is_two_commands() {
         actor: "teller".into(),
     };
 
-    let m1 = deposits::deposit(&db.pool, dep(platform_acct)).await.unwrap();
+    let m1 = deposits::deposit(&db.pool, dep(platform_acct))
+        .await
+        .unwrap();
     let m2 = deposits::deposit(&db.pool, dep(acme_acct)).await.unwrap();
     assert_ne!(
         m1.id, m2.id,
@@ -585,12 +607,11 @@ async fn an_interrupted_batch_resumes_its_pending_items() {
     assert_eq!(result.items[0].reason.as_deref(), Some("scheme refused"));
 
     // The batch is closed and the key now carries the completed outcome.
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM payment_batches WHERE id = $1")
-            .bind(batch_id)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM payment_batches WHERE id = $1")
+        .bind(batch_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(status, "closed");
     let op_status: String = sqlx::query_scalar(
         "SELECT result->>'status' FROM operations \

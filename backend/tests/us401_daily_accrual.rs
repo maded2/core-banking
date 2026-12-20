@@ -89,7 +89,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str, value: &s
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn accrue(db: &TestDb, account: Uuid, ccy: Currency, on: &str) -> interest::Accrual {
@@ -195,14 +197,9 @@ async fn same_day_accrual_is_idempotent() {
     assert!(!second.created);
     assert_eq!(second.id, first.id);
 
-    let total = interest::accrued_interest(
-        &db.pool,
-        account,
-        Currency::Gbp,
-        date("2026-01-15"),
-    )
-    .await
-    .unwrap();
+    let total = interest::accrued_interest(&db.pool, account, Currency::Gbp, date("2026-01-15"))
+        .await
+        .unwrap();
     assert_eq!(total, d("3.65"), "one day accrued, not two");
 }
 

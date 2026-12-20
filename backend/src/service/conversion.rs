@@ -18,12 +18,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::money::Currency;
-use crate::service::balance;
-use crate::service::deposits;
-use crate::service::limits;
-use crate::service::outbox;
-use crate::service::tenancy;
+use crate::money::{Currency, Money};
+use crate::service::{authority, balance, deposits, limits, outbox, tenancy, transfers};
 
 pub struct QuoteRequest {
     pub account_id: Uuid,
@@ -75,10 +71,22 @@ pub struct ConversionResult {
 /// Refusals distinguish "not convertible" from "insufficient funds"
 /// (FR-217) — different reasons, never one generic error.
 pub async fn quote_conversion(pool: &PgPool, req: QuoteRequest) -> Result<Quote> {
+    if req.amount_from <= Decimal::ZERO {
+        return Err(Error::validation("conversion amount must be positive"));
+    }
+    Money::new(req.amount_from, req.from_currency)?;
+    if req.ttl_seconds <= 0 {
+        return Err(Error::validation("quote ttl_seconds must be positive"));
+    }
+    if req.spread < Decimal::ZERO {
+        return Err(Error::validation("conversion spread cannot be negative"));
+    }
+    let tenant = tenancy::require_active_account_tenant(pool, req.account_id).await?;
     // FR-217: "not convertible" — no rate exists for this pair.
     let rate = sqlx::query_scalar::<_, Decimal>(
-        "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+        "SELECT rate FROM fx_rates WHERE tenant_key = $1 AND from_ccy = $2 AND to_ccy = $3",
     )
+    .bind(&tenant)
     .bind(req.from_currency.code())
     .bind(req.to_currency.code())
     .fetch_optional(pool)
@@ -110,6 +118,12 @@ pub async fn quote_conversion(pool: &PgPool, req: QuoteRequest) -> Result<Quote>
     // FR-206 / DR-16: rounding to the target currency's minor unit —
     // zero-decimal JPY included.
     let amount_to = (req.amount_from * effective).round_dp(req.to_currency.exponent());
+    if amount_to <= Decimal::ZERO {
+        return Err(Error::refused(format!(
+            "conversion amount {} {} rounds to zero {} — amount is too small to convert",
+            req.amount_from, req.from_currency, req.to_currency
+        )));
+    }
 
     let id = Uuid::now_v7();
     let quoted_at = Utc::now();
@@ -151,10 +165,11 @@ pub async fn quote_conversion(pool: &PgPool, req: QuoteRequest) -> Result<Quote>
 
 /// Execute a quote. FR-207: an expired quote is refused with a disclosed
 /// reason and moves nothing. FR-205: the money moves exactly as disclosed.
+#[tracing::instrument(skip(pool, req), fields(quote_id = %req.quote_id, idempotency_key = %req.idempotency_key))]
 pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<ConversionResult> {
     let row = sqlx::query(
-        "SELECT account_id, from_ccy, to_ccy, amount_from, rate, spread, amount_to, \
-         expires_at, status FROM fx_quotes WHERE id = $1",
+        "SELECT account_id, credit_account, from_ccy, to_ccy, amount_from, rate, spread, \
+         amount_to, expires_at, status FROM fx_quotes WHERE id = $1",
     )
     .bind(req.quote_id)
     .fetch_optional(pool)
@@ -162,6 +177,12 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .ok_or_else(|| Error::NotFound(format!("quote {}", req.quote_id)))?;
 
     let account_id: Uuid = row.try_get("account_id")?;
+    let credit_account: Option<Uuid> = row.try_get("credit_account")?;
+    if credit_account.is_some() {
+        return Err(Error::refused(
+            "this quote is for a cross-currency transfer and cannot be executed as a single-account conversion",
+        ));
+    }
     let from_currency = Currency::parse(&row.try_get::<String, _>("from_ccy")?)?;
     let to_currency = Currency::parse(&row.try_get::<String, _>("to_ccy")?)?;
     let amount_from: Decimal = row.try_get("amount_from")?;
@@ -171,10 +192,8 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
 
     // FR-411 / TR-14: a replayed execution returns the original outcome —
     // the quote is executed once; the replay never re-claims it.
-    let tenant = tenancy::tenant_of_account(pool, account_id).await?;
-    if let Some(stored) =
-        tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
-    {
+    let tenant = tenancy::require_active_account_tenant(pool, account_id).await?;
+    if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await? {
         let malformed = |field: &str| {
             Error::validation(format!("stored conversion result is malformed: {field}"))
         };
@@ -209,7 +228,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     // FR-207: the quote is no longer valid at execution — defined and
     // disclosed behaviour: refuse, mark expired, move nothing.
     if Utc::now() > expires_at {
-        sqlx::query("UPDATE fx_quotes SET status = 'expired' WHERE id = $1")
+        sqlx::query("UPDATE fx_quotes SET status = 'expired' WHERE id = $1 AND status = 'open'")
             .bind(req.quote_id)
             .execute(pool)
             .await?;
@@ -219,15 +238,26 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
         )));
     }
 
+    let today = Utc::now().date_naive();
+    // FR-107 / FR-104 / FR-105: lifecycle and initiate mandate at execution.
+    authority::require_initiate(
+        pool,
+        account_id,
+        &req.actor,
+        from_currency.code(),
+        amount_from,
+        today,
+    )
+    .await?;
+
     // WS 2.4 / FR-106: joint-account operating instructions gate the
     // conversion at the moment of execution — the approval rail covers
     // transfers, so a conversion refuses directly.
-    let instructions: Option<String> = sqlx::query_scalar(
-        "SELECT operating_instructions FROM accounts WHERE id = $1",
-    )
-    .bind(account_id)
-    .fetch_optional(pool)
-    .await?;
+    let instructions: Option<String> =
+        sqlx::query_scalar("SELECT operating_instructions FROM accounts WHERE id = $1")
+            .bind(account_id)
+            .fetch_optional(pool)
+            .await?;
     if instructions.as_deref() == Some("all") {
         return Err(Error::refused(
             "joint-account operating instructions 'all' require a second holder's \
@@ -266,17 +296,8 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     // other — the customer's limits apply. Fast path here; the
     // authoritative re-check runs in the transaction under the owner lock.
     let outflow_customer = limits::legal_owner(pool, account_id).await?;
-    let today = Utc::now().date_naive();
     if let Some(customer) = outflow_customer {
-        limits::check_outflow(
-            pool,
-            customer,
-            from_currency,
-            amount_from,
-            today,
-            &tenant,
-        )
-        .await?;
+        limits::check_outflow(pool, customer, from_currency, amount_from, today, &tenant).await?;
     }
 
     let debit_id = Uuid::now_v7();
@@ -289,12 +310,11 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     // money moving. The claim is the serialisation point: the quote row is
     // locked first, then the balance row — consistently ordered across both
     // conversion paths, so deadlocks stay impossible.
-    let claimed = sqlx::query(
-        "UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'",
-    )
-    .bind(req.quote_id)
-    .execute(&mut *tx)
-    .await?;
+    let claimed =
+        sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'")
+            .bind(req.quote_id)
+            .execute(&mut *tx)
+            .await?;
     if claimed.rows_affected() == 0 {
         let current: String = sqlx::query_scalar("SELECT status FROM fx_quotes WHERE id = $1")
             .bind(req.quote_id)
@@ -308,12 +328,11 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
 
     // WS 2.6 (TR-08): the quote's disclosed rate and spread ride with
     // the legs — the GL derives its FX position from the event, not a join.
-    let (rate, spread): (Decimal, Decimal) = sqlx::query_as(
-        "SELECT rate, spread FROM fx_quotes WHERE id = $1",
-    )
-    .bind(req.quote_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (rate, spread): (Decimal, Decimal) =
+        sqlx::query_as("SELECT rate, spread FROM fx_quotes WHERE id = $1")
+            .bind(req.quote_id)
+            .fetch_one(&mut *tx)
+            .await?;
 
     // WS 2.3: the funds re-check is authoritative under the row lock — the
     // balance may have moved since the pool-level check above.
@@ -324,8 +343,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .bind(from_currency.code())
     .fetch_optional(&mut *tx)
     .await?;
-    let figs =
-        balance::compute_balance_snapshot(&mut *tx, account_id, from_currency, None).await?;
+    let figs = balance::compute_balance_snapshot(&mut *tx, account_id, from_currency, None).await?;
     if amount_from > figs.available {
         return Err(Error::refused(format!(
             "insufficient available balance in {}: available {}, requested {}",
@@ -507,10 +525,36 @@ pub async fn quote_cross_currency_transfer(
     pool: &PgPool,
     req: CrossCurrencyTransferRequest,
 ) -> Result<CrossCurrencyQuote> {
+    if req.amount_from <= Decimal::ZERO {
+        return Err(Error::validation("conversion amount must be positive"));
+    }
+    Money::new(req.amount_from, req.from_currency)?;
+    if req.ttl_seconds <= 0 {
+        return Err(Error::validation("quote ttl_seconds must be positive"));
+    }
+    if req.spread < Decimal::ZERO {
+        return Err(Error::validation("conversion spread cannot be negative"));
+    }
+    let from_tenant = tenancy::require_active_account_tenant(pool, req.from_account).await?;
+    let to_tenant = tenancy::require_active_account_tenant(pool, req.to_account).await?;
+    if from_tenant != to_tenant {
+        return Err(Error::refused(
+            "cross-tenant cross-currency transfers are not permitted (FR-1008)",
+        ));
+    }
+    // FR-504: cross-currency transfers are own-account only.
+    if transfers::classify_ownership(pool, req.from_account, req.to_account, Utc::now()).await?
+        != transfers::OwnershipClass::SameOwner
+    {
+        return Err(Error::refused(
+            "cross-currency transfers are permitted only between own accounts with the same legal owner (FR-504)",
+        ));
+    }
     // FR-217 style: "not convertible" — no rate exists for this pair.
     let rate = sqlx::query_scalar::<_, Decimal>(
-        "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+        "SELECT rate FROM fx_rates WHERE tenant_key = $1 AND from_ccy = $2 AND to_ccy = $3",
     )
+    .bind(&from_tenant)
     .bind(req.from_currency.code())
     .bind(req.to_currency.code())
     .fetch_optional(pool)
@@ -541,6 +585,12 @@ pub async fn quote_cross_currency_transfer(
 
     // FR-206 / DR-16: rounding to the target currency's minor unit.
     let amount_to = (req.amount_from * effective).round_dp(req.to_currency.exponent());
+    if amount_to <= Decimal::ZERO {
+        return Err(Error::refused(format!(
+            "conversion amount {} {} rounds to zero {} — amount is too small to convert",
+            req.amount_from, req.from_currency, req.to_currency
+        )));
+    }
 
     let quote_id = Uuid::now_v7();
     let quoted_at = Utc::now();
@@ -602,6 +652,14 @@ pub async fn execute_cross_currency_transfer(
     let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
     let status: String = row.try_get("status")?;
 
+    let from_tenant = tenancy::require_active_account_tenant(pool, from_account).await?;
+    let to_tenant = tenancy::require_active_account_tenant(pool, to_account).await?;
+    if from_tenant != to_tenant {
+        return Err(Error::refused(
+            "cross-tenant cross-currency transfers are not permitted (FR-1008)",
+        ));
+    }
+
     if status != "open" {
         return Err(Error::refused(format!(
             "quote {quote_id} is {status}; it can no longer be executed"
@@ -610,7 +668,7 @@ pub async fn execute_cross_currency_transfer(
 
     // FR-207: an expired quote is refused, marked, and moves nothing.
     if Utc::now() > expires_at {
-        sqlx::query("UPDATE fx_quotes SET status = 'expired' WHERE id = $1")
+        sqlx::query("UPDATE fx_quotes SET status = 'expired' WHERE id = $1 AND status = 'open'")
             .bind(quote_id)
             .execute(pool)
             .await?;
@@ -620,15 +678,42 @@ pub async fn execute_cross_currency_transfer(
         )));
     }
 
+    let today = Utc::now().date_naive();
+    // FR-107 / FR-104 / FR-105: lifecycle and initiate mandate at execution.
+    authority::require_initiate(
+        pool,
+        from_account,
+        actor,
+        from_currency.code(),
+        amount_from,
+        today,
+    )
+    .await?;
+    authority::require_lifecycle(
+        pool,
+        to_account,
+        authority::Operation::Inbound,
+        "destination account",
+    )
+    .await?;
+
+    // FR-504: cross-currency transfers are own-account only.
+    if transfers::classify_ownership(pool, from_account, to_account, Utc::now()).await?
+        != transfers::OwnershipClass::SameOwner
+    {
+        return Err(Error::refused(
+            "cross-currency transfers are permitted only between own accounts with the same legal owner (FR-504)",
+        ));
+    }
+
     // WS 2.4 / FR-106: joint-account operating instructions gate the
     // cross-currency transfer at the moment of execution — the approval
     // rail covers plain transfers, so this refuses directly.
-    let instructions: Option<String> = sqlx::query_scalar(
-        "SELECT operating_instructions FROM accounts WHERE id = $1",
-    )
-    .bind(from_account)
-    .fetch_optional(pool)
-    .await?;
+    let instructions: Option<String> =
+        sqlx::query_scalar("SELECT operating_instructions FROM accounts WHERE id = $1")
+            .bind(from_account)
+            .fetch_optional(pool)
+            .await?;
     if instructions.as_deref() == Some("all") {
         return Err(Error::refused(
             "joint-account operating instructions 'all' require a second holder's \
@@ -638,8 +723,8 @@ pub async fn execute_cross_currency_transfer(
 
     // WS 2.4 / TR-17: a cross-currency transfer never crosses tenant
     // boundaries — the accounts' products place them in their tenants.
-    let from_tenant = tenancy::tenant_of_account(pool, from_account).await?;
-    let to_tenant = tenancy::tenant_of_account(pool, to_account).await?;
+    let from_tenant = tenancy::require_active_account_tenant(pool, from_account).await?;
+    let to_tenant = tenancy::require_active_account_tenant(pool, to_account).await?;
     if to_tenant != from_tenant {
         return Err(Error::refused(format!(
             "a cross-currency transfer cannot cross tenants ({from_tenant} → {to_tenant}) — \
@@ -679,7 +764,6 @@ pub async fn execute_cross_currency_transfer(
     // customer's limits apply. Fast path here; the authoritative re-check
     // runs in the transaction under the owner lock.
     let outflow_customer = limits::legal_owner(pool, from_account).await?;
-    let today = Utc::now().date_naive();
     if let Some(customer) = outflow_customer {
         limits::check_outflow(
             pool,
@@ -701,12 +785,11 @@ pub async fn execute_cross_currency_transfer(
     // 'executed'; a concurrent loser sees zero rows and is refused without
     // money moving (same serialisation point as the plain conversion path:
     // quote row first, then balance row).
-    let claimed = sqlx::query(
-        "UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'",
-    )
-    .bind(quote_id)
-    .execute(&mut *tx)
-    .await?;
+    let claimed =
+        sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'")
+            .bind(quote_id)
+            .execute(&mut *tx)
+            .await?;
     if claimed.rows_affected() == 0 {
         let current: String = sqlx::query_scalar("SELECT status FROM fx_quotes WHERE id = $1")
             .bind(quote_id)
@@ -719,12 +802,11 @@ pub async fn execute_cross_currency_transfer(
 
     // WS 2.6 (TR-08): the quote's disclosed rate and spread ride with
     // the legs — the GL derives its FX position from the event, not a join.
-    let (rate, spread): (Decimal, Decimal) = sqlx::query_as(
-        "SELECT rate, spread FROM fx_quotes WHERE id = $1",
-    )
-    .bind(quote_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (rate, spread): (Decimal, Decimal) =
+        sqlx::query_as("SELECT rate, spread FROM fx_quotes WHERE id = $1")
+            .bind(quote_id)
+            .fetch_one(&mut *tx)
+            .await?;
 
     // WS 2.3: the funds re-check is authoritative under the row lock — the
     // balance may have moved since the pool-level check above.

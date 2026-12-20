@@ -1,11 +1,14 @@
-.PHONY: up down ps logs psql build run test emu-start emu-stop
+.PHONY: up down ps logs psql build run test fmt clippy check migrate emu-start emu-stop
 
 COMPOSE := docker compose -f dev/docker-compose.yml --env-file dev/.env
 
-up: ## start pulsar (postgres runs under localemu/RDS, eks under localemu/k3d)
+dev/.env:
+	@if [ ! -f dev/.env ] && [ -f dev/.env.example ]; then cp dev/.env.example dev/.env; fi
+
+up: dev/.env ## start local postgres + pulsar
 	$(COMPOSE) up -d
 
-down: ## stop pulsar (volumes kept)
+down: ## stop local containers (volumes kept)
 	$(COMPOSE) down
 
 ps:
@@ -14,8 +17,8 @@ ps:
 logs:
 	$(COMPOSE) logs -f
 
-psql: ## open a psql shell into the emulated RDS instance
-	docker exec -it localemu-rds-corebank psql -U $${RDS_USER:-corebank} -d $${RDS_DB:-corebank}
+psql: ## open a psql shell into the local postgres instance
+	docker exec -it cb-postgres psql -U $${POSTGRES_USER:-corebank} -d $${POSTGRES_DB:-corebank}
 
 emu-start: ## start localemu (EKS via k3d + real-engine RDS)
 	RDS_DOCKER_BACKEND=1 EKS_K8S_PROVIDER=k3d localemu start -d
@@ -28,6 +31,17 @@ build: ## cargo build
 
 run: ## cargo run
 	cargo run --manifest-path backend/Cargo.toml
+
+fmt: ## check rustfmt formatting
+	cargo fmt --manifest-path backend/Cargo.toml --all -- --check
+
+clippy: ## run clippy with -D warnings
+	cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
+
+check: fmt clippy ## run fmt check and clippy
+
+migrate: ## run sqlx migrations against DATABASE_URL
+	cargo sqlx migrate run --source backend/migrations
 
 test:
 	cargo test --manifest-path backend/Cargo.toml

@@ -106,8 +106,7 @@ async fn opening(
             currency: ccy.into(),
             opening_balance: d(balance),
             opening_accrued: accrued.map(d),
-            accrued_disclosure: accrued
-                .map(|_| "source-stated monthly simple".into()),
+            accrued_disclosure: accrued.map(|_| "source-stated monthly simple".into()),
         },
     )
     .await
@@ -157,12 +156,26 @@ async fn dry_run_reports_differences_before_commitment() {
 
     // The source's own totals: the account matches; the currency total
     // does not; an accrued figure is declared for a currency not carried.
-    total(&db, batch, ControlTotalScope::Account, Some("SRC-1"), "GBP", "1000.00")
-        .await
-        .unwrap();
-    total(&db, batch, ControlTotalScope::Currency, None, "GBP", "900.00")
-        .await
-        .unwrap();
+    total(
+        &db,
+        batch,
+        ControlTotalScope::Account,
+        Some("SRC-1"),
+        "GBP",
+        "1000.00",
+    )
+    .await
+    .unwrap();
+    total(
+        &db,
+        batch,
+        ControlTotalScope::Currency,
+        None,
+        "GBP",
+        "900.00",
+    )
+    .await
+    .unwrap();
     total(&db, batch, ControlTotalScope::Accrued, None, "EUR", "5.00")
         .await
         .unwrap();
@@ -209,12 +222,26 @@ async fn commit_gate_blocks_unexplained_then_explained_passes() {
     seed_product(&db).await;
     let batch = book(&db, "v1").await;
     opening(&db, batch, "SRC-1", "GBP", "1000.00", None).await;
-    total(&db, batch, ControlTotalScope::Account, Some("SRC-1"), "GBP", "1000.00")
-        .await
-        .unwrap();
-    total(&db, batch, ControlTotalScope::Currency, None, "GBP", "900.00")
-        .await
-        .unwrap();
+    total(
+        &db,
+        batch,
+        ControlTotalScope::Account,
+        Some("SRC-1"),
+        "GBP",
+        "1000.00",
+    )
+    .await
+    .unwrap();
+    total(
+        &db,
+        batch,
+        ControlTotalScope::Currency,
+        None,
+        "GBP",
+        "900.00",
+    )
+    .await
+    .unwrap();
 
     // The gate: an unexplained difference beyond tolerance blocks...
     let err = commit_res(&db, batch).await.unwrap_err();
@@ -231,11 +258,11 @@ async fn commit_gate_blocks_unexplained_then_explained_passes() {
     assert_eq!(status, "staged", "the book did not commit");
 
     // ...an unknown difference key is not explainable.
-    assert!(migration::explain_difference(
-        &db.pool, batch, "currency:EUR", "nonsense", "ops",
-    )
-    .await
-    .is_err());
+    assert!(
+        migration::explain_difference(&db.pool, batch, "currency:EUR", "nonsense", "ops",)
+            .await
+            .is_err()
+    );
 
     // ...and an explained difference lets the cut-over through — the
     // explanation is on the record (FR-1107).
@@ -268,10 +295,12 @@ async fn commit_gate_blocks_unexplained_then_explained_passes() {
     .await
     .unwrap();
     assert_eq!(explained, 1);
-    assert!(sqlx::query("UPDATE migration_exceptions SET reason = 'x'")
-        .execute(&db.pool)
-        .await
-        .is_err());
+    assert!(
+        sqlx::query("UPDATE migration_exceptions SET reason = 'x'")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -289,9 +318,16 @@ async fn tolerances_admit_small_differences() {
     // 0.005 apart — inside the tolerance: commit-ready.
     let batch = book(&db, "v1").await;
     opening(&db, batch, "SRC-1", "GBP", "1000.00", None).await;
-    total(&db, batch, ControlTotalScope::Currency, None, "GBP", "1000.005000")
-        .await
-        .unwrap();
+    total(
+        &db,
+        batch,
+        ControlTotalScope::Currency,
+        None,
+        "GBP",
+        "1000.005000",
+    )
+    .await
+    .unwrap();
     let report = dry(&db, batch).await.unwrap();
     assert!(report.diffs.iter().all(|x| !x.beyond_tolerance));
     assert!(report.commit_ready);
@@ -300,9 +336,16 @@ async fn tolerances_admit_small_differences() {
     // 0.02 apart — outside: blocking until explained.
     let batch2 = book(&db, "v2").await;
     opening(&db, batch2, "SRC-1", "GBP", "1000.00", None).await;
-    total(&db, batch2, ControlTotalScope::Currency, None, "GBP", "1000.02")
-        .await
-        .unwrap();
+    total(
+        &db,
+        batch2,
+        ControlTotalScope::Currency,
+        None,
+        "GBP",
+        "1000.02",
+    )
+    .await
+    .unwrap();
     let report2 = dry(&db, batch2).await.unwrap();
     assert!(!report2.commit_ready);
     assert!(commit_res(&db, batch2).await.is_err());
@@ -319,12 +362,16 @@ async fn tolerances_admit_small_differences() {
     .await
     .unwrap();
     assert!(audited >= 2);
-    assert!(migration::set_reconciliation_tolerance(&db.pool, "balance", d("-1.00"), "risk")
-        .await
-        .is_err());
-    assert!(migration::set_reconciliation_tolerance(&db.pool, "vibes", d("1.00"), "risk")
-        .await
-        .is_err());
+    assert!(
+        migration::set_reconciliation_tolerance(&db.pool, "balance", d("-1.00"), "risk")
+            .await
+            .is_err()
+    );
+    assert!(
+        migration::set_reconciliation_tolerance(&db.pool, "vibes", d("1.00"), "risk")
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -339,10 +386,19 @@ async fn accruals_reconcile_with_their_tolerance() {
     // Exact: the carried accrual matches the declared figure.
     let batch = book(&db, "v1").await;
     opening(&db, batch, "SRC-1", "GBP", "1000.00", Some("2.25")).await;
-    total(&db, batch, ControlTotalScope::Account, Some("SRC-1"), "GBP", "1000.00")
+    total(
+        &db,
+        batch,
+        ControlTotalScope::Account,
+        Some("SRC-1"),
+        "GBP",
+        "1000.00",
+    )
+    .await
+    .unwrap();
+    total(&db, batch, ControlTotalScope::Accrued, None, "GBP", "2.25")
         .await
         .unwrap();
-    total(&db, batch, ControlTotalScope::Accrued, None, "GBP", "2.25").await.unwrap();
     let report = dry(&db, batch).await.unwrap();
     assert_eq!(report.blocking, 0);
     assert!(report.commit_ready);
@@ -351,7 +407,9 @@ async fn accruals_reconcile_with_their_tolerance() {
     // 0.05 apart, no accrual tolerance yet: blocking.
     let batch2 = book(&db, "v2").await;
     opening(&db, batch2, "SRC-2", "GBP", "500.00", Some("3.00")).await;
-    total(&db, batch2, ControlTotalScope::Accrued, None, "GBP", "3.05").await.unwrap();
+    total(&db, batch2, ControlTotalScope::Accrued, None, "GBP", "3.05")
+        .await
+        .unwrap();
     let r1 = dry(&db, batch2).await.unwrap();
     assert!(!r1.commit_ready);
     assert!(commit_res(&db, batch2).await.is_err());
@@ -398,8 +456,14 @@ async fn a14_declared_exception_bounds_the_migration() {
     assert!(report.commit_ready);
     commit_res(&db, batch).await.unwrap();
     let disc = migration::seam_disclosure(&db.pool, batch).await.unwrap();
-    assert_eq!(disc["control_totals"]["declared_exception"], serde_json::json!(true));
-    assert_eq!(disc["control_totals"]["reconciled"], serde_json::json!(false));
+    assert_eq!(
+        disc["control_totals"]["declared_exception"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        disc["control_totals"]["reconciled"],
+        serde_json::json!(false)
+    );
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action = 'migration_exception_declared'",
     )
@@ -410,12 +474,16 @@ async fn a14_declared_exception_bounds_the_migration() {
 
     // Nonsense scopes and reasonless exceptions are refused.
     let batch2 = book(&db, "v2").await;
-    assert!(migration::declare_migration_exception(&db.pool, batch2, "vibes", "r", "a")
-        .await
-        .is_err());
-    assert!(migration::declare_migration_exception(&db.pool, batch2, "control_totals", "   ", "a")
-        .await
-        .is_err());
+    assert!(
+        migration::declare_migration_exception(&db.pool, batch2, "vibes", "r", "a")
+            .await
+            .is_err()
+    );
+    assert!(
+        migration::declare_migration_exception(&db.pool, batch2, "control_totals", "   ", "a")
+            .await
+            .is_err()
+    );
 
     // A book with no totals and no exception is refused (FR-1111,
     // WS 2.5 item 5) — disclosure alone no longer carries the scoping;
@@ -439,21 +507,27 @@ async fn mapping_is_versioned_retained_attributable() {
     seed_product(&db).await;
     let batch = book(&db, "v7-attributable").await;
     opening(&db, batch, "SRC-1", "GBP", "1000.00", None).await;
-    total(&db, batch, ControlTotalScope::Account, Some("SRC-1"), "GBP", "1000.00")
-        .await
-        .unwrap();
+    total(
+        &db,
+        batch,
+        ControlTotalScope::Account,
+        Some("SRC-1"),
+        "GBP",
+        "1000.00",
+    )
+    .await
+    .unwrap();
 
     let report = dry(&db, batch).await.unwrap();
     assert_eq!(report.mapping_version, "v7-attributable");
 
     // Retained on the batch, attributable to the receiver...
-    let row: (String, String) = sqlx::query_as(
-        "SELECT mapping_version, actor FROM migration_batches WHERE id = $1",
-    )
-    .bind(batch)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let row: (String, String) =
+        sqlx::query_as("SELECT mapping_version, actor FROM migration_batches WHERE id = $1")
+            .bind(batch)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(row.0, "v7-attributable");
     assert_eq!(row.1, "migration-lead");
     // ...and in the reception audit.
@@ -468,21 +542,32 @@ async fn mapping_is_versioned_retained_attributable() {
     assert_eq!(audited, "v7-attributable");
 
     // FR-1112: a control total for an account the book does not carry fails.
-    assert!(total(&db, batch, ControlTotalScope::Account, Some("SRC-9"), "GBP", "10.00")
+    assert!(
+        total(
+            &db,
+            batch,
+            ControlTotalScope::Account,
+            Some("SRC-9"),
+            "GBP",
+            "10.00"
+        )
         .await
-        .is_err());
+        .is_err()
+    );
 
     // A book without a mapping version is not received.
-    assert!(migration::receive_book(
-        &db.pool,
-        ReceiveBookRequest {
-            tenant: "platform".into(),
-            source_name: "legacy-bank".into(),
-            cutover_date: date("2026-03-01"),
-            mapping_version: "   ".into(),
-            actor: "migration-lead".into(),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        migration::receive_book(
+            &db.pool,
+            ReceiveBookRequest {
+                tenant: "platform".into(),
+                source_name: "legacy-bank".into(),
+                cutover_date: date("2026-03-01"),
+                mapping_version: "   ".into(),
+                actor: "migration-lead".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
 }

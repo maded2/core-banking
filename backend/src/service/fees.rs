@@ -84,12 +84,12 @@ pub struct SetFeePolicyRequest {
 }
 
 pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<Uuid> {
-    let tenant_exists: Option<String> = sqlx::query_scalar(
-        "SELECT tenant_key FROM tenants WHERE tenant_key = $1",
-    )
-    .bind(&req.tenant_key)
-    .fetch_optional(pool)
-    .await?;
+    crate::service::tenancy::require_active_tenant(pool, &req.tenant_key).await?;
+    let tenant_exists: Option<String> =
+        sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
+            .bind(&req.tenant_key)
+            .fetch_optional(pool)
+            .await?;
     if tenant_exists.is_none() {
         return Err(Error::refused(format!(
             "tenant '{}' is not registered (FR-1008)",
@@ -101,7 +101,13 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
     }
     match req.kind {
         FeeKind::Event => {
-            if req.event_name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if req
+                .event_name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
                 return Err(Error::validation(
                     "an event fee must name its event (FR-1006)",
                 ));
@@ -112,7 +118,7 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
             _ => {
                 return Err(Error::validation(
                     "a conditional fee must declare a positive threshold (FR-1006)",
-                ))
+                ));
             }
         },
         FeeKind::Periodic => {}
@@ -122,7 +128,9 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
             "a fee policy must carry its disclosure text (FR-1009)",
         ));
     }
-    if let Some(to) = req.effective_to && to < req.effective_from {
+    if let Some(to) = req.effective_to
+        && to < req.effective_from
+    {
         return Err(Error::validation(
             "effective_to must not precede effective_from",
         ));
@@ -286,16 +294,22 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
         (amount, charge_ccy)
     } else {
         let rate: Option<Decimal> = sqlx::query_scalar(
-            "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2",
+            "SELECT rate FROM fx_rates WHERE from_ccy = $1 AND to_ccy = $2 \
+             AND tenant_key = (SELECT p.tenant_key FROM accounts a \
+               JOIN products p ON p.id = a.product_id WHERE a.id = $3)",
         )
         .bind(charge_ccy.code())
         .bind(settlement_ccy.code())
+        .bind(account_id)
         .fetch_optional(pool)
         .await?;
         match rate {
             // BR-04 / WS 2.1: settlement never writes sub-minor units —
             // a yen fee settles as whole yen, rounded once here.
-            Some(r) => ((amount * r).round_dp(settlement_ccy.exponent()), settlement_ccy),
+            Some(r) => (
+                (amount * r).round_dp(settlement_ccy.exponent()),
+                settlement_ccy,
+            ),
             None => {
                 let reason = format!(
                     "no {charge_ccy}→{settlement_ccy} conversion rate on the fx_rates \
@@ -307,13 +321,12 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
         }
     };
 
-    let origin: Option<String> = sqlx::query_scalar(
-        "SELECT origin FROM balances WHERE account_id = $1 AND currency = $2",
-    )
-    .bind(account_id)
-    .bind(debit_ccy.code())
-    .fetch_optional(pool)
-    .await?;
+    let origin: Option<String> =
+        sqlx::query_scalar("SELECT origin FROM balances WHERE account_id = $1 AND currency = $2")
+            .bind(account_id)
+            .bind(debit_ccy.code())
+            .fetch_optional(pool)
+            .await?;
     let balance_created = origin.is_none();
     if balance_created && !eligible.iter().any(|c| c == debit_ccy.code()) {
         let reason = format!(
@@ -395,11 +408,7 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
 // dormant fee
 // ---------------------------------------------------------------------------
 
-pub async fn run_fee_sweep(
-    pool: &PgPool,
-    as_of: NaiveDate,
-    actor: &str,
-) -> Result<FeeSweepResult> {
+pub async fn run_fee_sweep(pool: &PgPool, as_of: NaiveDate, actor: &str) -> Result<FeeSweepResult> {
     let mut result = FeeSweepResult::default();
     let month_key = as_of.format("%Y-%m").to_string();
 
@@ -431,7 +440,7 @@ pub async fn run_fee_sweep(
                    AND kind IN ('periodic', 'conditional') \
                    AND effective_from <= $2 \
                    AND (effective_to IS NULL OR effective_to >= $2) \
-                 ORDER BY currency, kind, effective_from DESC, id",
+                 ORDER BY currency, kind, effective_from DESC, id DESC",
             )
             .bind(&product_code)
             .bind(as_of)
@@ -509,8 +518,11 @@ pub async fn run_fee_sweep(
         if status == "dormant" {
             // US-702's disclosed dormant fee — charged by this engine.
             let value: Option<serde_json::Value> = sqlx::query_scalar(
-                "SELECT value FROM dormancy_settings WHERE setting = 'dormant_fee'",
+                "SELECT value FROM dormancy_settings WHERE setting = 'dormant_fee' \
+                 AND tenant_key = (SELECT p.tenant_key FROM accounts a \
+                   JOIN products p ON p.id = a.product_id WHERE a.id = $1)",
             )
+            .bind(account_id)
             .fetch_optional(pool)
             .await?;
             if let Some(v) = value {
@@ -522,9 +534,7 @@ pub async fn run_fee_sweep(
                     })?;
                 let ccy: Currency = v["currency"]
                     .as_str()
-                    .ok_or_else(|| {
-                        Error::validation("the dormant_fee parameter needs a currency")
-                    })?
+                    .ok_or_else(|| Error::validation("the dormant_fee parameter needs a currency"))?
                     .parse()?;
                 let key = format!("fee:{account_id}:dormancy:{month_key}");
                 match charge_fee(
@@ -572,7 +582,7 @@ pub struct EventFeeRequest {
 
 pub async fn charge_event_fee(pool: &PgPool, req: EventFeeRequest) -> Result<Option<ChargedFee>> {
     let acct = sqlx::query(
-        "SELECT p.code AS product_code, p.tenant_key AS product_tenant, \
+        "SELECT a.status, p.code AS product_code, p.tenant_key AS product_tenant, \
          p.eligible_currencies FROM accounts a \
          JOIN products p ON p.id = a.product_id WHERE a.id = $1",
     )
@@ -580,6 +590,13 @@ pub async fn charge_event_fee(pool: &PgPool, req: EventFeeRequest) -> Result<Opt
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| Error::NotFound(format!("account {}", req.account_id)))?;
+    let acct_status: String = acct.try_get("status")?;
+    // FR-107: frozen and closed accounts are never charged.
+    if matches!(acct_status.as_str(), "frozen" | "closed") {
+        return Err(Error::refused(format!(
+            "the account is {acct_status}; no fee is charged (FR-107)"
+        )));
+    }
     let product_code: String = acct.try_get("product_code")?;
     let product_tenant: String = acct.try_get("product_tenant")?;
     let eligible: Vec<String> = acct.try_get("eligible_currencies")?;
@@ -589,7 +606,7 @@ pub async fn charge_event_fee(pool: &PgPool, req: EventFeeRequest) -> Result<Opt
          FROM fee_policies \
          WHERE product_code = $1 AND tenant_key = $4 AND kind = 'event' AND event_name = $2 \
            AND effective_from <= $3 AND (effective_to IS NULL OR effective_to >= $3) \
-         ORDER BY effective_from DESC, id LIMIT 1",
+         ORDER BY effective_from DESC, id DESC LIMIT 1",
     )
     .bind(&product_code)
     .bind(&req.event_name)
@@ -652,42 +669,43 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
     if req.reason.trim().is_empty() {
         return Err(Error::validation("a waiver needs a reason (FR-1007)"));
     }
-    let row = sqlx::query(
+    let waiver_id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    // Lock the original fee movement and re-check uniqueness inside tx
+    // (backed by movements_single_reversal_idx).
+    let locked = sqlx::query(
         "SELECT account_id, currency, amount, direction, channel, status \
-         FROM movements WHERE id = $1",
+         FROM movements WHERE id = $1 FOR UPDATE",
     )
     .bind(req.fee_movement_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("movement {}", req.fee_movement_id)))?;
-    let direction: String = row.try_get("direction")?;
-    let channel: Option<String> = row.try_get("channel")?;
-    let status: String = row.try_get("status")?;
+    let direction: String = locked.try_get("direction")?;
+    let channel: Option<String> = locked.try_get("channel")?;
+    let status: String = locked.try_get("status")?;
     if direction != "debit" || channel.as_deref() != Some("fee") || status != "cleared" {
         return Err(Error::refused(
             "only a charged fee movement can be waived (FR-1007)",
         ));
     }
     let already: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM movements WHERE counterpart_movement_id = $1",
+        "SELECT count(*) FROM movements \
+         WHERE counterpart_movement_id = $1 AND channel = 'fee-waiver' \
+           AND status NOT IN ('failed', 'cancelled')",
     )
     .bind(req.fee_movement_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if already > 0 {
         return Err(Error::refused(
             "this fee has already been waived — a waiver happens once (FR-1007)",
         ));
     }
-    let account_id: Uuid = row.try_get("account_id")?;
-    let currency: String = row.try_get("currency")?;
-    let amount: Decimal = row.try_get("amount")?;
-
-    // WS 2.3: the waiver and its record commit together. (The double-
-    // waiver race — the pool-level `already` check above — is the guard
-    // work WS 2.4 carries, as recorded.)
-    let waiver_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let account_id: Uuid = locked.try_get("account_id")?;
+    let currency: String = locked.try_get("currency")?;
+    let amount: Decimal = locked.try_get("amount")?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \

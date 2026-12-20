@@ -79,7 +79,9 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     sqlx::query(
         "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
@@ -107,7 +109,14 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     (account, b.id)
 }
 
-async fn create_schedule(db: &TestDb, account: Uuid, beneficiary: Uuid, amount: &str, freq: &str, next: NaiveDate) -> Uuid {
+async fn create_schedule(
+    db: &TestDb,
+    account: Uuid,
+    beneficiary: Uuid,
+    amount: &str,
+    freq: &str,
+    next: NaiveDate,
+) -> Uuid {
     let view = payments::create_schedule(
         &db.pool,
         CreateScheduleRequest {
@@ -160,7 +169,9 @@ async fn schedule_creation_discloses_behaviour_and_deadlines() {
     );
     let deadline = view.amend_cancel_deadline.to_lowercase();
     assert!(
-        deadline.contains("run day") || deadline.contains("day before") || deadline.contains("cut-off"),
+        deadline.contains("run day")
+            || deadline.contains("day before")
+            || deadline.contains("cut-off"),
         "the amend/cancel cut-off must be disclosed: {}",
         view.amend_cancel_deadline
     );
@@ -189,7 +200,11 @@ async fn due_schedules_run_once_and_advance_by_frequency() {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(next, t + chrono::Duration::days(1), "daily advances by one day");
+    assert_eq!(
+        next,
+        t + chrono::Duration::days(1),
+        "daily advances by one day"
+    );
 
     // FR-411 rail: force the date back to today and run again — the run
     // log's primary key refuses a second payment for the same occurrence.
@@ -201,34 +216,42 @@ async fn due_schedules_run_once_and_advance_by_frequency() {
         .unwrap();
     let report2 = payments::run_due_schedules(&db.pool, t).await.unwrap();
     assert_eq!(report2.payments_submitted, 0, "a rerun must not duplicate");
-    let payments_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let payments_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(payments_count, 1);
 
     // The submitted payment carries the schedule's reference.
-    let reference: Option<String> = sqlx::query_scalar(
-        "SELECT reference FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let reference: Option<String> =
+        sqlx::query_scalar("SELECT reference FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(reference.as_deref(), Some("RENT"));
 
     // Monthly clamping: 31 Jan → 28 Feb (2026 is not a leap year).
-    let monthly = create_schedule(&db, account, beneficiary, "100.00", "monthly", date("2026-01-31")).await;
+    let monthly = create_schedule(
+        &db,
+        account,
+        beneficiary,
+        "100.00",
+        "monthly",
+        date("2026-01-31"),
+    )
+    .await;
     let _ = monthly;
     sqlx::query("UPDATE payment_schedules SET next_run_date = '2026-01-31' WHERE id = $1")
         .bind(monthly)
         .execute(&db.pool)
         .await
         .unwrap();
-    payments::run_due_schedules(&db.pool, date("2026-01-31")).await.unwrap();
+    payments::run_due_schedules(&db.pool, date("2026-01-31"))
+        .await
+        .unwrap();
     let next: NaiveDate =
         sqlx::query_scalar("SELECT next_run_date FROM payment_schedules WHERE id = $1")
             .bind(monthly)
@@ -266,13 +289,12 @@ async fn insufficient_funds_is_a_recorded_skip_not_a_payment() {
     assert_eq!(outcome, "skipped_insufficient_funds");
 
     // No payment exists, and the schedule advanced to the next week.
-    let payments_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let payments_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(payments_count, 0);
     let next: NaiveDate =
         sqlx::query_scalar("SELECT next_run_date FROM payment_schedules WHERE id = $1")
@@ -283,7 +305,9 @@ async fn insufficient_funds_is_a_recorded_skip_not_a_payment() {
     assert_eq!(next, t + chrono::Duration::days(7));
 
     // The account is untouched.
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("1000.00"));
 }
 
@@ -295,11 +319,25 @@ async fn skip_amend_and_cancel_work_within_the_window() {
     let db = TestDb::new().await;
     let (account, beneficiary) = setup(&db).await;
     let t = today();
-    let schedule = create_schedule(&db, account, beneficiary, "100.00", "weekly", t + chrono::Duration::days(3)).await;
+    let schedule = create_schedule(
+        &db,
+        account,
+        beneficiary,
+        "100.00",
+        "weekly",
+        t + chrono::Duration::days(3),
+    )
+    .await;
 
     // Skip: no payment, date advances, the skip is recorded.
-    let view = payments::skip_next_occurrence(&db.pool, schedule, "customer-app").await.unwrap();
-    assert_eq!(view.next_run_date, t + chrono::Duration::days(10), "weekly skip advances by 7 days");
+    let view = payments::skip_next_occurrence(&db.pool, schedule, "customer-app")
+        .await
+        .unwrap();
+    assert_eq!(
+        view.next_run_date,
+        t + chrono::Duration::days(10),
+        "weekly skip advances by 7 days"
+    );
     let outcome: String = sqlx::query_scalar(
         "SELECT outcome FROM schedule_runs WHERE schedule_id = $1 AND run_date = $2",
     )
@@ -326,7 +364,9 @@ async fn skip_amend_and_cancel_work_within_the_window() {
     assert_eq!(amended.amount, d("125.00"));
 
     // Cancel within the window.
-    let cancelled = payments::cancel_schedule(&db.pool, schedule, "customer-app").await.unwrap();
+    let cancelled = payments::cancel_schedule(&db.pool, schedule, "customer-app")
+        .await
+        .unwrap();
     assert_eq!(cancelled.status, "cancelled");
 
     // A cancelled schedule never runs.
@@ -366,14 +406,22 @@ async fn amend_and_cancel_are_refused_once_the_run_day_arrives() {
     .unwrap_err();
     let msg = format!("{err}").to_lowercase();
     assert!(
-        msg.contains("cut-off") || msg.contains("deadline") || msg.contains("run day") || msg.contains("too late"),
+        msg.contains("cut-off")
+            || msg.contains("deadline")
+            || msg.contains("run day")
+            || msg.contains("too late"),
         "the refusal should explain the window: {msg}"
     );
 
-    let err = payments::cancel_schedule(&db.pool, schedule, "customer-app").await.unwrap_err();
+    let err = payments::cancel_schedule(&db.pool, schedule, "customer-app")
+        .await
+        .unwrap_err();
     let msg = format!("{err}").to_lowercase();
     assert!(
-        msg.contains("cut-off") || msg.contains("deadline") || msg.contains("run day") || msg.contains("too late"),
+        msg.contains("cut-off")
+            || msg.contains("deadline")
+            || msg.contains("run day")
+            || msg.contains("too late"),
         "the refusal should explain the window: {msg}"
     );
 }
@@ -407,7 +455,9 @@ async fn aged_pending_payments_are_visible_and_completed_ones_are_not() {
     let now = Utc::now();
 
     // Nothing is late yet.
-    let aged = payments::aged_pending_payments(&db.pool, now).await.unwrap();
+    let aged = payments::aged_pending_payments(&db.pool, now)
+        .await
+        .unwrap();
     assert!(aged.is_empty());
 
     // Two days pass with the payment still pending.
@@ -417,10 +467,15 @@ async fn aged_pending_payments_are_visible_and_completed_ones_are_not() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let aged = payments::aged_pending_payments(&db.pool, now).await.unwrap();
+    let aged = payments::aged_pending_payments(&db.pool, now)
+        .await
+        .unwrap();
     assert_eq!(aged.len(), 1);
     assert_eq!(aged[0].payment_id, sub.payment_id);
-    assert!(aged[0].age >= chrono::Duration::days(2), "the age must be real");
+    assert!(
+        aged[0].age >= chrono::Duration::days(2),
+        "the age must be real"
+    );
     assert_eq!(aged[0].account_id, account);
 
     // Completing it takes it off the aged list.
@@ -443,6 +498,8 @@ async fn aged_pending_payments_are_visible_and_completed_ones_are_not() {
     )
     .await
     .unwrap();
-    let aged = payments::aged_pending_payments(&db.pool, now).await.unwrap();
+    let aged = payments::aged_pending_payments(&db.pool, now)
+        .await
+        .unwrap();
     assert!(aged.is_empty(), "a completed payment is not aged");
 }

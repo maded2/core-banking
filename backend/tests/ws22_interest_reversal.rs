@@ -126,7 +126,9 @@ async fn fund(db: &TestDb, account: Uuid, amount: &str, value: &str) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     m.id
 }
 
@@ -193,7 +195,14 @@ async fn reverse_dep(
     .map(|m| m.id)
 }
 
-async fn xfer(db: &TestDb, from: Uuid, to: Uuid, amount: &str, on: &str, actor: &str) -> transfers::TransferResult {
+async fn xfer(
+    db: &TestDb,
+    from: Uuid,
+    to: Uuid,
+    amount: &str,
+    on: &str,
+    actor: &str,
+) -> transfers::TransferResult {
     transfers::transfer(
         &db.pool,
         TransferRequest {
@@ -403,7 +412,9 @@ async fn migrated_opening_accrual_is_paid_once() {
     )
     .await
     .unwrap();
-    migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
     let account = committed_account(&db, batch, "SRC-1").await;
 
     // Reported from the cut-over, before any posting exists.
@@ -415,7 +426,11 @@ async fn migrated_opening_accrual_is_paid_once() {
     let first = capitalise(&db, account, "2026-03-31")
         .await
         .expect("March accrued");
-    assert_eq!(first.accrued_total, d("2.26"), "the opening figure is paid once");
+    assert_eq!(
+        first.accrued_total,
+        d("2.26"),
+        "the opening figure is paid once"
+    );
 
     // The next period pays only what accrued in it — never the opening.
     accrue(&db, account, "2026-04-30").await;
@@ -479,9 +494,16 @@ async fn a_deposit_cannot_be_reversed_twice() {
     let account = open_savings(&db, "CURRENT").await;
     let m = fund(&db, account, "300.00", "2026-02-01").await;
 
-    reverse_dep(&db, m, "300.00", "sender recalled the payment", "2026-02-03", "ops-3")
-        .await
-        .expect("the first reversal posts");
+    reverse_dep(
+        &db,
+        m,
+        "300.00",
+        "sender recalled the payment",
+        "2026-02-03",
+        "ops-3",
+    )
+    .await
+    .expect("the first reversal posts");
 
     let err = reverse_dep(&db, m, "300.00", "again", "2026-02-04", "ops-4")
         .await

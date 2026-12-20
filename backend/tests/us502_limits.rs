@@ -104,7 +104,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn xfer(
@@ -184,12 +186,29 @@ async fn customer_daily_limit_spans_currencies() {
     fund(&db, a, Currency::Eur, "20000.00").await;
     fund(&db, b, Currency::Eur, "10000.00").await;
     seed_rate(&db, "EUR", "GBP", "0.9").await;
-    set_limit(&db, x, LimitScope::DailyOut, Currency::Gbp, "10000.00", "2026-01-01", None).await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::DailyOut,
+        Currency::Gbp,
+        "10000.00",
+        "2026-01-01",
+        None,
+    )
+    .await;
 
     // GBP out: 6000 used.
-    assert!(xfer(&db, a, ext, Currency::Gbp, "6000.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "6000.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
     // EUR out: 4000 × 0.9 = 3600 equivalent → 9600 used, still under.
-    assert!(xfer(&db, b, ext, Currency::Eur, "4000.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, b, ext, Currency::Eur, "4000.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
     // Another 1000 GBP would make 10600 — refused, and the reason carries
     // the numbers staff can act on (FR-806).
     let err = xfer(&db, a, ext, Currency::Gbp, "1000.00", "2026-01-15", "alice")
@@ -198,7 +217,10 @@ async fn customer_daily_limit_spans_currencies() {
     let msg = format!("{err}");
     assert!(msg.contains("10000"), "the limit is in the reason: {msg}");
     assert!(msg.contains("9600"), "the usage is in the reason: {msg}");
-    assert!(msg.to_lowercase().contains("limit"), "names the control: {msg}");
+    assert!(
+        msg.to_lowercase().contains("limit"),
+        "names the control: {msg}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -217,16 +239,32 @@ async fn splitting_across_accounts_cannot_circumvent() {
     let ext = open_acct(&db, "SAVINGS", y).await;
     fund(&db, a, Currency::Gbp, "20000.00").await;
     fund(&db, c, Currency::Gbp, "20000.00").await;
-    set_limit(&db, x, LimitScope::DailyOut, Currency::Gbp, "10000.00", "2026-01-01", None).await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::DailyOut,
+        Currency::Gbp,
+        "10000.00",
+        "2026-01-01",
+        None,
+    )
+    .await;
 
-    assert!(xfer(&db, a, ext, Currency::Gbp, "6000.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "6000.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
     // The same 6000 from the customer's *other* account: still over.
     let err = xfer(&db, c, ext, Currency::Gbp, "6000.00", "2026-01-15", "alice")
         .await
         .unwrap_err();
     let msg = format!("{err}");
     assert!(msg.contains("10000"), "the limit is in the reason: {msg}");
-    assert!(msg.contains("12000"), "the projection is in the reason: {msg}");
+    assert!(
+        msg.contains("12000"),
+        "the projection is in the reason: {msg}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -243,16 +281,35 @@ async fn internal_transfers_do_not_consume_the_limit() {
     let b = open_acct(&db, "SAVINGS", x).await;
     let ext = open_acct(&db, "SAVINGS", y).await;
     fund(&db, a, Currency::Gbp, "30000.00").await;
-    set_limit(&db, x, LimitScope::DailyOut, Currency::Gbp, "10000.00", "2026-01-01", None).await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::DailyOut,
+        Currency::Gbp,
+        "10000.00",
+        "2026-01-01",
+        None,
+    )
+    .await;
 
     // Internal: 5000 between the customer's own accounts — consumes nothing.
-    assert!(xfer(&db, a, b, Currency::Gbp, "5000.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, b, Currency::Gbp, "5000.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
     // Out: 9000 — under, *because* the internal leg is excluded.
-    assert!(xfer(&db, a, ext, Currency::Gbp, "9000.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "9000.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
     // Out: 2000 more — over (11000).
-    assert!(xfer(&db, a, ext, Currency::Gbp, "2000.00", "2026-01-15", "alice")
-        .await
-        .is_err());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "2000.00", "2026-01-15", "alice")
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -268,7 +325,16 @@ async fn conversion_basis_is_defined_and_fail_closed() {
     let u = open_acct(&db, "USDACC", x).await;
     let ext = open_acct(&db, "USDACC", y).await;
     fund(&db, u, Currency::Usd, "1000.00").await;
-    set_limit(&db, x, LimitScope::DailyOut, Currency::Gbp, "10000.00", "2026-01-01", None).await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::DailyOut,
+        Currency::Gbp,
+        "10000.00",
+        "2026-01-01",
+        None,
+    )
+    .await;
 
     // No USD→GBP rate exists: the limit cannot be evaluated — refused.
     let err = xfer(&db, u, ext, Currency::Usd, "100.00", "2026-01-15", "alice")
@@ -282,7 +348,11 @@ async fn conversion_basis_is_defined_and_fail_closed() {
 
     // With the defined basis in place, the same movement evaluates.
     seed_rate(&db, "USD", "GBP", "0.75").await;
-    assert!(xfer(&db, u, ext, Currency::Usd, "100.00", "2026-01-16", "alice").await.is_ok());
+    assert!(
+        xfer(&db, u, ext, Currency::Usd, "100.00", "2026-01-16", "alice")
+            .await
+            .is_ok()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -298,8 +368,26 @@ async fn layered_limits_per_transaction_and_daily() {
     let a = open_acct(&db, "SAVINGS", x).await;
     let ext = open_acct(&db, "SAVINGS", y).await;
     fund(&db, a, Currency::Gbp, "30000.00").await;
-    set_limit(&db, x, LimitScope::PerTransaction, Currency::Gbp, "5000.00", "2026-01-01", None).await;
-    set_limit(&db, x, LimitScope::DailyOut, Currency::Gbp, "10000.00", "2026-01-01", None).await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::PerTransaction,
+        Currency::Gbp,
+        "5000.00",
+        "2026-01-01",
+        None,
+    )
+    .await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::DailyOut,
+        Currency::Gbp,
+        "10000.00",
+        "2026-01-01",
+        None,
+    )
+    .await;
 
     // Over the per-transaction cap — refused by the first layer.
     let err = xfer(&db, a, ext, Currency::Gbp, "6000.00", "2026-01-15", "alice")
@@ -311,8 +399,16 @@ async fn layered_limits_per_transaction_and_daily() {
     );
 
     // Under both layers, twice.
-    assert!(xfer(&db, a, ext, Currency::Gbp, "4000.00", "2026-01-15", "alice").await.is_ok());
-    assert!(xfer(&db, a, ext, Currency::Gbp, "3999.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "4000.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "3999.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
 
     // The daily layer bites: 7999 + 3000 = 10999.
     let err = xfer(&db, a, ext, Currency::Gbp, "3000.00", "2026-01-15", "alice")
@@ -359,7 +455,16 @@ async fn limits_apply_across_channels() {
     .await
     .unwrap()
     .id;
-    set_limit(&db, x, LimitScope::DailyOut, Currency::Gbp, "10000.00", "2026-01-01", None).await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::DailyOut,
+        Currency::Gbp,
+        "10000.00",
+        "2026-01-01",
+        None,
+    )
+    .await;
 
     // A payment of 7000 reserves 7010 (amount + disclosed fees) against the
     // customer's daily outflow limit. The reservation lands on today's
@@ -386,10 +491,17 @@ async fn limits_apply_across_channels() {
     let err = xfer(&db, a, ext, Currency::Gbp, "4000.00", &today, "alice")
         .await
         .unwrap_err();
-    assert!(format!("{err}").contains("10000"), "the shared limit is in the reason: {err}");
+    assert!(
+        format!("{err}").contains("10000"),
+        "the shared limit is in the reason: {err}"
+    );
 
     // A small transfer still fits.
-    assert!(xfer(&db, a, ext, Currency::Gbp, "500.00", &today, "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "500.00", &today, "alice")
+            .await
+            .is_ok()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -405,10 +517,23 @@ async fn limits_are_effective_dated_append_only_and_audited() {
     let a = open_acct(&db, "SAVINGS", x).await;
     let ext = open_acct(&db, "SAVINGS", y).await;
     fund(&db, a, Currency::Gbp, "25000.00").await;
-    set_limit(&db, x, LimitScope::DailyOut, Currency::Gbp, "10000.00", "2026-02-01", None).await;
+    set_limit(
+        &db,
+        x,
+        LimitScope::DailyOut,
+        Currency::Gbp,
+        "10000.00",
+        "2026-02-01",
+        None,
+    )
+    .await;
 
     // January: the limit is not yet in force.
-    assert!(xfer(&db, a, ext, Currency::Gbp, "9000.00", "2026-01-15", "alice").await.is_ok());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "9000.00", "2026-01-15", "alice")
+            .await
+            .is_ok()
+    );
 
     // Editing a limit row is refused — configuration history is append-only.
     let upd = sqlx::query("UPDATE customer_limits SET limit_amount = 1")
@@ -417,15 +542,22 @@ async fn limits_are_effective_dated_append_only_and_audited() {
     assert!(upd.is_err(), "limit rows must be immutable");
 
     // The change is audited.
-    let audited: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM audit_log WHERE action = 'customer_limit_set'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'customer_limit_set'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(audited >= 1);
 
     // February: the limit binds.
-    assert!(xfer(&db, a, ext, Currency::Gbp, "9000.00", "2026-02-01", "alice").await.is_ok());
-    assert!(xfer(&db, a, ext, Currency::Gbp, "2000.00", "2026-02-01", "alice").await.is_err());
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "9000.00", "2026-02-01", "alice")
+            .await
+            .is_ok()
+    );
+    assert!(
+        xfer(&db, a, ext, Currency::Gbp, "2000.00", "2026-02-01", "alice")
+            .await
+            .is_err()
+    );
 }

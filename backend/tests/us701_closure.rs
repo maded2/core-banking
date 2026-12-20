@@ -36,9 +36,7 @@ use corebank_backend::service::accounts::{self, OpenAccountRequest};
 use corebank_backend::service::deposits::{self, DepositRequest, ReverseRequest};
 use corebank_backend::service::interest::{self, AccrualRequest};
 use corebank_backend::service::lifecycle::{self, CloseAccountRequest};
-use corebank_backend::service::payments::{
-    self, AddBeneficiaryRequest, SubmitPaymentRequest,
-};
+use corebank_backend::service::payments::{self, AddBeneficiaryRequest, SubmitPaymentRequest};
 use rust_decimal::Decimal;
 use sqlx::Row;
 use uuid::Uuid;
@@ -101,7 +99,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) -> Uuid {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
     m.id
 }
 
@@ -256,7 +256,9 @@ async fn closure_preview_states_what_closure_will_do() {
     .await
     .unwrap()
     .id;
-    deposits::hold_deposit(&db.pool, eur_m, "source-of-funds query", "ops").await.unwrap();
+    deposits::hold_deposit(&db.pool, eur_m, "source-of-funds query", "ops")
+        .await
+        .unwrap();
     accrue(&db, a, Currency::Gbp, "2026-01-15").await; // 1000 × 0.0365/365 = 0.10
     setup_payments(&db).await;
     let _payment = pending_payment(&db, a, "100.00").await;
@@ -268,13 +270,25 @@ async fn closure_preview_states_what_closure_will_do() {
         .await
         .unwrap();
 
-    let gbp = preview.per_currency.iter().find(|c| c.currency == Currency::Gbp).unwrap();
+    let gbp = preview
+        .per_currency
+        .iter()
+        .find(|c| c.currency == Currency::Gbp)
+        .unwrap();
     // WS 2.1 canonical booked: the held reservation debit reduces
     // availability only (TR-22) — booked stays at the funding figure.
     assert_eq!(gbp.booked, d("1000.00"));
-    assert_eq!(gbp.accrued_interest, d("0.10"), "FR-608: the accrual is disclosed");
+    assert_eq!(
+        gbp.accrued_interest,
+        d("0.10"),
+        "FR-608: the accrual is disclosed"
+    );
     assert_eq!(gbp.held_count, 0);
-    let eur = preview.per_currency.iter().find(|c| c.currency == Currency::Eur).unwrap();
+    let eur = preview
+        .per_currency
+        .iter()
+        .find(|c| c.currency == Currency::Eur)
+        .unwrap();
     assert_eq!(eur.booked, d("500.00"));
     assert_eq!(eur.held_amount, d("500.00"), "the hold is disclosed");
     assert_eq!(eur.held_count, 1);
@@ -286,11 +300,26 @@ async fn closure_preview_states_what_closure_will_do() {
     // Every outcome FR-1004 asks about is stated, including the FR-216
     // zero-balance rule.
     let joined = preview.stated_outcomes.join(" | ").to_lowercase();
-    assert!(joined.contains("zero"), "the zero-balance rule is stated: {joined}");
-    assert!(joined.contains("fr-608"), "interest at closure is stated: {joined}");
-    assert!(joined.contains("holds") || joined.contains("hold"), "holds are stated");
-    assert!(joined.contains("pending payments"), "pending payments are stated");
-    assert!(joined.contains("schedules") || joined.contains("schedule"), "schedules are stated");
+    assert!(
+        joined.contains("zero"),
+        "the zero-balance rule is stated: {joined}"
+    );
+    assert!(
+        joined.contains("fr-608"),
+        "interest at closure is stated: {joined}"
+    );
+    assert!(
+        joined.contains("holds") || joined.contains("hold"),
+        "holds are stated"
+    );
+    assert!(
+        joined.contains("pending payments"),
+        "pending payments are stated"
+    );
+    assert!(
+        joined.contains("schedules") || joined.contains("schedule"),
+        "schedules are stated"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -325,13 +354,21 @@ async fn closure_settles_interest_and_pays_residuals() {
     assert_eq!(account_status(&db, a).await, "closed");
 
     // GBP: interest settled mid-month (0.10 net) and paid out with the residual.
-    let gbp = result.per_currency.iter().find(|c| c.currency == Currency::Gbp).unwrap();
+    let gbp = result
+        .per_currency
+        .iter()
+        .find(|c| c.currency == Currency::Gbp)
+        .unwrap();
     assert_eq!(gbp.interest_settled, Some(d("0.10")));
     assert_eq!(gbp.residual, d("1000.10"));
     assert!(gbp.payout_debit_id.is_some());
     assert!(!gbp.zero_rule_applied);
     // EUR: nothing accrued — settled is None, the balance pays out.
-    let eur = result.per_currency.iter().find(|c| c.currency == Currency::Eur).unwrap();
+    let eur = result
+        .per_currency
+        .iter()
+        .find(|c| c.currency == Currency::Eur)
+        .unwrap();
     assert_eq!(eur.interest_settled, None);
     assert_eq!(eur.residual, d("500.00"));
 
@@ -343,24 +380,29 @@ async fn closure_settles_interest_and_pays_residuals() {
     assert_eq!(booked_ccy(&db, r, Currency::Eur).await, d("500.00"));
 
     // The payout legs are identified movements (FR-801/FR-901).
-    let row = sqlx::query(
-        "SELECT channel, initiated_by, direction FROM movements WHERE id = $1",
-    )
-    .bind(gbp.payout_debit_id.unwrap())
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(row.try_get::<String, _>("channel").unwrap(), "account-closure");
-    assert_eq!(row.try_get::<Option<String>, _>("initiated_by").unwrap().as_deref(), Some("ops"));
+    let row = sqlx::query("SELECT channel, initiated_by, direction FROM movements WHERE id = $1")
+        .bind(gbp.payout_debit_id.unwrap())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        row.try_get::<String, _>("channel").unwrap(),
+        "account-closure"
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("initiated_by")
+            .unwrap()
+            .as_deref(),
+        Some("ops")
+    );
     assert_eq!(row.try_get::<String, _>("direction").unwrap(), "debit");
 
     // Recorded and reproducible: the closure audit carries the disposition.
-    let detail: serde_json::Value = sqlx::query_scalar(
-        "SELECT detail FROM audit_log WHERE action = 'account_closed'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let detail: serde_json::Value =
+        sqlx::query_scalar("SELECT detail FROM audit_log WHERE action = 'account_closed'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(detail["per_currency"].as_array().unwrap().len(), 2);
 }
 
@@ -412,7 +454,9 @@ async fn closure_resolves_holds_payments_and_schedules() {
     .await
     .unwrap()
     .id;
-    deposits::hold_deposit(&db.pool, eur_m, "source-of-funds query", "ops").await.unwrap();
+    deposits::hold_deposit(&db.pool, eur_m, "source-of-funds query", "ops")
+        .await
+        .unwrap();
     setup_payments(&db).await;
     let payment = pending_payment(&db, a, "100.00").await;
     let schedule = add_schedule(&db, a, b).await;
@@ -423,13 +467,12 @@ async fn closure_resolves_holds_payments_and_schedules() {
     assert_eq!(result.schedules_cancelled, 1);
 
     // The hold is released and its funds entered the residual.
-    let hold_status: String = sqlx::query_scalar(
-        "SELECT status FROM hold_details WHERE movement_id = $1",
-    )
-    .bind(eur_m)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let hold_status: String =
+        sqlx::query_scalar("SELECT status FROM hold_details WHERE movement_id = $1")
+            .bind(eur_m)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(hold_status, "released");
     let eur_status: String = sqlx::query_scalar("SELECT status FROM movements WHERE id = $1")
         .bind(eur_m)
@@ -441,16 +484,18 @@ async fn closure_resolves_holds_payments_and_schedules() {
 
     // The pending payment failed with a stated reason; its reservation is
     // released (TR-22).
-    let (p_status, p_reason): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, failure_reason FROM payments WHERE id = $1",
-    )
-    .bind(payment)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let (p_status, p_reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status, failure_reason FROM payments WHERE id = $1")
+            .bind(payment)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(p_status, "failed");
     assert!(
-        p_reason.unwrap_or_default().to_lowercase().contains("closed"),
+        p_reason
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains("closed"),
         "the failure reason says why"
     );
     let reserved: i64 = sqlx::query_scalar(
@@ -464,13 +509,12 @@ async fn closure_resolves_holds_payments_and_schedules() {
     assert_eq!(reserved, 1);
 
     // The schedule is cancelled — nothing fires against a closed account.
-    let sched_status: String = sqlx::query_scalar(
-        "SELECT status FROM payment_schedules WHERE id = $1",
-    )
-    .bind(schedule)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let sched_status: String =
+        sqlx::query_scalar("SELECT status FROM payment_schedules WHERE id = $1")
+            .bind(schedule)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(sched_status, "cancelled");
 
     // The GBP residual (200 — the reservation was released, not spent) paid out.
@@ -505,9 +549,16 @@ async fn zero_residual_by_reversal_uses_the_stated_rule() {
     assert_eq!(booked_ccy(&db, a, Currency::Gbp).await, Decimal::ZERO);
 
     let result = close_res(&db, a, Some(r)).await.unwrap();
-    let gbp = result.per_currency.iter().find(|c| c.currency == Currency::Gbp).unwrap();
+    let gbp = result
+        .per_currency
+        .iter()
+        .find(|c| c.currency == Currency::Gbp)
+        .unwrap();
     assert_eq!(gbp.residual, Decimal::ZERO);
-    assert!(gbp.zero_rule_applied, "FR-216: the stated rule resolves the zero");
+    assert!(
+        gbp.zero_rule_applied,
+        "FR-216: the stated rule resolves the zero"
+    );
     assert!(gbp.payout_debit_id.is_none(), "no movement for nothing");
     assert_eq!(booked_ccy(&db, r, Currency::Gbp).await, Decimal::ZERO);
     assert_eq!(account_status(&db, a).await, "closed");
@@ -554,7 +605,10 @@ async fn closure_guards() {
     let a2 = open_acct(&db, "SAVINGS", x).await;
     set_status(&db, a2, "closed").await;
     let err = close_res(&db, a2, None).await.unwrap_err();
-    assert!(format!("{err}").to_lowercase().contains("closed"), "names the state: {err}");
+    assert!(
+        format!("{err}").to_lowercase().contains("closed"),
+        "names the state: {err}"
+    );
 
     // An unpayable currency refuses closure rather than stranding money.
     let a3 = open_acct(&db, "SAVINGS", x).await;
@@ -568,11 +622,18 @@ async fn closure_guards() {
             || format!("{err}").to_lowercase().contains("offer"),
         "names the unpayable currency: {err}"
     );
-    assert_eq!(account_status(&db, a3).await, "open", "the refusal moved nothing");
+    assert_eq!(
+        account_status(&db, a3).await,
+        "open",
+        "the refusal moved nothing"
+    );
 
     // The receiving account is not the closing account.
     let a4 = open_acct(&db, "SAVINGS", x).await;
     fund(&db, a4, Currency::Gbp, "100.00").await;
     let err = close_res(&db, a4, Some(a4)).await.unwrap_err();
-    assert!(format!("{err}").to_lowercase().contains("itself"), "the guard is explained: {err}");
+    assert!(
+        format!("{err}").to_lowercase().contains("itself"),
+        "the guard is explained: {err}"
+    );
 }

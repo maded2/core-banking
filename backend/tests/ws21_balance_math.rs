@@ -24,8 +24,8 @@ mod common;
 
 use chrono::{NaiveDate, Utc};
 use common::TestDb;
-use corebank_backend::money::{Currency, Money};
 use corebank_backend::model::{Direction, MovementStatus};
+use corebank_backend::money::{Currency, Money};
 use corebank_backend::service::accounts::{self, OpenAccountRequest};
 use corebank_backend::service::deposits::{self, DepositRequest};
 use corebank_backend::service::fees::{self, FeeKind, SetFeePolicyRequest, WaiveFeeRequest};
@@ -98,7 +98,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn payment_config(db: &TestDb, ccy: &str, vendor: &str, correspondent: &str, scheme: &str) {
@@ -185,7 +187,9 @@ async fn policy(
 }
 
 async fn sweep(db: &TestDb, on: &str) -> fees::FeeSweepResult {
-    fees::run_fee_sweep(&db.pool, date(on), "fee-engine").await.unwrap()
+    fees::run_fee_sweep(&db.pool, date(on), "fee-engine")
+        .await
+        .unwrap()
 }
 
 async fn waive(db: &TestDb, movement: Uuid, reason: &str, on: &str) {
@@ -259,16 +263,26 @@ async fn temporal_snapshot_agrees_with_balance_view_with_held_debits() {
     let benef = beneficiary(&db, account, "GBP", "Acme Supplies Ltd").await;
     submit(&db, account, benef, "GBP", "100.00").await; // reservation: held debit 110, today
 
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
-    assert_eq!(view.booked, d("1000.00"), "a held reservation debit is not booked");
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
+    assert_eq!(
+        view.booked,
+        d("1000.00"),
+        "a held reservation debit is not booked"
+    );
     assert_eq!(view.held, d("110.00"));
     assert_eq!(view.available, d("890.00"));
     assert_eq!(view.pending, Decimal::ZERO);
     assert_eq!(view.pending_debits, Decimal::ZERO);
 
-    let snap =
-        statements::balance_as_of(&db.pool, account, Currency::Gbp, today()).await.unwrap();
-    assert_eq!(snap.booked, view.booked, "temporal booked agrees with the current view");
+    let snap = statements::balance_as_of(&db.pool, account, Currency::Gbp, today())
+        .await
+        .unwrap();
+    assert_eq!(
+        snap.booked, view.booked,
+        "temporal booked agrees with the current view"
+    );
     assert_eq!(
         snap.available, view.available,
         "temporal available agrees — no double subtraction"
@@ -302,8 +316,16 @@ async fn statement_closing_and_lines_use_canonical_booked() {
     .unwrap();
 
     assert_eq!(st.opening.booked, d("1000.00"));
-    assert_eq!(st.closing.booked, d("1000.00"), "the reservation is not booked");
-    assert_eq!(st.closing.available, d("890.00"), "but it reduces availability (TR-22)");
+    assert_eq!(
+        st.closing.booked,
+        d("1000.00"),
+        "the reservation is not booked"
+    );
+    assert_eq!(
+        st.closing.available,
+        d("890.00"),
+        "but it reduces availability (TR-22)"
+    );
     assert_eq!(st.closing.held, d("110.00"));
 
     // The reservation line: shown, availability-only — never counted in booked.
@@ -315,11 +337,17 @@ async fn statement_closing_and_lines_use_canonical_booked() {
                 && matches!(l.movement.direction, Direction::Debit)
         })
         .expect("the reservation line is shown");
-    assert!(!reservation.affects_booked, "held debits do not affect booked");
+    assert!(
+        !reservation.affects_booked,
+        "held debits do not affect booked"
+    );
 
     // FR-703: the running booked figure reconciles line by line to the closing.
     let last = st.lines.last().expect("lines exist");
-    assert_eq!(last.running_booked, st.closing.booked, "the reconciliation rail holds");
+    assert_eq!(
+        last.running_booked, st.closing.booked,
+        "the reconciliation rail holds"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -346,19 +374,37 @@ async fn statement_fees_are_scoped_to_the_statement_currency() {
     let to = t + chrono::Duration::days(1);
     let gbp = statements::statement(
         &db.pool,
-        StatementRequest { account_id: account, currency: Currency::Gbp, from, to },
+        StatementRequest {
+            account_id: account,
+            currency: Currency::Gbp,
+            from,
+            to,
+        },
     )
     .await
     .unwrap();
     let eur = statements::statement(
         &db.pool,
-        StatementRequest { account_id: account, currency: Currency::Eur, from, to },
+        StatementRequest {
+            account_id: account,
+            currency: Currency::Eur,
+            from,
+            to,
+        },
     )
     .await
     .unwrap();
 
-    assert_eq!(gbp.fees, d("10.00"), "the GBP statement discloses GBP payment fees only");
-    assert_eq!(eur.fees, d("1.75"), "the EUR statement discloses EUR payment fees only");
+    assert_eq!(
+        gbp.fees,
+        d("10.00"),
+        "the GBP statement discloses GBP payment fees only"
+    );
+    assert_eq!(
+        eur.fees,
+        d("1.75"),
+        "the EUR statement discloses EUR payment fees only"
+    );
 }
 
 #[tokio::test]
@@ -368,7 +414,13 @@ async fn statement_fees_net_fee_engine_charges_against_waivers() {
     let account = open_acct(&db, "CURRENT").await;
     fund(&db, account, Currency::Gbp, "100.00").await;
     policy(
-        &db, "CURRENT", "GBP", "GBP", FeeKind::Periodic, "5.00", None,
+        &db,
+        "CURRENT",
+        "GBP",
+        "GBP",
+        FeeKind::Periodic,
+        "5.00",
+        None,
         "Monthly GBP account fee",
     )
     .await;
@@ -401,7 +453,11 @@ async fn statement_fees_net_fee_engine_charges_against_waivers() {
     )
     .await
     .unwrap();
-    assert_eq!(st2.fees, Decimal::ZERO, "the waiver nets the charge to zero");
+    assert_eq!(
+        st2.fees,
+        Decimal::ZERO,
+        "the waiver nets the charge to zero"
+    );
 }
 
 #[tokio::test]
@@ -411,7 +467,13 @@ async fn jpy_fee_settlement_rounds_to_whole_yen() {
     let account = open_acct(&db, "CURRENT").await;
     fund(&db, account, Currency::Gbp, "100.00").await;
     policy(
-        &db, "CURRENT", "GBP", "JPY", FeeKind::Periodic, "1.00", None,
+        &db,
+        "CURRENT",
+        "GBP",
+        "JPY",
+        FeeKind::Periodic,
+        "1.00",
+        None,
         "GBP fee settled in yen",
     )
     .await;
@@ -454,14 +516,27 @@ async fn interest_and_conditional_fee_use_canonical_booked() {
     // Canonical booked = 1000 (the reservation is not booked): min_balance
     // 950 is met → the accrual lands. The old basis (890) suppressed it.
     let a = accrue(&db, account, Currency::Gbp, &t.to_string()).await;
-    assert_eq!(a, d("0.10"), "1000 × 0.0365 / 365 — the reservation does not suppress");
+    assert_eq!(
+        a,
+        d("0.10"),
+        "1000 × 0.0365 / 365 — the reservation does not suppress"
+    );
 
     // Conditional fee: same basis — booked 1000 is above the 950 threshold.
     policy(
-        &db, "SAVINGS", "GBP", "GBP", FeeKind::Conditional, "2.00", Some("950.00"),
+        &db,
+        "SAVINGS",
+        "GBP",
+        "GBP",
+        FeeKind::Conditional,
+        "2.00",
+        Some("950.00"),
         "Below-minimum account fee",
     )
     .await;
     let r = sweep(&db, &t.to_string()).await;
-    assert!(r.charged.is_empty(), "booked 1000 is above the 950 threshold — no fee");
+    assert!(
+        r.charged.is_empty(),
+        "booked 1000 is above the 950 threshold — no fee"
+    );
 }

@@ -93,7 +93,18 @@ async fn seed_flat(
     from: &str,
     to: Option<&str>,
 ) {
-    seed_terms(db, product, currency, rate, from, to, "flat", serde_json::json!([]), None).await;
+    seed_terms(
+        db,
+        product,
+        currency,
+        rate,
+        from,
+        to,
+        "flat",
+        serde_json::json!([]),
+        None,
+    )
+    .await;
 }
 
 async fn open_savings(db: &TestDb, product: &str) -> Uuid {
@@ -131,7 +142,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn accrue(db: &TestDb, account: Uuid, ccy: Currency, on: &str) -> interest::Accrual {
@@ -147,7 +160,8 @@ async fn accrue(db: &TestDb, account: Uuid, ccy: Currency, on: &str) -> interest
     .unwrap()
 }
 
-const TWO_BANDS: &str = r#"[{"up_to": "10000.00", "rate": "0.03650000"}, {"up_to": null, "rate": "0.01000000"}]"#;
+const TWO_BANDS: &str =
+    r#"[{"up_to": "10000.00", "rate": "0.03650000"}, {"up_to": null, "rate": "0.01000000"}]"#;
 
 fn bands(v: &str) -> serde_json::Value {
     serde_json::from_str(v).unwrap()
@@ -162,7 +176,15 @@ async fn marginal_tiers_apply_each_band_to_its_portion() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS").await;
     seed_terms(
-        &db, "SAVINGS", "GBP", "0.0365", "2026-01-01", None, "marginal", bands(TWO_BANDS), None,
+        &db,
+        "SAVINGS",
+        "GBP",
+        "0.0365",
+        "2026-01-01",
+        None,
+        "marginal",
+        bands(TWO_BANDS),
+        None,
     )
     .await;
     let account = open_savings(&db, "SAVINGS").await;
@@ -175,11 +197,19 @@ async fn marginal_tiers_apply_each_band_to_its_portion() {
     let applied = a.tier_detail["bands"].as_array().unwrap();
     assert_eq!(applied.len(), 2);
     assert_eq!(
-        applied[0]["portion"].as_str().unwrap().parse::<Decimal>().unwrap(),
+        applied[0]["portion"]
+            .as_str()
+            .unwrap()
+            .parse::<Decimal>()
+            .unwrap(),
         d("10000.00")
     );
     assert_eq!(
-        applied[1]["portion"].as_str().unwrap().parse::<Decimal>().unwrap(),
+        applied[1]["portion"]
+            .as_str()
+            .unwrap()
+            .parse::<Decimal>()
+            .unwrap(),
         d("7300.00")
     );
     // The stored rate is the effective weighted rate.
@@ -195,7 +225,14 @@ async fn whole_balance_tiers_apply_the_matched_band_to_everything() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS").await;
     seed_terms(
-        &db, "SAVINGS", "GBP", "0.0365", "2026-01-01", None, "whole_balance", bands(TWO_BANDS),
+        &db,
+        "SAVINGS",
+        "GBP",
+        "0.0365",
+        "2026-01-01",
+        None,
+        "whole_balance",
+        bands(TWO_BANDS),
         None,
     )
     .await;
@@ -214,7 +251,11 @@ async fn whole_balance_tiers_apply_the_matched_band_to_everything() {
     let a_high = accrue(&db, high, Currency::Gbp, "2026-01-31").await;
     assert_eq!(a_high.accrued_amount, d("0.40"));
     assert_eq!(
-        a_high.tier_detail["band_rate"].as_str().unwrap().parse::<Decimal>().unwrap(),
+        a_high.tier_detail["band_rate"]
+            .as_str()
+            .unwrap()
+            .parse::<Decimal>()
+            .unwrap(),
         d("0.01")
     );
 }
@@ -229,8 +270,15 @@ async fn minimum_balance_conditions_are_per_currency() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS").await;
     seed_terms(
-        &db, "SAVINGS", "GBP", "0.0365", "2026-01-01", None, "flat",
-        serde_json::json!([]), Some("10000.00"),
+        &db,
+        "SAVINGS",
+        "GBP",
+        "0.0365",
+        "2026-01-01",
+        None,
+        "flat",
+        serde_json::json!([]),
+        Some("10000.00"),
     )
     .await;
     // EUR carries no minimum condition.
@@ -272,17 +320,45 @@ async fn promotional_rate_reverts_automatically_after_its_window() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS").await;
     seed_flat(&db, "SAVINGS", "GBP", "0.0365", "2026-01-01", None).await;
-    seed_flat(&db, "SAVINGS", "GBP", "0.073", "2026-02-01", Some("2026-02-28")).await;
+    seed_flat(
+        &db,
+        "SAVINGS",
+        "GBP",
+        "0.073",
+        "2026-02-01",
+        Some("2026-02-28"),
+    )
+    .await;
     let account = open_savings(&db, "SAVINGS").await;
     fund(&db, account, Currency::Gbp, "36500.00").await;
 
     // Before the window: the base rate (3.65).
-    assert_eq!(accrue(&db, account, Currency::Gbp, "2026-01-15").await.accrued_amount, d("3.65"));
+    assert_eq!(
+        accrue(&db, account, Currency::Gbp, "2026-01-15")
+            .await
+            .accrued_amount,
+        d("3.65")
+    );
     // Inside the window: the promotional rate (7.30).
-    assert_eq!(accrue(&db, account, Currency::Gbp, "2026-02-14").await.accrued_amount, d("7.30"));
-    assert_eq!(accrue(&db, account, Currency::Gbp, "2026-02-28").await.accrued_amount, d("7.30"));
+    assert_eq!(
+        accrue(&db, account, Currency::Gbp, "2026-02-14")
+            .await
+            .accrued_amount,
+        d("7.30")
+    );
+    assert_eq!(
+        accrue(&db, account, Currency::Gbp, "2026-02-28")
+            .await
+            .accrued_amount,
+        d("7.30")
+    );
     // After the window: automatic reversion (3.65).
-    assert_eq!(accrue(&db, account, Currency::Gbp, "2026-03-05").await.accrued_amount, d("3.65"));
+    assert_eq!(
+        accrue(&db, account, Currency::Gbp, "2026-03-05")
+            .await
+            .accrued_amount,
+        d("3.65")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -309,28 +385,38 @@ async fn configuration_changes_are_never_retroactive() {
     seed_flat(&db, "SAVINGS", "GBP", "0.073", "2026-02-01", None).await;
 
     // The past is untouched.
-    let row = sqlx::query(
-        "SELECT annual_rate, accrued_amount FROM interest_accruals WHERE id = $1",
-    )
-    .bind(a15.id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(row.try_get::<Decimal, _>("annual_rate").unwrap(), d("0.0365"));
-    assert_eq!(row.try_get::<Decimal, _>("accrued_amount").unwrap(), d("3.65"));
-    let as_of_jan = interest::accrued_interest(&db.pool, account, Currency::Gbp, date("2026-01-31"))
-        .await
-        .unwrap();
-    assert_eq!(as_of_jan, d("3.65"));
-    // …and the statement tells the same story.
-    let snap =
-        statements::balance_as_of(&db.pool, account, Currency::Gbp, date("2026-01-31"))
+    let row =
+        sqlx::query("SELECT annual_rate, accrued_amount FROM interest_accruals WHERE id = $1")
+            .bind(a15.id)
+            .fetch_one(&db.pool)
             .await
             .unwrap();
+    assert_eq!(
+        row.try_get::<Decimal, _>("annual_rate").unwrap(),
+        d("0.0365")
+    );
+    assert_eq!(
+        row.try_get::<Decimal, _>("accrued_amount").unwrap(),
+        d("3.65")
+    );
+    let as_of_jan =
+        interest::accrued_interest(&db.pool, account, Currency::Gbp, date("2026-01-31"))
+            .await
+            .unwrap();
+    assert_eq!(as_of_jan, d("3.65"));
+    // …and the statement tells the same story.
+    let snap = statements::balance_as_of(&db.pool, account, Currency::Gbp, date("2026-01-31"))
+        .await
+        .unwrap();
     assert_eq!(snap.accrued_interest, d("3.65"));
 
     // Prospectively, the new rate applies (7.30).
-    assert_eq!(accrue(&db, account, Currency::Gbp, "2026-02-01").await.accrued_amount, d("7.30"));
+    assert_eq!(
+        accrue(&db, account, Currency::Gbp, "2026-02-01")
+            .await
+            .accrued_amount,
+        d("7.30")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -344,58 +430,95 @@ async fn malformed_tier_configuration_is_refused() {
     // Empty bands in a tiered mode.
     seed_product(&db, "TIER_EMPTY").await;
     seed_terms(
-        &db, "TIER_EMPTY", "GBP", "0.0365", "2026-01-01", None, "marginal",
-        serde_json::json!([]), None,
+        &db,
+        "TIER_EMPTY",
+        "GBP",
+        "0.0365",
+        "2026-01-01",
+        None,
+        "marginal",
+        serde_json::json!([]),
+        None,
     )
     .await;
     let e = open_savings(&db, "TIER_EMPTY").await;
     fund(&db, e, Currency::Gbp, "17300.00").await;
     let err = interest::accrue_day(
         &db.pool,
-        AccrualRequest { account_id: e, currency: Currency::Gbp, on_date: date("2026-01-31") },
+        AccrualRequest {
+            account_id: e,
+            currency: Currency::Gbp,
+            on_date: date("2026-01-31"),
+        },
     )
     .await
     .unwrap_err();
     assert!(
-        format!("{err}").to_lowercase().contains("band") || format!("{err}").to_lowercase().contains("tier"),
+        format!("{err}").to_lowercase().contains("band")
+            || format!("{err}").to_lowercase().contains("tier"),
         "names the problem: {err}"
     );
 
     // A bounded top band: balances above it have no rate.
     seed_product(&db, "TIER_BOUNDED").await;
     seed_terms(
-        &db, "TIER_BOUNDED", "GBP", "0.0365", "2026-01-01", None, "marginal",
-        bands(r#"[{"up_to": "5000.00", "rate": "0.05000000"}]"#), None,
+        &db,
+        "TIER_BOUNDED",
+        "GBP",
+        "0.0365",
+        "2026-01-01",
+        None,
+        "marginal",
+        bands(r#"[{"up_to": "5000.00", "rate": "0.05000000"}]"#),
+        None,
     )
     .await;
     let b = open_savings(&db, "TIER_BOUNDED").await;
     fund(&db, b, Currency::Gbp, "17300.00").await;
     let err = interest::accrue_day(
         &db.pool,
-        AccrualRequest { account_id: b, currency: Currency::Gbp, on_date: date("2026-01-31") },
+        AccrualRequest {
+            account_id: b,
+            currency: Currency::Gbp,
+            on_date: date("2026-01-31"),
+        },
     )
     .await
     .unwrap_err();
     assert!(
-        format!("{err}").to_lowercase().contains("unbounded") || format!("{err}").to_lowercase().contains("band"),
+        format!("{err}").to_lowercase().contains("unbounded")
+            || format!("{err}").to_lowercase().contains("band"),
         "names the problem: {err}"
     );
 
     // A negative rate.
     seed_product(&db, "TIER_NEG").await;
     seed_terms(
-        &db, "TIER_NEG", "GBP", "0.0365", "2026-01-01", None, "whole_balance",
-        bands(r#"[{"up_to": null, "rate": "-0.01000000"}]"#), None,
+        &db,
+        "TIER_NEG",
+        "GBP",
+        "0.0365",
+        "2026-01-01",
+        None,
+        "whole_balance",
+        bands(r#"[{"up_to": null, "rate": "-0.01000000"}]"#),
+        None,
     )
     .await;
     let n = open_savings(&db, "TIER_NEG").await;
     fund(&db, n, Currency::Gbp, "1000.00").await;
-    assert!(interest::accrue_day(
-        &db.pool,
-        AccrualRequest { account_id: n, currency: Currency::Gbp, on_date: date("2026-01-31") },
-    )
-    .await
-    .is_err());
+    assert!(
+        interest::accrue_day(
+            &db.pool,
+            AccrualRequest {
+                account_id: n,
+                currency: Currency::Gbp,
+                on_date: date("2026-01-31")
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -421,7 +544,11 @@ async fn tier_bands_must_ascend_and_unbounded_must_be_last() {
     fund(&db, a, Currency::Gbp, "17300.00").await;
     let err = interest::accrue_day(
         &db.pool,
-        AccrualRequest { account_id: a, currency: Currency::Gbp, on_date: date("2026-01-31") },
+        AccrualRequest {
+            account_id: a,
+            currency: Currency::Gbp,
+            on_date: date("2026-01-31"),
+        },
     )
     .await
     .unwrap_err();
@@ -442,7 +569,11 @@ async fn tier_bands_must_ascend_and_unbounded_must_be_last() {
     fund(&db, b, Currency::Gbp, "17300.00").await;
     let err = interest::accrue_day(
         &db.pool,
-        AccrualRequest { account_id: b, currency: Currency::Gbp, on_date: date("2026-01-31") },
+        AccrualRequest {
+            account_id: b,
+            currency: Currency::Gbp,
+            on_date: date("2026-01-31"),
+        },
     )
     .await
     .unwrap_err();
@@ -463,7 +594,11 @@ async fn tier_bands_must_ascend_and_unbounded_must_be_last() {
     fund(&db, c, Currency::Gbp, "17300.00").await;
     let err = interest::accrue_day(
         &db.pool,
-        AccrualRequest { account_id: c, currency: Currency::Gbp, on_date: date("2026-01-31") },
+        AccrualRequest {
+            account_id: c,
+            currency: Currency::Gbp,
+            on_date: date("2026-01-31"),
+        },
     )
     .await
     .unwrap_err();

@@ -43,10 +43,10 @@ pub async fn record<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    sqlx::query(
-        "INSERT INTO event_outbox (event_id, tenant_key, account_id, currency, \
+    let res = sqlx::query(
+        "INSERT INTO event_outbox (event_id, tenant_key, account_id, movement_id, currency, \
          event_type, schema_version, payload) \
-         SELECT $1, p.tenant_key, m.account_id, m.currency, \
+         SELECT $1, p.tenant_key, m.account_id, m.id, m.currency, \
                 coalesce(m.channel, $2), $3, \
                 jsonb_build_object( \
                     'movement_id', m.id::text, \
@@ -75,6 +75,13 @@ where
     .bind(movement_id)
     .execute(exec)
     .await?;
+    // TR-08: an event for a movement that does not exist is a bug, never a
+    // silent no-op — fail loudly so the enclosing transaction rolls back.
+    if res.rows_affected() == 0 {
+        return Err(crate::error::Error::NotFound(format!(
+            "movement {movement_id} for outbox event"
+        )));
+    }
     Ok(())
 }
 
@@ -130,17 +137,30 @@ pub async fn publish_pending<EV: EventPublisher>(
     publisher: &mut EV,
     limit: i64,
 ) -> Result<usize> {
+    let mut tx = pool.begin().await?;
     let rows: Vec<OutboxRow> = sqlx::query_as(
         "SELECT seq, event_id, tenant_key, account_id, currency, event_type, \
          schema_version, payload::text \
-         FROM event_outbox WHERE published_at IS NULL ORDER BY seq LIMIT $1",
+         FROM event_outbox WHERE published_at IS NULL ORDER BY seq LIMIT $1 FOR UPDATE SKIP LOCKED",
     )
     .bind(limit)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    let mut count = 0;
+    let mut seqs = Vec::with_capacity(rows.len());
     for row in &rows {
-        let (seq, event_id, tenant_key, account_id, currency, event_type, schema_version, payload_text) = row;
+        let (
+            seq,
+            event_id,
+            tenant_key,
+            account_id,
+            currency,
+            event_type,
+            schema_version,
+            payload_text,
+        ) = row;
+        let payload: Value = serde_json::from_str(payload_text).map_err(|e| {
+            crate::error::Error::validation(format!("corrupt outbox payload seq {seq}: {e}"))
+        })?;
         let event = OutboxEvent {
             seq: *seq,
             event_id: *event_id,
@@ -149,17 +169,19 @@ pub async fn publish_pending<EV: EventPublisher>(
             currency: currency.clone(),
             event_type: event_type.clone(),
             schema_version: *schema_version,
-            payload: serde_json::from_str(payload_text)
-                .expect("outbox payloads are written by this module"),
+            payload,
         };
         publisher.publish(&event)?;
-        sqlx::query("UPDATE event_outbox SET published_at = now() WHERE seq = $1")
-            .bind(event.seq)
-            .execute(pool)
-            .await?;
-        count += 1;
+        seqs.push(*seq);
     }
-    Ok(count)
+    if !seqs.is_empty() {
+        sqlx::query("UPDATE event_outbox SET published_at = now() WHERE seq = ANY($1)")
+            .bind(&seqs)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(seqs.len())
 }
 
 /// TR-08: divergence must be detectable — a committed movement with no
@@ -174,7 +196,7 @@ pub struct Divergence {
 pub async fn detect_divergence(pool: &PgPool) -> Result<Divergence> {
     let movements_without_events: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM movements m \
-         LEFT JOIN event_outbox e ON e.payload->>'movement_id' = m.id::text \
+         LEFT JOIN event_outbox e ON coalesce(e.movement_id::text, e.payload->>'movement_id') = m.id::text \
          WHERE e.event_id IS NULL",
     )
     .fetch_one(pool)
@@ -182,7 +204,8 @@ pub async fn detect_divergence(pool: &PgPool) -> Result<Divergence> {
     let events_without_movements: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM event_outbox e \
          WHERE NOT EXISTS ( \
-             SELECT 1 FROM movements m WHERE m.id::text = e.payload->>'movement_id' \
+             SELECT 1 FROM movements m \
+             WHERE m.id::text = coalesce(e.movement_id::text, e.payload->>'movement_id') \
          )",
     )
     .fetch_one(pool)

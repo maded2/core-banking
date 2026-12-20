@@ -76,7 +76,9 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     sqlx::query(
         "INSERT INTO payment_configs (currency, vendor_cut_off, scheme_cut_off, \
@@ -116,7 +118,12 @@ async fn seed_funding(db: &TestDb, confirmed: bool, available: &str) {
     .unwrap();
 }
 
-async fn submit(db: &TestDb, account: Uuid, beneficiary: Uuid, post_funding: bool) -> payments::PaymentSubmission {
+async fn submit(
+    db: &TestDb,
+    account: Uuid,
+    beneficiary: Uuid,
+    post_funding: bool,
+) -> payments::PaymentSubmission {
     payments::submit_payment(
         &db.pool,
         SubmitPaymentRequest {
@@ -163,20 +170,24 @@ async fn unconfirmed_funding_route_refuses_before_submission() {
     .unwrap_err();
     let msg = format!("{err}").to_lowercase();
     assert!(
-        msg.contains("funding") && (msg.contains("not submitted") || msg.contains("cannot be confirmed") || msg.contains("route")),
+        msg.contains("funding")
+            && (msg.contains("not submitted")
+                || msg.contains("cannot be confirmed")
+                || msg.contains("route")),
         "the refusal must say funding could not be confirmed and nothing was submitted: {msg}"
     );
 
     // Refused-before-submission: no payment row, nothing reserved.
-    let payments_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let payments_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(payments_count, 0);
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("1000.00"));
 }
 
@@ -192,13 +203,12 @@ async fn post_funding_acceptance_submits_and_is_recorded_on_the_payment() {
 
     let sub = submit(&db, account, beneficiary, true).await;
 
-    let accepted: bool = sqlx::query_scalar(
-        "SELECT post_funding_accepted FROM payments WHERE id = $1",
-    )
-    .bind(sub.payment_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let accepted: bool =
+        sqlx::query_scalar("SELECT post_funding_accepted FROM payments WHERE id = $1")
+            .bind(sub.payment_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(accepted, "the payment must carry the explicit acceptance");
     assert_eq!(sub.status, "pending");
 }
@@ -216,13 +226,12 @@ async fn confirmed_funding_with_sufficient_position_submits_normally() {
     let sub = submit(&db, account, beneficiary, false).await;
     assert_eq!(sub.status, "pending");
 
-    let accepted: bool = sqlx::query_scalar(
-        "SELECT post_funding_accepted FROM payments WHERE id = $1",
-    )
-    .bind(sub.payment_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let accepted: bool =
+        sqlx::query_scalar("SELECT post_funding_accepted FROM payments WHERE id = $1")
+            .bind(sub.payment_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(!accepted);
 }
 
@@ -259,14 +268,16 @@ async fn confirmed_route_with_shortfall_refuses_before_submission() {
         "the refusal should name the shortfall: {msg}"
     );
 
-    let payments_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM payments WHERE account_id = $1",
-    )
-    .bind(account)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(payments_count, 0, "refused-before-submission leaves nothing behind");
+    let payments_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM payments WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        payments_count, 0,
+        "refused-before-submission leaves nothing behind"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -283,7 +294,9 @@ async fn post_submission_funding_failure_is_distinct_and_releases_the_reservatio
 
     // Post-funding accepted at submission: the payment exists.
     let sub = submit(&db, account, beneficiary, true).await;
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("890.00"), "reserved at acceptance");
 
     // Funding then fails after submission.
@@ -297,14 +310,23 @@ async fn post_submission_funding_failure_is_distinct_and_releases_the_reservatio
     .unwrap();
 
     // Failed-after-submission: visible state, timestamp, readable reason.
-    let status = payments::payment_status(&db.pool, sub.payment_id).await.unwrap();
+    let status = payments::payment_status(&db.pool, sub.payment_id)
+        .await
+        .unwrap();
     assert_eq!(status.state, "failed");
     assert!(status.failed_at.is_some());
-    let reason = status.failure_reason.expect("failed payments carry a reason");
-    assert!(reason.contains("funding partner"), "reason should be readable: {reason}");
+    let reason = status
+        .failure_reason
+        .expect("failed payments carry a reason");
+    assert!(
+        reason.contains("funding partner"),
+        "reason should be readable: {reason}"
+    );
 
     // The reservation is released — the money is back.
-    let view = deposits::balance_view(&db.pool, account, Currency::Gbp).await.unwrap();
+    let view = deposits::balance_view(&db.pool, account, Currency::Gbp)
+        .await
+        .unwrap();
     assert_eq!(view.available, d("1000.00"));
     assert_eq!(view.held, Decimal::ZERO);
 
@@ -350,16 +372,13 @@ async fn post_submission_funding_failure_is_distinct_and_releases_the_reservatio
     )
     .await
     .unwrap();
-    let err = payments::fail_payment_for_funding(
-        &db.pool,
-        sub2.payment_id,
-        "too late",
-        "treasury-ops",
-    )
-    .await
-    .unwrap_err();
+    let err =
+        payments::fail_payment_for_funding(&db.pool, sub2.payment_id, "too late", "treasury-ops")
+            .await
+            .unwrap_err();
     assert!(
-        format!("{err}").to_lowercase().contains("completed") || format!("{err}").to_lowercase().contains("final"),
+        format!("{err}").to_lowercase().contains("completed")
+            || format!("{err}").to_lowercase().contains("final"),
         "a completed payment must not be failed by funding: {err}"
     );
 }

@@ -40,7 +40,7 @@ use common::TestDb;
 use corebank_backend::error::Error;
 use corebank_backend::money::{Currency, Money};
 use corebank_backend::service::accounts::{self, OpenAccountRequest};
-use corebank_backend::service::credits::{self, CreditRequest, CreditOutcome};
+use corebank_backend::service::credits::{self, CreditOutcome, CreditRequest};
 use corebank_backend::service::deposits::{self, DepositRequest};
 use corebank_backend::service::lifecycle::{self, ReactivateRequest};
 use corebank_backend::service::transfers::{self, TransferRequest};
@@ -105,7 +105,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str, on: &str)
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn xfer_res(
@@ -199,12 +201,7 @@ async fn make_dormant(db: &TestDb, account: Uuid, last_activity: &str) {
 async fn dormancy_follows_the_disclosed_policy() {
     let db = TestDb::new().await;
     seed_product(&db, "SAVINGS", &["GBP", "EUR"]).await;
-    set_setting(
-        &db,
-        "trigger_inactive_months",
-        serde_json::json!(3),
-    )
-    .await;
+    set_setting(&db, "trigger_inactive_months", serde_json::json!(3)).await;
     set_setting(&db, "notice_period_days", serde_json::json!(30)).await;
     set_setting(
         &db,
@@ -223,14 +220,17 @@ async fn dormancy_follows_the_disclosed_policy() {
     // Three months: the notice — the warning comes first.
     let r = scan(&db, "2026-04-01").await;
     assert!(r.noticed.contains(&a));
-    assert_eq!(account_status(&db, a).await, "open", "notice, not restriction");
-    let notice_text: String = sqlx::query_scalar(
-        "SELECT notice_text FROM dormancy_notices WHERE account_id = $1",
-    )
-    .bind(a)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        account_status(&db, a).await,
+        "open",
+        "notice, not restriction"
+    );
+    let notice_text: String =
+        sqlx::query_scalar("SELECT notice_text FROM dormancy_notices WHERE account_id = $1")
+            .bind(a)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(
         notice_text.to_lowercase().contains("dormancy"),
         "the notice states the disclosed policy: {notice_text}"
@@ -254,22 +254,24 @@ async fn dormancy_follows_the_disclosed_policy() {
     let b = open_acct(&db, "SAVINGS").await;
     fund(&db, b, Currency::Gbp, "500.00", "2026-01-01").await;
     assert!(xfer_res(&db, a, b, "50.00", "2026-05-03").await.is_err());
-    assert!(deposits::deposit(
-        &db.pool,
-        DepositRequest {
-            idempotency_key: Uuid::now_v7().to_string(),
-            account_id: a,
-            money: Money::new(d("25.00"), Currency::Gbp).unwrap(),
-            channel: "branch".into(),
-            counterparty: None,
-            value_date: date("2026-05-03"),
-            booking_date: date("2026-05-03"),
-            source_of_funds: None,
-            actor: "alice".into(),
-        },
-    )
-    .await
-    .is_ok());
+    assert!(
+        deposits::deposit(
+            &db.pool,
+            DepositRequest {
+                idempotency_key: Uuid::now_v7().to_string(),
+                account_id: a,
+                money: Money::new(d("25.00"), Currency::Gbp).unwrap(),
+                channel: "branch".into(),
+                counterparty: None,
+                value_date: date("2026-05-03"),
+                booking_date: date("2026-05-03"),
+                source_of_funds: None,
+                actor: "alice".into(),
+            },
+        )
+        .await
+        .is_ok()
+    );
 
     // Every policy change is audited — the fee parameter is disclosed
     // policy; charging arrives with the US-703 fee engine.
@@ -295,13 +297,12 @@ async fn dormancy_is_account_level_even_with_single_currency_activity() {
     let r = scan(&db, "2026-05-01").await;
     assert!(r.noticed.contains(&a), "three months from the EUR activity");
     assert_eq!(account_status(&db, a).await, "open");
-    let text: String = sqlx::query_scalar(
-        "SELECT notice_text FROM dormancy_notices WHERE account_id = $1",
-    )
-    .bind(a)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let text: String =
+        sqlx::query_scalar("SELECT notice_text FROM dormancy_notices WHERE account_id = $1")
+            .bind(a)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(
         text.contains("2026-02-01"),
         "the notice reads the clock from the latest activity: {text}"
@@ -338,13 +339,12 @@ async fn reactivation_restores_the_account() {
     .unwrap();
     assert_eq!(account_status(&db, a).await, "open");
     assert_eq!(dormant_since(&db, a).await, None);
-    let closed: Option<NaiveDate> = sqlx::query_scalar(
-        "SELECT closed_on FROM dormancy_notices WHERE account_id = $1",
-    )
-    .bind(a)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let closed: Option<NaiveDate> =
+        sqlx::query_scalar("SELECT closed_on FROM dormancy_notices WHERE account_id = $1")
+            .bind(a)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(closed, Some(date("2026-05-10")));
     assert!(audit_count(&db, "account_reactivated").await >= 1);
 
@@ -355,17 +355,19 @@ async fn reactivation_restores_the_account() {
     assert!(xfer_res(&db, a, b, "50.00", "2026-05-10").await.is_ok());
 
     // Reactivating an open account is refused.
-    assert!(lifecycle::reactivate_account(
-        &db.pool,
-        ReactivateRequest {
-            account_id: a,
-            actor: "ops".into(),
-            reason: "again".into(),
-            on_date: date("2026-05-11"),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        lifecycle::reactivate_account(
+            &db.pool,
+            ReactivateRequest {
+                account_id: a,
+                actor: "ops".into(),
+                reason: "again".into(),
+                on_date: date("2026-05-11"),
+            },
+        )
+        .await
+        .is_err()
+    );
 
     // The transfer just moved the account — a fresh scan stays quiet.
     let r = scan(&db, "2026-05-11").await;
@@ -442,17 +444,19 @@ async fn credit_to_dormant_account_waits_in_suspense_and_resolves() {
     };
 
     // The defined path: not before the account is open again.
-    assert!(credits::resolve_suspense(
-        &db.pool,
-        credits::ResolveSuspenseRequest {
-            suspense_id,
-            actor: "ops".into(),
-            apply: true,
-            on_date: date("2026-05-06"),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        credits::resolve_suspense(
+            &db.pool,
+            credits::ResolveSuspenseRequest {
+                suspense_id,
+                actor: "ops".into(),
+                apply: true,
+                on_date: date("2026-05-06"),
+            },
+        )
+        .await
+        .is_err()
+    );
 
     // Reactivate — then the credit applies.
     lifecycle::reactivate_account(
@@ -499,17 +503,19 @@ async fn credit_to_dormant_account_waits_in_suspense_and_resolves() {
     assert_eq!(booked_ccy(&db, a, Currency::Gbp).await, d("75.00"));
 
     // Resolving twice is refused.
-    assert!(credits::resolve_suspense(
-        &db.pool,
-        credits::ResolveSuspenseRequest {
-            suspense_id: sid2,
-            actor: "ops".into(),
-            apply: true,
-            on_date: date("2026-05-09"),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        credits::resolve_suspense(
+            &db.pool,
+            credits::ResolveSuspenseRequest {
+                suspense_id: sid2,
+                actor: "ops".into(),
+                apply: true,
+                on_date: date("2026-05-09"),
+            },
+        )
+        .await
+        .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------

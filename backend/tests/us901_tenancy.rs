@@ -54,10 +54,18 @@ fn date(s: &str) -> NaiveDate {
 }
 
 async fn register(db: &TestDb, key: &str, name: &str) {
-    tenancy::register_tenant(&db.pool, key, name, "ops").await.unwrap();
+    tenancy::register_tenant(&db.pool, key, name, "ops")
+        .await
+        .unwrap();
 }
 
-async fn seed_tenant_product(db: &TestDb, tenant: &str, code: &str, currencies: &[&str], pays_interest: bool) {
+async fn seed_tenant_product(
+    db: &TestDb,
+    tenant: &str,
+    code: &str,
+    currencies: &[&str],
+    pays_interest: bool,
+) {
     let eligible: Vec<String> = currencies.iter().map(|s| s.to_string()).collect();
     sqlx::query(
         "INSERT INTO products (id, tenant_key, code, name, pays_interest, \
@@ -131,7 +139,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str, on: &str)
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn accrue_on(db: &TestDb, account: Uuid, ccy: Currency, on: &str) -> Decimal {
@@ -185,30 +195,52 @@ async fn tenants_register_and_isolate_rates() {
     seed_terms(&db, "beta", "SAVINGS", "GBP", "0.01", "2026-01-01").await;
 
     let x = Uuid::now_v7();
-    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", x, "2026-01-01").await.unwrap();
-    let a2 = open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-01").await.unwrap();
+    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", x, "2026-01-01")
+        .await
+        .unwrap();
+    let a2 = open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-01")
+        .await
+        .unwrap();
     fund(&db, a1, Currency::Gbp, "36500.00", "2026-01-01").await;
     fund(&db, a2, Currency::Gbp, "36500.00", "2026-01-01").await;
 
     // The same product code, each tenant's own rate: 5.00 vs 1.00.
-    assert_eq!(accrue_on(&db, a1, Currency::Gbp, "2026-01-31").await, d("5.00"));
-    assert_eq!(accrue_on(&db, a2, Currency::Gbp, "2026-01-31").await, d("1.00"));
+    assert_eq!(
+        accrue_on(&db, a1, Currency::Gbp, "2026-01-31").await,
+        d("5.00")
+    );
+    assert_eq!(
+        accrue_on(&db, a2, Currency::Gbp, "2026-01-31").await,
+        d("1.00")
+    );
 
     // A third tenant with the same product but no terms of its own gets
     // no terms — isolation holds in both directions.
     register(&db, "gamma", "Gamma Bank").await;
     seed_tenant_product(&db, "gamma", "SAVINGS", &["GBP"], true).await;
-    let a3 = open_in_tenant(&db, "gamma", "SAVINGS", x, "2026-01-01").await.unwrap();
+    let a3 = open_in_tenant(&db, "gamma", "SAVINGS", x, "2026-01-01")
+        .await
+        .unwrap();
     fund(&db, a3, Currency::Gbp, "36500.00", "2026-01-01").await;
-    assert!(interest::accrue_day(
-        &db.pool,
-        AccrualRequest { account_id: a3, currency: Currency::Gbp, on_date: date("2026-01-31") },
-    )
-    .await
-    .is_err());
+    assert!(
+        interest::accrue_day(
+            &db.pool,
+            AccrualRequest {
+                account_id: a3,
+                currency: Currency::Gbp,
+                on_date: date("2026-01-31")
+            },
+        )
+        .await
+        .is_err()
+    );
 
     // A tenant is registered once.
-    assert!(tenancy::register_tenant(&db.pool, "alpha", "Alpha Again", "ops").await.is_err());
+    assert!(
+        tenancy::register_tenant(&db.pool, "alpha", "Alpha Again", "ops")
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -224,8 +256,12 @@ async fn currency_eligibility_is_per_tenant_product() {
     seed_tenant_product(&db, "beta", "SAVINGS", &["GBP", "EUR"], false).await;
 
     let x = Uuid::now_v7();
-    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", x, "2026-01-01").await.unwrap();
-    let a2 = open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-01").await.unwrap();
+    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", x, "2026-01-01")
+        .await
+        .unwrap();
+    let a2 = open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-01")
+        .await
+        .unwrap();
 
     // EUR: not offered by alpha's product, offered by beta's.
     let err = deposits::deposit(
@@ -264,7 +300,9 @@ async fn currency_eligibility_is_per_tenant_product() {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -285,28 +323,40 @@ async fn terms_snapshot_and_past_date_reproducibility() {
     seed_terms(&db, "beta", "SAVINGS", "GBP", "0.03", "2026-01-01").await;
 
     let x = Uuid::now_v7();
-    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", x, "2026-01-15").await.unwrap();
+    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", x, "2026-01-15")
+        .await
+        .unwrap();
     fund(&db, a1, Currency::Gbp, "36500.00", "2026-01-15").await;
 
     // The snapshot in force at opening carries the tenant convention.
-    let snapshot: serde_json::Value = sqlx::query_scalar(
-        "SELECT terms_snapshot FROM accounts WHERE id = $1",
-    )
-    .bind(a1)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let snapshot: serde_json::Value =
+        sqlx::query_scalar("SELECT terms_snapshot FROM accounts WHERE id = $1")
+            .bind(a1)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(snapshot["tenant_key"], serde_json::json!("alpha"));
     assert_eq!(snapshot["product_code"], serde_json::json!("SAVINGS"));
 
     // The rate in force on each date — reproducible, per tenant.
-    assert_eq!(accrue_on(&db, a1, Currency::Gbp, "2026-01-20").await, d("5.00"));
-    assert_eq!(accrue_on(&db, a1, Currency::Gbp, "2026-03-05").await, d("7.00"));
+    assert_eq!(
+        accrue_on(&db, a1, Currency::Gbp, "2026-01-20").await,
+        d("5.00")
+    );
+    assert_eq!(
+        accrue_on(&db, a1, Currency::Gbp, "2026-03-05").await,
+        d("7.00")
+    );
 
     // Beta's 0.03 never touches alpha's figures.
-    let a2 = open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-15").await.unwrap();
+    let a2 = open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-15")
+        .await
+        .unwrap();
     fund(&db, a2, Currency::Gbp, "36500.00", "2026-01-15").await;
-    assert_eq!(accrue_on(&db, a2, Currency::Gbp, "2026-01-20").await, d("3.00"));
+    assert_eq!(
+        accrue_on(&db, a2, Currency::Gbp, "2026-01-20").await,
+        d("3.00")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -369,50 +419,69 @@ async fn disclosures_are_per_tenant_and_versioned() {
     .unwrap();
 
     // The version in force at a date — each tenant's own.
-    let jan = tenancy::active_disclosure(&db.pool, "alpha", "interest_terms", None, date("2026-01-15"))
-        .await
-        .unwrap()
-        .expect("alpha discloses in January");
+    let jan = tenancy::active_disclosure(
+        &db.pool,
+        "alpha",
+        "interest_terms",
+        None,
+        date("2026-01-15"),
+    )
+    .await
+    .unwrap()
+    .expect("alpha discloses in January");
     assert_eq!(jan.text, "Alpha rates disclosure v1");
     assert_eq!(jan.version, 1);
     assert_eq!(jan.jurisdiction.as_deref(), Some("UK"));
-    let apr = tenancy::active_disclosure(&db.pool, "alpha", "interest_terms", None, date("2026-04-01"))
-        .await
-        .unwrap()
-        .expect("alpha's v2 is in force from March");
+    let apr = tenancy::active_disclosure(
+        &db.pool,
+        "alpha",
+        "interest_terms",
+        None,
+        date("2026-04-01"),
+    )
+    .await
+    .unwrap()
+    .expect("alpha's v2 is in force from March");
     assert_eq!(apr.text, "Alpha rates disclosure v2");
-    let beta = tenancy::active_disclosure(&db.pool, "beta", "interest_terms", None, date("2026-01-15"))
-        .await
-        .unwrap()
-        .expect("beta discloses its own");
+    let beta =
+        tenancy::active_disclosure(&db.pool, "beta", "interest_terms", None, date("2026-01-15"))
+            .await
+            .unwrap()
+            .expect("beta discloses its own");
     assert_eq!(beta.text, "Beta rates disclosure v1");
-    assert!(tenancy::active_disclosure(&db.pool, "alpha", "fee_schedule", None, date("2026-01-15"))
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        tenancy::active_disclosure(&db.pool, "alpha", "fee_schedule", None, date("2026-01-15"))
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Versions are unique per tenant and document; disclosures are
     // append-only — a version is never edited.
-    assert!(tenancy::set_disclosure(
-        &db.pool,
-        SetDisclosureRequest {
-            tenant_key: "alpha".into(),
-            product_code: None,
-            doc_type: "interest_terms".into(),
-            jurisdiction: None,
-            version: 1,
-            text: "clash".into(),
-            effective_from: date("2026-01-01"),
-            effective_to: None,
-            actor: "compliance".into(),
-        },
-    )
-    .await
-    .is_err());
-    assert!(sqlx::query("UPDATE tenant_disclosures SET text = 'x'")
-        .execute(&db.pool)
+    assert!(
+        tenancy::set_disclosure(
+            &db.pool,
+            SetDisclosureRequest {
+                tenant_key: "alpha".into(),
+                product_code: None,
+                doc_type: "interest_terms".into(),
+                jurisdiction: Some("UK".into()),
+                version: 1,
+                text: "clash".into(),
+                effective_from: date("2026-01-01"),
+                effective_to: None,
+                actor: "compliance".into(),
+            },
+        )
         .await
-        .is_err());
+        .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE tenant_disclosures SET text = 'x'")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -427,10 +496,18 @@ async fn tenant_status_gates_openings() {
     seed_tenant_product(&db, "platform", "PLATFORMSAVINGS", &["GBP"], false).await;
     let x = Uuid::now_v7();
 
-    open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-01").await.unwrap();
+    open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-01")
+        .await
+        .unwrap();
 
-    tenancy::set_tenant_status(&db.pool, "beta", "suspended", "ops").await.unwrap();
-    assert!(open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-05").await.is_err());
+    tenancy::set_tenant_status(&db.pool, "beta", "suspended", "ops")
+        .await
+        .unwrap();
+    assert!(
+        open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-05")
+            .await
+            .is_err()
+    );
 
     // The platform keeps opening accounts; unknown tenants never do.
     accounts::open_account(
@@ -446,11 +523,25 @@ async fn tenant_status_gates_openings() {
     )
     .await
     .unwrap();
-    assert!(open_in_tenant(&db, "unknown", "SAVINGS", x, "2026-01-05").await.is_err());
+    assert!(
+        open_in_tenant(&db, "unknown", "SAVINGS", x, "2026-01-05")
+            .await
+            .is_err()
+    );
 
-    tenancy::set_tenant_status(&db.pool, "beta", "active", "ops").await.unwrap();
-    assert!(open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-06").await.is_ok());
-    assert!(tenancy::set_tenant_status(&db.pool, "beta", "vibes", "ops").await.is_err());
+    tenancy::set_tenant_status(&db.pool, "beta", "active", "ops")
+        .await
+        .unwrap();
+    assert!(
+        open_in_tenant(&db, "beta", "SAVINGS", x, "2026-01-06")
+            .await
+            .is_ok()
+    );
+    assert!(
+        tenancy::set_tenant_status(&db.pool, "beta", "vibes", "ops")
+            .await
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -472,10 +563,18 @@ async fn limits_are_tenant_scoped() {
 
     let c = Uuid::now_v7();
     let e = Uuid::now_v7();
-    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", c, "2026-01-01").await.unwrap();
-    let a2 = open_in_tenant(&db, "beta", "SAVINGS", c, "2026-01-01").await.unwrap();
-    let ext1 = open_in_tenant(&db, "alpha", "EXT", e, "2026-01-01").await.unwrap();
-    let ext2 = open_in_tenant(&db, "beta", "EXT", e, "2026-01-01").await.unwrap();
+    let a1 = open_in_tenant(&db, "alpha", "SAVINGS", c, "2026-01-01")
+        .await
+        .unwrap();
+    let a2 = open_in_tenant(&db, "beta", "SAVINGS", c, "2026-01-01")
+        .await
+        .unwrap();
+    let ext1 = open_in_tenant(&db, "alpha", "EXT", e, "2026-01-01")
+        .await
+        .unwrap();
+    let ext2 = open_in_tenant(&db, "beta", "EXT", e, "2026-01-01")
+        .await
+        .unwrap();
     fund(&db, a1, Currency::Gbp, "1000.00", "2026-01-01").await;
     fund(&db, a2, Currency::Gbp, "1000.00", "2026-01-01").await;
 

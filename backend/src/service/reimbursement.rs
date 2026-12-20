@@ -32,7 +32,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::service::outbox;
+use crate::service::{outbox, tenancy};
 
 async fn audit(
     pool: &PgPool,
@@ -82,24 +82,47 @@ pub async fn set_reimbursement_market(
             "a reimbursement deadline must be a positive number of days (FR-909)",
         ));
     }
+    set_reimbursement_market_in_tenant(pool, "platform", cfg, actor).await
+}
+
+pub async fn set_reimbursement_market_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    cfg: &MarketConfig,
+    actor: &str,
+) -> Result<()> {
+    if cfg.market.trim().is_empty() {
+        return Err(Error::validation(
+            "a reimbursement market must be named (FR-909)",
+        ));
+    }
+    if cfg.deadline_days <= 0 {
+        return Err(Error::validation(
+            "a reimbursement deadline must be positive (FR-909)",
+        ));
+    }
     if cfg.interest_rate < Decimal::ZERO {
         return Err(Error::validation(
             "a reimbursement interest rate must not be negative",
         ));
     }
-    if let Some(cap) = cfg.cap && cap <= Decimal::ZERO {
+    if let Some(cap) = cfg.cap
+        && cap <= Decimal::ZERO
+    {
         return Err(Error::validation(
             "a reimbursement cap must be positive, or absent for no cap",
         ));
     }
+    tenancy::require_active_tenant(pool, tenant_key).await?;
     sqlx::query(
-        "INSERT INTO reimbursement_markets (market, enabled, cap, deadline_days, \
+        "INSERT INTO reimbursement_markets (tenant_key, market, enabled, cap, deadline_days, \
          interest_rate, updated_at, actor) \
-         VALUES ($1, $2, $3, $4, $5, now(), $6) \
-         ON CONFLICT (market) DO UPDATE \
-         SET enabled = $2, cap = $3, deadline_days = $4, interest_rate = $5, \
-             updated_at = now(), actor = $6",
+         VALUES ($1, $2, $3, $4, $5, $6, now(), $7) \
+         ON CONFLICT (tenant_key, market) DO UPDATE \
+         SET enabled = $3, cap = $4, deadline_days = $5, interest_rate = $6, \
+             updated_at = now(), actor = $7",
     )
+    .bind(tenant_key)
     .bind(&cfg.market)
     .bind(cfg.enabled)
     .bind(cfg.cap)
@@ -115,6 +138,7 @@ pub async fn set_reimbursement_market(
         "reimbursement_market",
         &cfg.market,
         serde_json::json!({
+            "tenant_key": tenant_key,
             "enabled": cfg.enabled,
             "cap": cfg.cap.map(|c| c.to_string()),
             "deadline_days": cfg.deadline_days,
@@ -135,13 +159,17 @@ struct MarketPolicy {
 
 /// The obligation of a market — or the refusal that names the blocked
 /// regime. Unconfigured or disabled: none (Q-36 unresolved).
-async fn load_market(pool: &PgPool, market: &str) -> Result<MarketPolicy> {
+async fn load_market<'e, E>(exec: E, tenant_key: &str, market: &str) -> Result<MarketPolicy>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let row = sqlx::query(
         "SELECT enabled, deadline_days \
-         FROM reimbursement_markets WHERE market = $1",
+         FROM reimbursement_markets WHERE tenant_key = $1 AND market = $2",
     )
+    .bind(tenant_key)
     .bind(market)
-    .fetch_optional(pool)
+    .fetch_optional(exec)
     .await?;
     let Some(row) = row else {
         return Err(Error::refused(format!(
@@ -183,20 +211,44 @@ pub async fn file_claim(pool: &PgPool, req: FileClaimRequest) -> Result<Uuid> {
             "a reimbursement claim must be positive (FR-909)",
         ));
     }
-    let policy = load_market(pool, &req.market).await?;
-
-    // FR-909: the claim is linked to an actual push payment — the
-    // claimant's own, and never more than it was.
-    let prow = sqlx::query("SELECT account_id, currency, amount FROM payments WHERE id = $1")
-        .bind(req.payment_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("payment {}", req.payment_id)))?;
+    // FR-909: the claim is linked to an actual completed push payment —
+    // the claimant's own, never more than it was, and at most one active/paid
+    // claim per payment (S-13).
+    let mut tx = pool.begin().await?;
+    let tenant = tenancy::require_active_account_tenant(&mut *tx, req.account_id).await?;
+    let policy = load_market(&mut *tx, &tenant, &req.market).await?;
+    let prow = sqlx::query(
+        "SELECT account_id, currency, amount, status FROM payments WHERE id = $1 FOR UPDATE",
+    )
+    .bind(req.payment_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("payment {}", req.payment_id)))?;
     let payment_account: Uuid = prow.try_get("account_id")?;
     if payment_account != req.account_id {
         return Err(Error::refused(
             "the payment is not on this account — a claim is linked to the \
              claimant's own push payment (FR-909)",
+        ));
+    }
+    let payment_status: String = prow.try_get("status")?;
+    if payment_status != "completed" {
+        return Err(Error::refused(format!(
+            "the payment is {payment_status}; only completed push payments can be \
+             claimed for reimbursement (FR-909)"
+        )));
+    }
+    let existing_claims: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM reimbursement_claims \
+         WHERE payment_id = $1 AND status <> 'decided_refused'",
+    )
+    .bind(req.payment_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if existing_claims > 0 {
+        return Err(Error::refused(
+            "a reimbursement claim already exists for this payment — duplicate \
+             claims are not permitted (S-13)",
         ));
     }
     let currency: String = prow.try_get("currency")?;
@@ -213,11 +265,12 @@ pub async fn file_claim(pool: &PgPool, req: FileClaimRequest) -> Result<Uuid> {
 
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO reimbursement_claims (id, market, account_id, payment_id, \
+        "INSERT INTO reimbursement_claims (id, tenant_key, market, account_id, payment_id, \
          currency, amount_claimed, raised_by, vulnerability_indicators, deadline) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
+    .bind(&tenant)
     .bind(&req.market)
     .bind(req.account_id)
     .bind(req.payment_id)
@@ -226,24 +279,25 @@ pub async fn file_claim(pool: &PgPool, req: FileClaimRequest) -> Result<Uuid> {
     .bind(&req.raised_by)
     .bind(serde_json::json!(req.vulnerability_indicators))
     .bind(deadline)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    audit(
-        pool,
-        &req.raised_by,
-        "reimbursement_claim_filed",
-        "reimbursement_claim",
-        &id.to_string(),
-        serde_json::json!({
-            "market": req.market,
-            "payment_id": req.payment_id.to_string(),
-            "currency": currency,
-            "amount_claimed": req.amount_claimed.to_string(),
-            "vulnerability_indicators": req.vulnerability_indicators,
-            "deadline": deadline.to_string(),
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, 'reimbursement_claim_filed', 'reimbursement_claim', $2, $3)",
     )
+    .bind(&req.raised_by)
+    .bind(id.to_string())
+    .bind(serde_json::json!({
+        "market": req.market,
+        "payment_id": req.payment_id.to_string(),
+        "currency": currency,
+        "amount_claimed": req.amount_claimed.to_string(),
+        "vulnerability_indicators": req.vulnerability_indicators,
+        "deadline": deadline.to_string(),
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -266,14 +320,16 @@ pub struct DecideClaimRequest {
 }
 
 pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> {
+    let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT market, currency, amount_claimed, status \
-         FROM reimbursement_claims WHERE id = $1",
+        "SELECT tenant_key, market, currency, amount_claimed, status \
+         FROM reimbursement_claims WHERE id = $1 FOR UPDATE",
     )
     .bind(req.claim_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("claim {}", req.claim_id)))?;
+    let tenant_key: String = row.try_get("tenant_key")?;
     let market: String = row.try_get("market")?;
     let currency: String = row.try_get("currency")?;
     let amount: Decimal = row.try_get("amount_claimed")?;
@@ -292,12 +348,12 @@ pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> 
 
     match req.outcome {
         Decision::Upheld => {
-            // The obligation was fixed at filing; the cap applies as filed.
             let cap: Option<Decimal> = sqlx::query_scalar(
-                "SELECT cap FROM reimbursement_markets WHERE market = $1",
+                "SELECT cap FROM reimbursement_markets WHERE tenant_key = $1 AND market = $2",
             )
+            .bind(&tenant_key)
             .bind(&market)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?
             .flatten();
             let reimbursed = match cap {
@@ -312,7 +368,7 @@ pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> 
                      (FR-910)"
                 )));
             }
-            sqlx::query(
+            let upd = sqlx::query(
                 "UPDATE reimbursement_claims \
                  SET status = 'decided_upheld', decision_basis = $2, \
                      reimbursed_amount = $3, excess_amount = $4, \
@@ -324,23 +380,28 @@ pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> 
             .bind(reimbursed)
             .bind((excess > Decimal::ZERO).then_some(excess))
             .bind(&req.actor)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            audit(
-                pool,
-                &req.actor,
-                "reimbursement_claim_decided",
-                "reimbursement_claim",
-                &req.claim_id.to_string(),
-                serde_json::json!({
-                    "outcome": "upheld",
-                    "amount_claimed": amount.to_string(),
-                    "reimbursed": reimbursed.to_string(),
-                    "excess": (excess > Decimal::ZERO).then(|| excess.to_string()),
-                    "basis": basis,
-                    "currency": currency,
-                }),
+            if upd.rows_affected() != 1 {
+                return Err(Error::refused(
+                    "the claim was decided concurrently — decisions are immutable (S-13)",
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, 'reimbursement_claim_decided', 'reimbursement_claim', $2, $3)",
             )
+            .bind(&req.actor)
+            .bind(req.claim_id.to_string())
+            .bind(serde_json::json!({
+                "outcome": "upheld",
+                "amount_claimed": amount.to_string(),
+                "reimbursed": reimbursed.to_string(),
+                "excess": (excess > Decimal::ZERO).then(|| excess.to_string()),
+                "basis": basis,
+                "currency": currency,
+            }))
+            .execute(&mut *tx)
             .await?;
         }
         Decision::Refused => {
@@ -350,7 +411,7 @@ pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> 
                     "a refusal requires a recorded basis (FR-910)",
                 ));
             };
-            sqlx::query(
+            let upd = sqlx::query(
                 "UPDATE reimbursement_claims \
                  SET status = 'decided_refused', decision_basis = $2, \
                      decided_at = now(), decided_by = $3 \
@@ -359,24 +420,30 @@ pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> 
             .bind(req.claim_id)
             .bind(basis)
             .bind(&req.actor)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            audit(
-                pool,
-                &req.actor,
-                "reimbursement_claim_decided",
-                "reimbursement_claim",
-                &req.claim_id.to_string(),
-                serde_json::json!({
-                    "outcome": "refused",
-                    "amount_claimed": amount.to_string(),
-                    "basis": basis,
-                    "currency": currency,
-                }),
+            if upd.rows_affected() != 1 {
+                return Err(Error::refused(
+                    "the claim was decided concurrently — decisions are immutable (S-13)",
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, 'reimbursement_claim_decided', 'reimbursement_claim', $2, $3)",
             )
+            .bind(&req.actor)
+            .bind(req.claim_id.to_string())
+            .bind(serde_json::json!({
+                "outcome": "refused",
+                "amount_claimed": amount.to_string(),
+                "basis": basis,
+                "currency": currency,
+            }))
+            .execute(&mut *tx)
             .await?;
         }
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -408,12 +475,12 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
         "paid" => {
             return Err(Error::refused(
                 "the claim is already paid (S-13 — nothing re-pays)",
-            ))
+            ));
         }
         "filed" => {
             return Err(Error::refused(
                 "the claim must be decided before it is paid (FR-909)",
-            ))
+            ));
         }
         other => {
             return Err(Error::refused(format!(
@@ -441,21 +508,14 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     let movement_id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
 
-    // WS 2.3: the status transition is the gate, and it happens before any
-    // movement exists — only the executor that flips 'decided_upheld' to
-    // 'paid' moves money; a concurrent loser sees zero rows and is refused
-    // (S-13: nothing re-pays). Gate, movement and audit commit together or
-    // not at all.
-    let claimed = sqlx::query(
-        "UPDATE reimbursement_claims \
-         SET status = 'paid', paid_at = now(), paid_movement_id = $2 \
-         WHERE id = $1 AND status = 'decided_upheld'",
-    )
-    .bind(req.claim_id)
-    .bind(movement_id)
-    .execute(&mut *tx)
-    .await?;
-    if claimed.rows_affected() == 0 {
+    // Lock the claim FOR UPDATE so concurrent payouts serialize cleanly, then
+    // insert the movement before setting paid_movement_id (FK).
+    let locked_status: String =
+        sqlx::query_scalar("SELECT status FROM reimbursement_claims WHERE id = $1 FOR UPDATE")
+            .bind(req.claim_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if locked_status != "decided_upheld" {
         return Err(Error::refused(
             "the claim is already paid (S-13 — nothing re-pays)",
         ));
@@ -477,6 +537,21 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     .bind(&req.actor)
     .execute(&mut *tx)
     .await?;
+
+    let claimed = sqlx::query(
+        "UPDATE reimbursement_claims \
+         SET status = 'paid', paid_at = now(), paid_movement_id = $2 \
+         WHERE id = $1 AND status = 'decided_upheld'",
+    )
+    .bind(req.claim_id)
+    .bind(movement_id)
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Err(Error::refused(
+            "the claim is already paid (S-13 — nothing re-pays)",
+        ));
+    }
 
     // WS 2.6 (TR-08): the reimbursement rides the stream — linked to
     // the claim it pays out.

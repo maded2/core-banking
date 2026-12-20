@@ -84,7 +84,9 @@ async fn fund(db: &TestDb, account: Uuid, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 fn transfer_req(from: Uuid, to: Uuid, amount: &str, key: &str) -> TransferRequest {
@@ -100,13 +102,11 @@ fn transfer_req(from: Uuid, to: Uuid, amount: &str, key: &str) -> TransferReques
 }
 
 async fn classes(db: &TestDb, result: &transfers::TransferResult) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT ownership_class FROM movements WHERE id = ANY($1)",
-    )
-    .bind([result.debit_movement_id, result.credit_movement_id])
-    .fetch_all(&db.pool)
-    .await
-    .unwrap()
+    sqlx::query_scalar("SELECT ownership_class FROM movements WHERE id = ANY($1)")
+        .bind([result.debit_movement_id, result.credit_movement_id])
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
 }
 
 async fn booked(db: &TestDb, account: Uuid) -> Decimal {
@@ -234,7 +234,14 @@ async fn the_latest_evidence_version_decides_freshness() {
     let a1 = open_owned(&db, Uuid::now_v7()).await;
     let b1 = open_owned(&db, Uuid::now_v7()).await;
     fund(&db, a1, "100.00").await;
-    seed_relationship(&db, a1, b1, Some(Utc::now() + chrono::Duration::days(30)), 1).await;
+    seed_relationship(
+        &db,
+        a1,
+        b1,
+        Some(Utc::now() + chrono::Duration::days(30)),
+        1,
+    )
+    .await;
     seed_relationship(&db, a1, b1, Some(Utc::now() - chrono::Duration::days(1)), 2).await;
 
     let r1 = transfers::transfer(&db.pool, transfer_req(a1, b1, "10.00", "u301-4a"))

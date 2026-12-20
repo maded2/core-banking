@@ -91,7 +91,9 @@ async fn fund(db: &TestDb, account: Uuid, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "test").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "test")
+        .await
+        .unwrap();
 }
 
 async fn booked(db: &TestDb, account: Uuid, currency: Currency) -> Decimal {
@@ -175,12 +177,11 @@ async fn internal_transfer_is_final_immediately() {
         .unwrap();
 
     for id in [result.debit_movement_id, result.credit_movement_id] {
-        let status: String =
-            sqlx::query_scalar("SELECT status FROM movements WHERE id = $1")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM movements WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
         assert_eq!(
             MovementStatus::parse(&status).unwrap(),
             MovementStatus::Cleared,
@@ -214,17 +215,19 @@ async fn reference_appears_on_both_legs() {
         .await
         .unwrap();
 
-    let refs: Vec<Option<String>> = sqlx::query(
-        "SELECT reference FROM movements WHERE id = ANY($1)",
-    )
-    .bind([result.debit_movement_id, result.credit_movement_id])
-    .fetch_all(&db.pool)
-    .await
-    .unwrap()
-    .iter()
-    .map(|r| r.try_get::<Option<String>, _>("reference").unwrap())
-    .collect();
-    assert_eq!(refs, vec![Some("RENT-FEB".to_string()), Some("RENT-FEB".to_string())]);
+    let refs: Vec<Option<String>> =
+        sqlx::query("SELECT reference FROM movements WHERE id = ANY($1)")
+            .bind([result.debit_movement_id, result.credit_movement_id])
+            .fetch_all(&db.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<Option<String>, _>("reference").unwrap())
+            .collect();
+    assert_eq!(
+        refs,
+        vec![Some("RENT-FEB".to_string()), Some("RENT-FEB".to_string())]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -249,13 +252,12 @@ async fn transfer_beyond_available_balance_is_refused_before_commitment() {
     );
 
     // Nothing moved: no new movements, balances untouched.
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM movements WHERE account_id = ANY($1)",
-    )
-    .bind([current, savings])
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM movements WHERE account_id = ANY($1)")
+            .bind([current, savings])
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(count, 1, "only the funding deposit exists");
     assert_eq!(booked(&db, current, Currency::Gbp).await, d("100.00"));
     assert_eq!(booked(&db, savings, Currency::Gbp).await, d("0.00"));
@@ -281,20 +283,22 @@ async fn resubmission_with_same_key_moves_no_money_twice() {
         .await
         .unwrap();
 
-    assert!(second.duplicated, "resubmission must be recognised as a duplicate");
+    assert!(
+        second.duplicated,
+        "resubmission must be recognised as a duplicate"
+    );
     assert_eq!(second.debit_movement_id, first.debit_movement_id);
     assert_eq!(second.credit_movement_id, first.credit_movement_id);
 
     // Money moved exactly once.
     assert_eq!(booked(&db, current, Currency::Gbp).await, d("70.00"));
     assert_eq!(booked(&db, savings, Currency::Gbp).await, d("30.00"));
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM movements WHERE account_id = ANY($1)",
-    )
-    .bind([current, savings])
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM movements WHERE account_id = ANY($1)")
+            .bind([current, savings])
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(count, 3, "funding deposit + one transfer pair");
 }
 
@@ -316,14 +320,16 @@ async fn transfer_without_evidenced_shared_owner_fails_closed_to_third_party() {
         .unwrap();
 
     // Both legs carry the third-party classification.
-    let classes: Vec<String> = sqlx::query_scalar(
-        "SELECT ownership_class FROM movements WHERE id = ANY($1)",
-    )
-    .bind([result.debit_movement_id, result.credit_movement_id])
-    .fetch_all(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(classes, vec!["third_party".to_string(), "third_party".to_string()]);
+    let classes: Vec<String> =
+        sqlx::query_scalar("SELECT ownership_class FROM movements WHERE id = ANY($1)")
+            .bind([result.debit_movement_id, result.credit_movement_id])
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        classes,
+        vec!["third_party".to_string(), "third_party".to_string()]
+    );
 
     // The money moved exactly once.
     assert_eq!(booked(&db, alice, Currency::Gbp).await, d("90.00"));
@@ -352,7 +358,10 @@ async fn transfer_involving_a_closed_account_is_refused() {
         .await
         .unwrap_err();
     let msg = format!("{err}").to_lowercase();
-    assert!(msg.contains("closed"), "reason should say the account is closed: {msg}");
+    assert!(
+        msg.contains("closed"),
+        "reason should say the account is closed: {msg}"
+    );
     assert_eq!(booked(&db, current, Currency::Gbp).await, d("100.00"));
 }
 

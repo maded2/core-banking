@@ -193,8 +193,20 @@ async fn history_carries_as_issued_to_a_stated_depth() {
     )
     .await
     .unwrap();
-    history(&db, batch, "SRC-1", "debit", "40.00", "2026-01-15", None).await.unwrap();
-    history(&db, batch, "SRC-1", "credit", "60.00", "2026-02-01", Some("cleared")).await.unwrap();
+    history(&db, batch, "SRC-1", "debit", "40.00", "2026-01-15", None)
+        .await
+        .unwrap();
+    history(
+        &db,
+        batch,
+        "SRC-1",
+        "credit",
+        "60.00",
+        "2026-02-01",
+        Some("cleared"),
+    )
+    .await
+    .unwrap();
     migration::stage_history(
         &db.pool,
         StageHistoryRequest {
@@ -215,12 +227,16 @@ async fn history_carries_as_issued_to_a_stated_depth() {
     .await
     .unwrap();
 
-    let result = migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
     assert_eq!(result.history_committed, 4);
     let account = account_of(&db, batch, "SRC-1").await;
 
     // The history is retrievable, exactly as issued.
-    let hist = migration::migration_history_for(&db.pool, account).await.unwrap();
+    let hist = migration::migration_history_for(&db.pool, account)
+        .await
+        .unwrap();
     assert_eq!(hist.len(), 4);
     assert_eq!(hist[0].value_date, date("2025-12-01"));
     assert_eq!(hist[0].amount, d("100.00"));
@@ -238,10 +254,12 @@ async fn history_carries_as_issued_to_a_stated_depth() {
     assert_eq!(booked_ccy(&db, account, Currency::Gbp).await, d("1000.00"));
 
     // Issued records are never edited (FR-907 retention).
-    assert!(sqlx::query("UPDATE migration_history SET amount = 1")
-        .execute(&db.pool)
-        .await
-        .is_err());
+    assert!(
+        sqlx::query("UPDATE migration_history SET amount = 1")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
 
     // The stated depth: the seam reports the carried range and count.
     let disc = migration::seam_disclosure(&db.pool, batch).await.unwrap();
@@ -303,7 +321,9 @@ async fn documents_carry_as_issued_and_stay_retrievable() {
     .await
     .unwrap();
 
-    let result = migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
     assert_eq!(result.documents_committed, 3);
     let account = account_of(&db, batch, "SRC-1").await;
 
@@ -316,10 +336,12 @@ async fn documents_carry_as_issued_and_stay_retrievable() {
     assert_eq!(docs[1].issued_on, Some(date("2026-02-28")));
 
     // Issued documents are never edited — and never purged here (FR-907).
-    assert!(sqlx::query("UPDATE migration_documents SET title = 'x'")
-        .execute(&db.pool)
-        .await
-        .is_err());
+    assert!(
+        sqlx::query("UPDATE migration_documents SET title = 'x'")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
 
     // The seam disclosure is retained with the batch.
     let retained: i64 = sqlx::query_scalar(
@@ -375,7 +397,9 @@ async fn seam_is_disclosed() {
     )
     .await
     .unwrap();
-    migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
 
     let disc = migration::seam_disclosure(&db.pool, batch).await.unwrap();
     assert_eq!(disc["cutover_date"], serde_json::json!("2026-03-01"));
@@ -393,7 +417,10 @@ async fn seam_is_disclosed() {
         "the opening is stated: {gbp:?}"
     );
     assert!(
-        gbp["accrued_basis"].as_str().unwrap().contains("source-stated monthly simple"),
+        gbp["accrued_basis"]
+            .as_str()
+            .unwrap()
+            .contains("source-stated monthly simple"),
         "the calculation basis is disclosed: {gbp:?}"
     );
     let eur = per
@@ -427,28 +454,34 @@ async fn unmapped_history_and_documents_fail() {
     opening(&db, batch, "SRC-1", "GBP", "1000.00").await;
 
     // A record for an account the book does not carry fails.
-    assert!(migration::stage_history(
-        &db.pool,
-        StageHistoryRequest {
-            batch_id: batch,
-            source_account_id: "SRC-9".into(),
-            currency: "GBP".into(),
-            direction: "credit".into(),
-            amount: d("10.00"),
-            value_date: date("2026-01-01"),
-            booking_date: None,
-            status: None,
-            channel: None,
-            counterparty: None,
-            reference: None,
-            reason: None,
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        migration::stage_history(
+            &db.pool,
+            StageHistoryRequest {
+                batch_id: batch,
+                source_account_id: "SRC-9".into(),
+                currency: "GBP".into(),
+                direction: "credit".into(),
+                amount: d("10.00"),
+                value_date: date("2026-01-01"),
+                booking_date: None,
+                status: None,
+                channel: None,
+                counterparty: None,
+                reference: None,
+                reason: None,
+            },
+        )
+        .await
+        .is_err()
+    );
 
     // Malformed fields fail: amount, currency, direction, status.
-    assert!(history(&db, batch, "SRC-1", "credit", "0.00", "2026-01-01", None).await.is_err());
+    assert!(
+        history(&db, batch, "SRC-1", "credit", "0.00", "2026-01-01", None)
+            .await
+            .is_err()
+    );
     assert!(
         migration::stage_history(
             &db.pool,
@@ -470,41 +503,61 @@ async fn unmapped_history_and_documents_fail() {
         .await
         .is_err()
     );
-    assert!(history(&db, batch, "SRC-1", "sideways", "10.00", "2026-01-01", None).await.is_err());
-    assert!(history(&db, batch, "SRC-1", "credit", "10.00", "2026-01-01", Some("settled"))
+    assert!(
+        history(&db, batch, "SRC-1", "sideways", "10.00", "2026-01-01", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        history(
+            &db,
+            batch,
+            "SRC-1",
+            "credit",
+            "10.00",
+            "2026-01-01",
+            Some("settled")
+        )
         .await
-        .is_err());
+        .is_err()
+    );
 
     // Documents: unknown account fails; a titleless document fails.
-    assert!(migration::stage_document(
-        &db.pool,
-        StageDocumentRequest {
-            batch_id: batch,
-            source_account_id: Some("SRC-9".into()),
-            doc_type: "statement".into(),
-            title: "T".into(),
-            issued_on: None,
-            content: serde_json::json!({}),
-        },
-    )
-    .await
-    .is_err());
-    assert!(migration::stage_document(
-        &db.pool,
-        StageDocumentRequest {
-            batch_id: batch,
-            source_account_id: Some("SRC-1".into()),
-            doc_type: "statement".into(),
-            title: "   ".into(),
-            issued_on: None,
-            content: serde_json::json!({}),
-        },
-    )
-    .await
-    .is_err());
+    assert!(
+        migration::stage_document(
+            &db.pool,
+            StageDocumentRequest {
+                batch_id: batch,
+                source_account_id: Some("SRC-9".into()),
+                doc_type: "statement".into(),
+                title: "T".into(),
+                issued_on: None,
+                content: serde_json::json!({}),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        migration::stage_document(
+            &db.pool,
+            StageDocumentRequest {
+                batch_id: batch,
+                source_account_id: Some("SRC-1".into()),
+                doc_type: "statement".into(),
+                title: "   ".into(),
+                issued_on: None,
+                content: serde_json::json!({}),
+            },
+        )
+        .await
+        .is_err()
+    );
 
     // The valid items still commit.
-    history(&db, batch, "SRC-1", "credit", "10.00", "2026-01-01", None).await.unwrap();
+    history(&db, batch, "SRC-1", "credit", "10.00", "2026-01-01", None)
+        .await
+        .unwrap();
     migration::stage_document(
         &db.pool,
         StageDocumentRequest {
@@ -518,7 +571,9 @@ async fn unmapped_history_and_documents_fail() {
     )
     .await
     .unwrap();
-    let result = migration::commit_batch(&db.pool, batch, "migration-lead").await.unwrap();
+    let result = migration::commit_batch(&db.pool, batch, "migration-lead")
+        .await
+        .unwrap();
     assert_eq!(result.history_committed, 1);
     assert_eq!(result.documents_committed, 1);
 }

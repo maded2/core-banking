@@ -15,14 +15,12 @@ use uuid::Uuid;
 
 use corebank_backend::money::{Currency, Money};
 use corebank_backend::service::accounts::{self, OpenAccountRequest};
-use corebank_backend::service::credits::{self, ResolveSuspenseRequest};
 use corebank_backend::service::conversion::{
     self, CrossCurrencyTransferRequest, ExecuteRequest, QuoteRequest,
 };
+use corebank_backend::service::credits::{self, ResolveSuspenseRequest};
 use corebank_backend::service::deposits::{self, DepositRequest, ReverseRequest};
-use corebank_backend::service::disputes::{
-    self, ProvisionalCreditRequest, RaiseDisputeRequest,
-};
+use corebank_backend::service::disputes::{self, ProvisionalCreditRequest, RaiseDisputeRequest};
 use corebank_backend::service::fees::{self, FeeKind, SetFeePolicyRequest, WaiveFeeRequest};
 use corebank_backend::service::interest::{
     self, AccrualRequest, CapitaliseRequest, ReversePostingRequest,
@@ -124,8 +122,37 @@ async fn deposit(db: &TestDb, account: Uuid, amount: &str, channel: &str) -> Uui
 async fn a_transfer_records_both_legs_in_the_stream() {
     let db = TestDb::new().await;
     seed_product(&db, "CURRENT", &["GBP"]).await;
-    let a = open_acct(&db, "CURRENT").await;
-    let b = open_acct(&db, "CURRENT").await;
+    let owner = Uuid::now_v7();
+    let a = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
+    let b = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
     let m = deposit(&db, a, "1000.00", "opening").await;
     deposits::clear_deposit(&db.pool, m, "sys").await.unwrap();
 
@@ -203,12 +230,11 @@ async fn a_deposits_lifecycle_rides_the_stream() {
     let a = open_acct(&db, "CURRENT").await;
     let m = deposit(&db, a, "500.00", "deposit").await;
 
-    let events: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT seq, event_type, payload FROM event_outbox ORDER BY seq",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .unwrap();
+    let events: Vec<(i64, String, serde_json::Value)> =
+        sqlx::query_as("SELECT seq, event_type, payload FROM event_outbox ORDER BY seq")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(events.len(), 1, "the creation rides immediately");
     assert_eq!(events[0].1, "deposit");
     let p = &events[0].2;
@@ -221,12 +247,11 @@ async fn a_deposits_lifecycle_rides_the_stream() {
     assert_eq!(p["counterparty"], serde_json::Value::Null);
 
     deposits::clear_deposit(&db.pool, m, "sys").await.unwrap();
-    let events: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT seq, event_type, payload FROM event_outbox ORDER BY seq",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .unwrap();
+    let events: Vec<(i64, String, serde_json::Value)> =
+        sqlx::query_as("SELECT seq, event_type, payload FROM event_outbox ORDER BY seq")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(events.len(), 2, "the clearing rides too");
     assert_eq!(events[1].1, "deposit", "the type follows the movement");
     assert_eq!(events[1].2["status"], "cleared");
@@ -258,12 +283,11 @@ async fn a_reversed_deposit_records_its_reversal() {
     .await
     .unwrap();
 
-    let events: Vec<(String, serde_json::Value)> = sqlx::query_as(
-        "SELECT event_type, payload FROM event_outbox ORDER BY seq",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .unwrap();
+    let events: Vec<(String, serde_json::Value)> =
+        sqlx::query_as("SELECT event_type, payload FROM event_outbox ORDER BY seq")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
     // creation, clearing, reversal.
     assert_eq!(events.len(), 3);
     let (etype, p) = events.last().unwrap();
@@ -271,7 +295,10 @@ async fn a_reversed_deposit_records_its_reversal() {
     assert_eq!(p["direction"], "debit");
     assert_eq!(p["amount"], "200.000000");
     assert_eq!(p["status"], "cleared");
-    assert_eq!(p["counterpart_movement_id"], serde_json::json!(m.to_string()));
+    assert_eq!(
+        p["counterpart_movement_id"],
+        serde_json::json!(m.to_string())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +360,9 @@ async fn a_rolled_back_movement_leaves_no_event() {
     assert_eq!(n, 1, "the committed movement records exactly one event");
 }
 async fn clear(db: &TestDb, movement: Uuid) {
-    deposits::clear_deposit(&db.pool, movement, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, movement, "sys")
+        .await
+        .unwrap();
 }
 
 async fn xfer(db: &TestDb, from: Uuid, to: Uuid, amount: &str) -> transfers::TransferResult {
@@ -356,7 +385,7 @@ async fn xfer(db: &TestDb, from: Uuid, to: Uuid, amount: &str) -> transfers::Tra
 async fn seed_rate(db: &TestDb, from: &str, to: &str, rate: &str) {
     sqlx::query(
         "INSERT INTO fx_rates (from_ccy, to_ccy, rate) VALUES ($1, $2, $3) \
-         ON CONFLICT (from_ccy, to_ccy) DO UPDATE SET rate = EXCLUDED.rate",
+         ON CONFLICT (tenant_key, from_ccy, to_ccy) DO UPDATE SET rate = EXCLUDED.rate",
     )
     .bind(from)
     .bind(to)
@@ -367,10 +396,7 @@ async fn seed_rate(db: &TestDb, from: &str, to: &str, rate: &str) {
 }
 
 async fn payloads(db: &TestDb, sql: &str) -> Vec<serde_json::Value> {
-    let texts: Vec<String> = sqlx::query_scalar(sql)
-        .fetch_all(&db.pool)
-        .await
-        .unwrap();
+    let texts: Vec<String> = sqlx::query_scalar(sql).fetch_all(&db.pool).await.unwrap();
     texts
         .iter()
         .map(|t| serde_json::from_str(t).unwrap())
@@ -420,13 +446,12 @@ async fn a_fee_charge_and_waiver_ride_the_stream() {
     assert_eq!(ev["direction"], "debit");
     assert_eq!(ev["amount"], "5.000000");
 
-    let fee_movement: Uuid = sqlx::query_scalar(
-        "SELECT id FROM movements WHERE account_id = $1 AND channel = 'fee'",
-    )
-    .bind(a)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let fee_movement: Uuid =
+        sqlx::query_scalar("SELECT id FROM movements WHERE account_id = $1 AND channel = 'fee'")
+            .bind(a)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     fees::waive_fee(
         &db.pool,
         WaiveFeeRequest {
@@ -438,12 +463,11 @@ async fn a_fee_charge_and_waiver_ride_the_stream() {
     )
     .await
     .unwrap();
-    let waiver: serde_json::Value = sqlx::query_scalar(
-        "SELECT payload FROM event_outbox WHERE event_type = 'fee-waiver'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let waiver: serde_json::Value =
+        sqlx::query_scalar("SELECT payload FROM event_outbox WHERE event_type = 'fee-waiver'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(
         waiver["counterpart_movement_id"],
         serde_json::json!(fee_movement.to_string()),
@@ -587,8 +611,7 @@ async fn a_conversion_records_its_fx_attributes() {
     assert_eq!(evs[0]["direction"], "debit");
     assert_eq!(evs[1]["direction"], "credit");
     assert_ne!(
-        evs[0]["counterpart_movement_id"],
-        evs[1]["counterpart_movement_id"],
+        evs[0]["counterpart_movement_id"], evs[1]["counterpart_movement_id"],
         "the legs are linked to each other"
     );
 }
@@ -601,8 +624,37 @@ async fn a_conversion_records_its_fx_attributes() {
 async fn cross_currency_transfers_ride_the_stream() {
     let db = TestDb::new().await;
     seed_product(&db, "CURRENT", &["GBP", "EUR"]).await;
-    let a = open_acct(&db, "CURRENT").await;
-    let b = open_acct(&db, "CURRENT").await;
+    let owner = Uuid::now_v7();
+    let a = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
+    let b = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
     let m = deposit(&db, a, "1000.00", "opening").await;
     clear(&db, m).await;
     seed_rate(&db, "GBP", "EUR", "1.1750").await;
@@ -718,12 +770,11 @@ async fn a_migration_book_rides_the_stream() {
     .unwrap();
     assert_eq!(opening["source_account_id"], "src-1");
     assert!(opening["batch_id"].as_str().is_some());
-    let hold: serde_json::Value = sqlx::query_scalar(
-        "SELECT payload FROM event_outbox WHERE event_type = 'migration-hold'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let hold: serde_json::Value =
+        sqlx::query_scalar("SELECT payload FROM event_outbox WHERE event_type = 'migration-hold'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(hold["status"], "held");
     assert_eq!(hold["source_account_id"], "src-1");
 }
@@ -792,7 +843,10 @@ async fn payment_reservations_and_returns_ride_the_stream() {
     .await
     .unwrap();
     assert_eq!(res["status"], "held");
-    assert_eq!(res["payment_id"], serde_json::json!(sub.payment_id.to_string()));
+    assert_eq!(
+        res["payment_id"],
+        serde_json::json!(sub.payment_id.to_string())
+    );
 
     payments::record_scheme_status(
         &db.pool,
@@ -817,12 +871,11 @@ async fn payment_reservations_and_returns_ride_the_stream() {
     )
     .await
     .unwrap();
-    let ret: serde_json::Value = sqlx::query_scalar(
-        "SELECT payload FROM event_outbox WHERE event_type = 'payment-return'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let ret: serde_json::Value =
+        sqlx::query_scalar("SELECT payload FROM event_outbox WHERE event_type = 'payment-return'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(ret["direction"], "credit");
     assert_eq!(
         ret["payment_id"],
@@ -882,8 +935,37 @@ async fn suspense_resolution_rides_the_stream() {
 async fn a_disputes_provisional_credit_rides_the_stream() {
     let db = TestDb::new().await;
     seed_product(&db, "CURRENT", &["GBP"]).await;
-    let a = open_acct(&db, "CURRENT").await;
-    let b = open_acct(&db, "CURRENT").await;
+    let owner = Uuid::now_v7();
+    let a = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
+    let b = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
     let m = deposit(&db, a, "1000.00", "opening").await;
     clear(&db, m).await;
     let t = xfer(&db, a, b, "200.00").await;
@@ -1035,6 +1117,25 @@ async fn fraud_reimbursement_rides_the_stream() {
             instant_requested: false,
             accept_post_funding: false,
             actor: "customer-app".into(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO scheme_status_mappings (scheme, scheme_code, customer_state) \
+         VALUES ('fps', 'ACSC', 'completed') ON CONFLICT (scheme, scheme_code) DO NOTHING",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    payments::record_scheme_status(
+        &db.pool,
+        RecordSchemeStatusRequest {
+            payment_id: sub.payment_id,
+            scheme: "fps".into(),
+            scheme_code: "ACSC".into(),
+            occurred_at: Utc::now(),
+            reason: None,
         },
     )
     .await
@@ -1236,8 +1337,37 @@ async fn reservation_flips_ride_the_stream() {
 async fn the_publish_seam_drains_in_order_and_marks() {
     let db = TestDb::new().await;
     seed_product(&db, "CURRENT", &["GBP"]).await;
-    let a = open_acct(&db, "CURRENT").await;
-    let b = open_acct(&db, "CURRENT").await;
+    let owner = Uuid::now_v7();
+    let a = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
+    let b = accounts::open_account(
+        &db.pool,
+        OpenAccountRequest {
+            product_code: "CURRENT".into(),
+            legal_owner: owner,
+            beneficial_owners: vec![],
+            initial_funding: None,
+            opened_on: date("2026-01-05"),
+            actor: "test".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .account
+    .id;
     let m = deposit(&db, a, "1000.00", "opening").await;
     clear(&db, m).await;
     // Two transfers: four leg events across the two accounts.
@@ -1257,26 +1387,24 @@ async fn the_publish_seam_drains_in_order_and_marks() {
     let mut sorted = seqs.clone();
     sorted.sort();
     assert_eq!(seqs, sorted, "the drain offers rows in seq order");
-    assert!(publisher
-        .published
-        .iter()
-        .all(|e| e.tenant_key == "platform"));
-    assert!(publisher
-        .published
-        .iter()
-        .all(|e| e.schema_version == 1));
+    assert!(
+        publisher
+            .published
+            .iter()
+            .all(|e| e.tenant_key == "platform")
+    );
+    assert!(publisher.published.iter().all(|e| e.schema_version == 1));
 
     // Marked published — a second drain finds nothing.
     let again = outbox::publish_pending(&db.pool, &mut publisher, 10)
         .await
         .unwrap();
     assert_eq!(again, 0, "published rows are not re-offered");
-    let unpublished: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM event_outbox WHERE published_at IS NULL",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let unpublished: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM event_outbox WHERE published_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(unpublished, 0);
 }
 
@@ -1309,7 +1437,10 @@ async fn divergence_is_detectable() {
     .await
     .unwrap();
     let div = outbox::detect_divergence(&db.pool).await.unwrap();
-    assert_eq!(div.movements_without_events, 1, "the missing event is found");
+    assert_eq!(
+        div.movements_without_events, 1,
+        "the missing event is found"
+    );
 
     // An event with no movement behind it.
     sqlx::query(
@@ -1324,5 +1455,8 @@ async fn divergence_is_detectable() {
     .await
     .unwrap();
     let div = outbox::detect_divergence(&db.pool).await.unwrap();
-    assert_eq!(div.events_without_movements, 1, "the phantom event is found");
+    assert_eq!(
+        div.events_without_movements, 1,
+        "the phantom event is found"
+    );
 }

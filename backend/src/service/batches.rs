@@ -90,10 +90,8 @@ async fn fetch_stored(pool: &PgPool, tenant: &str, key: &str) -> Result<Option<B
     }
 
     let malformed = || Error::validation("stored batch result is malformed");
-    let batch_id = Uuid::parse_str(
-        v["batch_id"].as_str().ok_or_else(malformed)?,
-    )
-    .map_err(|_| malformed())?;
+    let batch_id =
+        Uuid::parse_str(v["batch_id"].as_str().ok_or_else(malformed)?).map_err(|_| malformed())?;
 
     let mut items = Vec::new();
     if let Some(arr) = v["items"].as_array() {
@@ -101,7 +99,9 @@ async fn fetch_stored(pool: &PgPool, tenant: &str, key: &str) -> Result<Option<B
             items.push(BatchItemOutcome {
                 seq: i["seq"].as_u64().unwrap_or(0) as usize,
                 submitted: i["submitted"].as_bool().unwrap_or(false),
-                payment_id: i["payment_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()),
+                payment_id: i["payment_id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok()),
                 reason: i["reason"].as_str().map(|s| s.to_string()),
             });
         }
@@ -141,7 +141,7 @@ pub async fn submit_batch(pool: &PgPool, req: SubmitBatchRequest) -> Result<Batc
     // FR-411 / TR-14: the rail is tenant-scoped — resolve the tenant the
     // key lives in before reading it back. A completed batch under this
     // key replays its stored outcome.
-    let tenant = tenancy::tenant_of_account(pool, req.account_id).await?;
+    let tenant = tenancy::require_active_account_tenant(pool, req.account_id).await?;
     if let Some(stored) = fetch_stored(pool, &tenant, &req.idempotency_key).await? {
         return Ok(stored);
     }
@@ -149,21 +149,35 @@ pub async fn submit_batch(pool: &PgPool, req: SubmitBatchRequest) -> Result<Batc
     payments::require_account_open(pool, req.account_id).await?;
     // WS 2.4 / FR-106: the same joint-account rule gates the batch as a
     // whole — an account-level rule refuses before any item is created.
-    let instructions: Option<String> = sqlx::query_scalar(
-        "SELECT operating_instructions FROM accounts WHERE id = $1",
-    )
-    .bind(req.account_id)
-    .fetch_optional(pool)
-    .await?;
+    let instructions: Option<String> =
+        sqlx::query_scalar("SELECT operating_instructions FROM accounts WHERE id = $1")
+            .bind(req.account_id)
+            .fetch_optional(pool)
+            .await?;
     if instructions.as_deref() == Some("all") {
         return Err(Error::refused(
             "joint-account operating instructions 'all' require a second holder's \
              approval — a batch cannot move directly (FR-106)",
         ));
     }
-    let cfg = payments::load_config(pool, &req.currency).await?;
+    let cfg = payments::load_config(pool, &tenant, &req.currency).await?;
     let fee = payments::fee_total(&cfg);
     let currency = Currency::parse(&req.currency)?;
+
+    // TR-14 / TR-21: a key already claimed by an interrupted batch resumes
+    // BEFORE the whole-batch funds check — part of the batch has already
+    // spent the funds that check would count again.
+    if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await?
+        && stored["status"].as_str() != Some("complete")
+    {
+        let interrupted = Uuid::parse_str(
+            stored["batch_id"]
+                .as_str()
+                .ok_or_else(|| Error::validation("stored batch claim is malformed"))?,
+        )
+        .map_err(|_| Error::validation("stored batch claim is malformed"))?;
+        return resume_batch(pool, &tenant, interrupted, &req, fee).await;
+    }
 
     // The whole-batch funds check happens before commitment: a batch that
     // cannot be covered is refused as a whole and reserves nothing.
@@ -180,7 +194,11 @@ pub async fn submit_batch(pool: &PgPool, req: SubmitBatchRequest) -> Result<Batc
         return Err(Error::refused(format!(
             "insufficient available balance in {}: available {}, required {} \
              for the whole batch ({} items plus {} fee each)",
-            req.currency, view.available, required, req.items.len(), fee
+            req.currency,
+            view.available,
+            required,
+            req.items.len(),
+            fee
         )));
     }
 
@@ -547,9 +565,7 @@ async fn resume_batch(
                 });
             }
             other => {
-                return Err(Error::validation(format!(
-                    "a batch item cannot be {other}"
-                )));
+                return Err(Error::validation(format!("a batch item cannot be {other}")));
             }
         }
     }

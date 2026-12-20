@@ -95,7 +95,9 @@ async fn fund(db: &TestDb, account: Uuid, amount: &str, value: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn accrue(db: &TestDb, account: Uuid, on: &str) -> interest::Accrual {
@@ -124,11 +126,7 @@ async fn booked(db: &TestDb, account: Uuid, on: &str) -> Decimal {
         .booked
 }
 
-async fn capitalise(
-    db: &TestDb,
-    account: Uuid,
-    period_end: &str,
-) -> Option<interest::Posting> {
+async fn capitalise(db: &TestDb, account: Uuid, period_end: &str) -> Option<interest::Posting> {
     interest::capitalise_month(
         &db.pool,
         CapitaliseRequest {
@@ -176,20 +174,18 @@ async fn restating_an_accrual_is_explicit_auditable_and_never_edits_history() {
     assert_eq!(accrued(&db, account, "2026-01-16").await, d("6.30"));
 
     // The statement view tells the same story — one truth.
-    let snap =
-        statements::balance_as_of(&db.pool, account, Currency::Gbp, date("2026-01-16"))
-            .await
-            .unwrap();
+    let snap = statements::balance_as_of(&db.pool, account, Currency::Gbp, date("2026-01-16"))
+        .await
+        .unwrap();
     assert_eq!(snap.accrued_interest, d("6.30"));
 
     // The original accrual is untouched.
-    let original: Decimal = sqlx::query_scalar(
-        "SELECT accrued_amount FROM interest_accruals WHERE id = $1",
-    )
-    .bind(a15.id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let original: Decimal =
+        sqlx::query_scalar("SELECT accrued_amount FROM interest_accruals WHERE id = $1")
+            .bind(a15.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(original, d("3.65"));
 
     // The adjustment is explicit: kind, target, signed delta, day, who, why.
@@ -201,11 +197,11 @@ async fn restating_an_accrual_is_explicit_auditable_and_never_edits_history() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(row.try_get::<String, _>("kind").unwrap(), "accrual_restatement");
     assert_eq!(
-        row.try_get::<Uuid, _>("target_id").unwrap(),
-        a15.id
+        row.try_get::<String, _>("kind").unwrap(),
+        "accrual_restatement"
     );
+    assert_eq!(row.try_get::<Uuid, _>("target_id").unwrap(), a15.id);
     assert_eq!(row.try_get::<Decimal, _>("delta").unwrap(), d("-1.00"));
     assert_eq!(
         row.try_get::<NaiveDate, _>("effective_date").unwrap(),
@@ -234,7 +230,9 @@ async fn a_posting_is_reversed_through_an_audited_adjustment() {
     let account = open_savings(&db).await;
     fund(&db, account, "36500.00", "2026-01-01").await;
     accrue(&db, account, "2026-01-31").await;
-    let posting = capitalise(&db, account, "2026-01-31").await.expect("January accrued");
+    let posting = capitalise(&db, account, "2026-01-31")
+        .await
+        .expect("January accrued");
     assert_eq!(booked(&db, account, "2026-01-31").await, d("36503.65"));
 
     let rev = interest::reverse_posting(
@@ -263,13 +261,11 @@ async fn a_posting_is_reversed_through_an_audited_adjustment() {
     assert_eq!(row.try_get::<Decimal, _>("net").unwrap(), d("3.65"));
 
     // The reversal is recorded and audited.
-    let kind: String = sqlx::query_scalar(
-        "SELECT kind FROM interest_adjustments WHERE id = $1",
-    )
-    .bind(rev.adjustment_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let kind: String = sqlx::query_scalar("SELECT kind FROM interest_adjustments WHERE id = $1")
+        .bind(rev.adjustment_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(kind, "posting_reversal");
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM audit_log \
@@ -292,7 +288,9 @@ async fn a_posting_cannot_be_reversed_twice() {
     let account = open_savings(&db).await;
     fund(&db, account, "36500.00", "2026-01-01").await;
     accrue(&db, account, "2026-01-31").await;
-    let posting = capitalise(&db, account, "2026-01-31").await.expect("January accrued");
+    let posting = capitalise(&db, account, "2026-01-31")
+        .await
+        .expect("January accrued");
 
     let req = || ReversePostingRequest {
         posting_id: posting.id,
@@ -302,7 +300,9 @@ async fn a_posting_cannot_be_reversed_twice() {
     };
     interest::reverse_posting(&db.pool, req()).await.unwrap();
 
-    let err = interest::reverse_posting(&db.pool, req()).await.unwrap_err();
+    let err = interest::reverse_posting(&db.pool, req())
+        .await
+        .unwrap_err();
     let msg = format!("{err}").to_lowercase();
     assert!(msg.contains("already"), "names the rail: {msg}");
     assert_eq!(booked(&db, account, "2026-02-01").await, d("36500.00"));
@@ -335,7 +335,9 @@ async fn restatements_flow_into_capitalisation() {
     .await
     .unwrap();
 
-    let posting = capitalise(&db, account, "2026-01-31").await.expect("January accrued");
+    let posting = capitalise(&db, account, "2026-01-31")
+        .await
+        .expect("January accrued");
     assert_eq!(posting.accrued_total, d("6.30"));
     assert_eq!(posting.gross, d("6.30"));
     assert_eq!(posting.net, d("6.30"));
@@ -374,21 +376,29 @@ async fn corrections_validate_their_targets() {
     };
 
     // Unknown target.
-    assert!(interest::restate_accrual(&db.pool, restate(Uuid::now_v7(), "-1.00", "oops"))
-        .await
-        .is_err());
+    assert!(
+        interest::restate_accrual(&db.pool, restate(Uuid::now_v7(), "-1.00", "oops"))
+            .await
+            .is_err()
+    );
     // Another account's accrual.
-    assert!(interest::restate_accrual(&db.pool, restate(other_accrual, "-1.00", "oops"))
-        .await
-        .is_err());
+    assert!(
+        interest::restate_accrual(&db.pool, restate(other_accrual, "-1.00", "oops"))
+            .await
+            .is_err()
+    );
     // A no-op adjustment.
-    assert!(interest::restate_accrual(&db.pool, restate(a15.id, "0", "oops"))
-        .await
-        .is_err());
+    assert!(
+        interest::restate_accrual(&db.pool, restate(a15.id, "0", "oops"))
+            .await
+            .is_err()
+    );
     // An empty reason.
-    assert!(interest::restate_accrual(&db.pool, restate(a15.id, "-1.00", "   "))
-        .await
-        .is_err());
+    assert!(
+        interest::restate_accrual(&db.pool, restate(a15.id, "-1.00", "   "))
+            .await
+            .is_err()
+    );
 
     // Reversing an unknown posting.
     let err = interest::reverse_posting(

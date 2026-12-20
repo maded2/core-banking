@@ -29,8 +29,7 @@ use crate::service::tenancy;
 
 /// FR-509: the reversal condition, stated with the transfer itself —
 /// before the customer relies on it, not after something goes wrong.
-pub const REVERSAL_POLICY: &str =
-    "This transfer can be reversed only while the receiving account still holds \
+pub const REVERSAL_POLICY: &str = "This transfer can be reversed only while the receiving account still holds \
      the funds — once the money is no longer recoverable there, reversal is not \
      possible.";
 
@@ -65,13 +64,12 @@ async fn find_original(
     tenant_key: &str,
     key: &str,
 ) -> Result<Option<TransferResult>> {
-    let row = sqlx::query(
-        "SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2",
-    )
-    .bind(tenant_key)
-    .bind(key)
-    .fetch_optional(pool)
-    .await?;
+    let row =
+        sqlx::query("SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2")
+            .bind(tenant_key)
+            .bind(key)
+            .fetch_optional(pool)
+            .await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -94,11 +92,10 @@ async fn find_original(
 
 /// Account status check (FR-107): only open accounts participate.
 async fn require_open(pool: &PgPool, account: Uuid, label: &str) -> Result<()> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
-            .bind(account)
-            .fetch_optional(pool)
-            .await?;
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(account)
+        .fetch_optional(pool)
+        .await?;
     match status {
         None => Err(Error::NotFound(format!("{} account {}", label, account))),
         Some(s) if s != "open" => Err(Error::refused(format!(
@@ -133,7 +130,7 @@ impl OwnershipClass {
 
 /// Classify the ownership relationship between two accounts, FR-502/DR-02
 /// and FR-514.
-async fn classify_ownership(
+pub(crate) async fn classify_ownership(
     pool: &PgPool,
     from: Uuid,
     to: Uuid,
@@ -179,11 +176,12 @@ async fn classify_ownership(
     Ok(OwnershipClass::ThirdParty)
 }
 
+#[tracing::instrument(skip(pool, req), fields(from_account = %req.from_account, to_account = %req.to_account, idempotency_key = %req.idempotency_key))]
 pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferResult> {
     // FR-411 / TR-14: a duplicate resubmission within the tenant returns
     // the original outcome — a committed command is past the point of
     // irrevocability (FR-105), so the replay never re-asks authority.
-    let tenant = tenancy::tenant_of_account(pool, req.from_account).await?;
+    let tenant = tenancy::require_active_account_tenant(pool, req.from_account).await?;
     if let Some(original) = find_original(pool, &tenant, &req.idempotency_key).await? {
         return Ok(original);
     }
@@ -197,7 +195,12 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
             .fetch_optional(pool)
             .await?;
     match instructions.as_deref() {
-        None => return Err(Error::NotFound(format!("source account {}", req.from_account))),
+        None => {
+            return Err(Error::NotFound(format!(
+                "source account {}",
+                req.from_account
+            )));
+        }
         Some("all") => {
             return Err(Error::refused(
                 "joint-account operating instructions 'all' require a second holder's \
@@ -245,9 +248,15 @@ pub(crate) async fn transfer_inner(
     // FR-411 / TR-14: a duplicate resubmission within the tenant returns
     // the original outcome — the approval rail's replay takes the same
     // rail as the direct path.
-    let tenant = tenancy::tenant_of_account(pool, req.from_account).await?;
+    let tenant = tenancy::require_active_account_tenant(pool, req.from_account).await?;
     if let Some(original) = find_original(pool, &tenant, &req.idempotency_key).await? {
         return Ok(original);
+    }
+
+    if req.from_account == req.to_account {
+        return Err(Error::validation(
+            "the source and destination accounts must differ",
+        ));
     }
 
     require_open(pool, req.from_account, "source").await?;
@@ -255,7 +264,7 @@ pub(crate) async fn transfer_inner(
 
     // WS 2.4 / TR-17: a transfer never crosses tenant boundaries — the
     // accounts' products place them in their tenants.
-    let dest_tenant = tenancy::tenant_of_account(pool, req.to_account).await?;
+    let dest_tenant = tenancy::require_active_account_tenant(pool, req.to_account).await?;
     if dest_tenant != tenant {
         return Err(Error::refused(format!(
             "a transfer cannot cross tenants ({tenant} → {dest_tenant}) — the \
@@ -290,6 +299,7 @@ pub(crate) async fn transfer_inner(
     // destination account is screened before release. FR-513: the refusal
     // is attributable but never discloses counterparty data.
     if ownership == OwnershipClass::ThirdParty {
+        payments::check_screening(pool, req.from_account, None, req.money.currency.code()).await?;
         payments::check_screening(pool, req.to_account, None, req.money.currency.code()).await?;
     }
 
@@ -343,8 +353,7 @@ pub(crate) async fn transfer_inner(
     // racing on it; the pool-level check in transfer() is the fast path.
     // Lock order is the balance row, then the owner rows — consistently
     // ordered, so deadlocks stay impossible.
-    if let Some(customer) = outflow_customer {
-        limits::lock_owner_rows(&mut tx, customer).await?;
+    if outflow_customer.is_some() {
         limits::recheck_transfer_outflow(
             &mut tx,
             req.from_account,
@@ -493,7 +502,10 @@ pub struct ReversalResult {
     pub amount: Decimal,
 }
 
-pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Result<ReversalResult> {
+pub async fn reverse_transfer(
+    pool: &PgPool,
+    req: ReverseTransferRequest,
+) -> Result<ReversalResult> {
     if req.reason.trim().is_empty() {
         return Err(Error::validation(
             "a reversal must carry a plain-language reason",
@@ -502,7 +514,7 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
 
     // The original source leg (the transfer's debit).
     let row = sqlx::query(
-        "SELECT account_id, currency, amount, direction, counterpart_movement_id, \
+        "SELECT account_id, currency, amount, direction, channel, counterpart_movement_id, \
          ownership_class, reference FROM movements WHERE id = $1",
     )
     .bind(req.original_debit_movement_id)
@@ -511,11 +523,17 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
     .ok_or_else(|| Error::NotFound(format!("movement {}", req.original_debit_movement_id)))?;
 
     let direction: String = row.try_get("direction")?;
+    let channel: Option<String> = row.try_get("channel")?;
     let ownership: Option<String> = row.try_get("ownership_class")?;
     if direction != "debit" || ownership.is_none() {
         return Err(Error::refused(
             "only the source leg of a transfer can be reversed; \
              this movement is not a transfer",
+        ));
+    }
+    if channel.as_deref() == Some("transfer-reversal") {
+        return Err(Error::refused(
+            "a transfer-reversal movement cannot itself be reversed",
         ));
     }
     let counterpart: Uuid = row
@@ -553,11 +571,43 @@ pub async fn reverse_transfer(pool: &PgPool, req: ReverseTransferRequest) -> Res
     let rev_credit = Uuid::now_v7();
     let mut tx = pool.begin().await?;
 
+    // Global lock order: lock balances sorted by account_id ASC, then original movement.
+    let (first_acct, second_acct) = if dest_account <= source_account {
+        (dest_account, source_account)
+    } else {
+        (source_account, dest_account)
+    };
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM balances WHERE account_id = $1 AND currency = $2 FOR UPDATE",
+    )
+    .bind(first_acct)
+    .bind(currency.code())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if second_acct != first_acct {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM balances WHERE account_id = $1 AND currency = $2 FOR UPDATE",
+        )
+        .bind(second_acct)
+        .bind(currency.code())
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
+
+    // Authoritative recoverability check under the destination balance lock (FR-509).
+    let figs = balance::compute_balance_snapshot(&mut *tx, dest_account, currency, None).await?;
+    if figs.available < amount {
+        return Err(Error::refused(format!(
+            "the transfer is no longer recoverable: the destination account holds \
+             {} {} available, less than the {} {} transferred — reversing would take \
+             availability below zero",
+            figs.available, currency, amount, currency
+        )));
+    }
+
     // WS 2.2: lock the original leg — concurrent reversals serialise on the
     // row lock — then read the state off the reversal record: the audit row
-    // (entity = the original debit leg) is what "was reversed" means. The
-    // legs link to each other by design (FR-505/FR-510), so the record,
-    // not the link graph, is the guard — and the original is never edited.
+    // (entity = the original debit leg) is what "was reversed" means.
     sqlx::query("SELECT id FROM movements WHERE id = $1 FOR UPDATE")
         .bind(req.original_debit_movement_id)
         .fetch_one(&mut *tx)

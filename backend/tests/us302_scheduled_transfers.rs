@@ -85,7 +85,9 @@ async fn setup(db: &TestDb) -> (Uuid, Uuid, Uuid) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 
     (accounts[0], accounts[1], accounts[2])
 }
@@ -399,7 +401,7 @@ async fn transfer_states_the_reversal_condition() {
 async fn seed_rate(db: &TestDb, from: &str, to: &str, rate: &str) {
     sqlx::query(
         "INSERT INTO fx_rates (from_ccy, to_ccy, rate) VALUES ($1, $2, $3) \
-         ON CONFLICT (from_ccy, to_ccy) DO UPDATE SET rate = EXCLUDED.rate",
+         ON CONFLICT (tenant_key, from_ccy, to_ccy) DO UPDATE SET rate = EXCLUDED.rate",
     )
     .bind(from)
     .bind(to)
@@ -469,9 +471,10 @@ async fn cross_currency_execute_moves_as_disclosed_once() {
     .await
     .unwrap();
 
-    let result = conversion::execute_cross_currency_transfer(&db.pool, quote.quote_id, "customer-app")
-        .await
-        .unwrap();
+    let result =
+        conversion::execute_cross_currency_transfer(&db.pool, quote.quote_id, "customer-app")
+            .await
+            .unwrap();
     assert_eq!(result.amount_from, d("100.00"));
     assert_eq!(result.amount_to, d("116.00"));
 
@@ -518,13 +521,18 @@ async fn cross_currency_expired_quote_is_refused() {
             from_currency: Currency::Gbp,
             to_currency: Currency::Eur,
             amount_from: d("100.00"),
-            ttl_seconds: -1,
+            ttl_seconds: 60,
             spread: d("0.0000"),
             actor: "customer-app".into(),
         },
     )
     .await
     .unwrap();
+    sqlx::query("UPDATE fx_quotes SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(quote.quote_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     let err = conversion::execute_cross_currency_transfer(&db.pool, quote.quote_id, "customer-app")
         .await

@@ -37,7 +37,12 @@ async fn seed_product(db: &TestDb, code: &str, currencies: &[&str]) {
     .bind(Uuid::now_v7())
     .bind(code)
     .bind(code)
-    .bind(currencies.iter().map(|s| s.to_string()).collect::<Vec<String>>())
+    .bind(
+        currencies
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<String>>(),
+    )
     .execute(&db.pool)
     .await
     .unwrap();
@@ -77,7 +82,9 @@ async fn fund(db: &TestDb, account: Uuid, ccy: Currency, amount: &str) {
     )
     .await
     .unwrap();
-    deposits::clear_deposit(&db.pool, m.id, "sys").await.unwrap();
+    deposits::clear_deposit(&db.pool, m.id, "sys")
+        .await
+        .unwrap();
 }
 
 async fn raw_movement(
@@ -113,7 +120,10 @@ async fn account_status(db: &TestDb, account: Uuid) -> String {
 }
 
 async fn booked(db: &TestDb, account: Uuid, ccy: Currency) -> Decimal {
-    deposits::balance_view(&db.pool, account, ccy).await.unwrap().booked
+    deposits::balance_view(&db.pool, account, ccy)
+        .await
+        .unwrap()
+        .booked
 }
 
 async fn close(

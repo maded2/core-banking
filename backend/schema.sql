@@ -50,8 +50,13 @@ CREATE TABLE IF NOT EXISTS tenant_disclosures (
     effective_to    DATE,
     actor           TEXT NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (tenant_key, doc_type, version)
+    CHECK (true)
 );
+
+-- FR-1009: each product and jurisdiction carries its own version 1.
+CREATE UNIQUE INDEX IF NOT EXISTS tenant_disclosures_version_idx
+    ON tenant_disclosures (tenant_key, doc_type, (coalesce(product_code, '')),
+                           (coalesce(jurisdiction, '')), version);
 
 -- ---------------------------------------------------------------------------
 -- Change authority (US-902, Epic 9).
@@ -143,6 +148,8 @@ CREATE TABLE IF NOT EXISTS accounts (
                     CHECK (operating_instructions IN ('any', 'all')),
     -- FR-1005: when dormancy took effect (US-702); NULL unless dormant.
     dormant_since     DATE,
+    -- FR-1005: reactivation restarts the dormancy episode clock.
+    reactivated_on    DATE,
     opened_on       DATE NOT NULL,
     -- Terms snapshot in force at opening, reproducible later (FR-109).
     terms_snapshot  JSONB NOT NULL DEFAULT '{}'
@@ -266,6 +273,7 @@ CREATE TABLE IF NOT EXISTS suspense (
     amount      NUMERIC(20,6) NOT NULL CHECK (amount > 0),
     value_date  DATE NOT NULL,
     reason      TEXT NOT NULL,
+    reference   TEXT,
     status      TEXT NOT NULL DEFAULT 'held'
                 CHECK (status IN ('held', 'resolved', 'returned')),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -279,10 +287,11 @@ CREATE TABLE IF NOT EXISTS suspense (
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS fx_rates (
-    from_ccy  TEXT NOT NULL,
-    to_ccy    TEXT NOT NULL,
-    rate      NUMERIC(20,10) NOT NULL CHECK (rate > 0),
-    PRIMARY KEY (from_ccy, to_ccy)
+    tenant_key TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    from_ccy   TEXT NOT NULL,
+    to_ccy     TEXT NOT NULL,
+    rate       NUMERIC(20,10) NOT NULL CHECK (rate > 0),
+    PRIMARY KEY (tenant_key, from_ccy, to_ccy)
 );
 
 CREATE TABLE IF NOT EXISTS fx_quotes (
@@ -295,8 +304,8 @@ CREATE TABLE IF NOT EXISTS fx_quotes (
     to_ccy       TEXT NOT NULL,
     amount_from  NUMERIC(20,6) NOT NULL CHECK (amount_from > 0),
     rate         NUMERIC(20,10) NOT NULL,
-    spread       NUMERIC(10,6) NOT NULL,
-    amount_to    NUMERIC(20,6) NOT NULL,
+    spread       NUMERIC(10,6) NOT NULL CHECK (spread >= 0),
+    amount_to    NUMERIC(20,6) NOT NULL CHECK (amount_to > 0),
     quoted_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at   TIMESTAMPTZ NOT NULL,
     status       TEXT NOT NULL DEFAULT 'open'
@@ -327,7 +336,8 @@ CREATE TABLE IF NOT EXISTS beneficiaries (
 -- the three fee layers that collapse into one customer-visible price
 -- (FR-419, DR-17).
 CREATE TABLE IF NOT EXISTS payment_configs (
-    currency           TEXT PRIMARY KEY,
+    tenant_key         TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    currency           TEXT NOT NULL,
     vendor_cut_off     TIME NOT NULL,
     scheme_cut_off     TIME NOT NULL,
     funding_cut_off    TIME NOT NULL,
@@ -335,7 +345,8 @@ CREATE TABLE IF NOT EXISTS payment_configs (
     value_date_lag_days INT NOT NULL DEFAULT 1,
     fee_vendor         NUMERIC(20,6) NOT NULL DEFAULT 0,
     fee_correspondent  NUMERIC(20,6) NOT NULL DEFAULT 0,
-    fee_scheme         NUMERIC(20,6) NOT NULL DEFAULT 0
+    fee_scheme         NUMERIC(20,6) NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_key, currency)
 );
 
 CREATE TABLE IF NOT EXISTS payments (
@@ -401,6 +412,8 @@ CREATE TABLE IF NOT EXISTS payment_events (
 );
 
 CREATE INDEX IF NOT EXISTS payment_events_payment_idx ON payment_events (payment_id, occurred_at);
+CREATE UNIQUE INDEX IF NOT EXISTS payment_events_single_return_idx
+    ON payment_events (payment_id) WHERE event_type = 'return';
 
 -- FR-408: scheduled and recurring instructions with skip/amend/cancel.
 -- FR-508: schedules are payments (beneficiary-targeted) or own-account
@@ -480,13 +493,15 @@ CREATE INDEX IF NOT EXISTS payments_account_idx ON payments (account_id, submitt
 -- with no row here is ungated at runtime (deliverability is decided at
 -- tenant level by Treasury, not silently by the platform).
 CREATE TABLE IF NOT EXISTS funding_positions (
-    currency        TEXT PRIMARY KEY,
+    tenant_key      TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    currency        TEXT NOT NULL,
     route_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
     partner         TEXT,
     -- Confirmed funding available for today, per currency.
     available       NUMERIC(20,6) NOT NULL DEFAULT 0,
     fallback_currency TEXT,
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_key, currency)
 );
 
 -- FR-418: screening is the institution's obligation with exactly one
@@ -506,6 +521,10 @@ CREATE TABLE IF NOT EXISTS screening_decisions (
 
 CREATE INDEX IF NOT EXISTS movements_account_currency_idx
     ON movements (account_id, currency, value_date);
+CREATE UNIQUE INDEX IF NOT EXISTS movements_single_reversal_idx
+    ON movements (counterpart_movement_id)
+    WHERE channel IN ('deposit-reversal', 'transfer-reversal', 'fee-waiver')
+      AND status NOT IN ('failed', 'cancelled');
 
 -- ---------------------------------------------------------------------------
 -- Mandates and approvals (US-501, Epic 5).
@@ -539,6 +558,8 @@ CREATE TABLE IF NOT EXISTS account_mandates (
 
 CREATE INDEX IF NOT EXISTS account_mandates_account_idx
     ON account_mandates (account_id, principal);
+CREATE UNIQUE INDEX IF NOT EXISTS account_mandates_single_active_idx
+    ON account_mandates (account_id, principal) WHERE revoked_on IS NULL;
 
 CREATE TABLE IF NOT EXISTS approval_requests (
     id           UUID PRIMARY KEY,
@@ -627,10 +648,12 @@ CREATE INDEX IF NOT EXISTS hold_details_movement_idx
     ON hold_details (movement_id, status);
 
 CREATE TABLE IF NOT EXISTS fraud_control_settings (
-    setting    TEXT PRIMARY KEY,
+    tenant_key TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    setting    TEXT NOT NULL,
     value      JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    actor      TEXT
+    actor      TEXT,
+    PRIMARY KEY (tenant_key, setting)
 );
 
 CREATE TABLE IF NOT EXISTS account_freezes (
@@ -683,6 +706,9 @@ CREATE TABLE IF NOT EXISTS disputes (
 );
 
 CREATE INDEX IF NOT EXISTS disputes_account_idx ON disputes (account_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS disputes_single_active_idx
+    ON disputes (movement_id)
+    WHERE status IN ('open', 'investigating', 'resolved_upheld');
 
 CREATE TABLE IF NOT EXISTS dispute_deadlines (
     id          UUID PRIMARY KEY,
@@ -710,10 +736,12 @@ CREATE TABLE IF NOT EXISTS dispute_events (
 );
 
 CREATE TABLE IF NOT EXISTS dispute_clock_settings (
-    clock      TEXT PRIMARY KEY,
+    tenant_key TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    clock      TEXT NOT NULL,
     days       INT NOT NULL CHECK (days > 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    actor      TEXT
+    actor      TEXT,
+    PRIMARY KEY (tenant_key, clock)
 );
 
 -- ---------------------------------------------------------------------------
@@ -734,18 +762,21 @@ CREATE TABLE IF NOT EXISTS dispute_clock_settings (
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS reimbursement_markets (
-    market        TEXT PRIMARY KEY,
+    tenant_key    TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    market        TEXT NOT NULL,
     enabled       BOOLEAN NOT NULL DEFAULT TRUE,
     cap           NUMERIC(20,6),
     deadline_days INT NOT NULL CHECK (deadline_days > 0),
     interest_rate NUMERIC(8,6) NOT NULL DEFAULT 0,
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    actor         TEXT
+    actor         TEXT,
+    PRIMARY KEY (tenant_key, market)
 );
 
 CREATE TABLE IF NOT EXISTS reimbursement_claims (
     id                       UUID PRIMARY KEY,
-    market                   TEXT NOT NULL REFERENCES reimbursement_markets(market),
+    tenant_key               TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    market                   TEXT NOT NULL,
     account_id               UUID NOT NULL REFERENCES accounts(id),
     payment_id               UUID NOT NULL REFERENCES payments(id),
     currency                 TEXT NOT NULL,
@@ -763,7 +794,8 @@ CREATE TABLE IF NOT EXISTS reimbursement_claims (
     decided_by               TEXT,
     paid_at                  TIMESTAMPTZ,
     paid_movement_id         UUID,
-    created_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (tenant_key, market) REFERENCES reimbursement_markets(tenant_key, market)
 );
 
 CREATE INDEX IF NOT EXISTS reimbursement_claims_market_idx
@@ -782,10 +814,12 @@ CREATE INDEX IF NOT EXISTS reimbursement_claims_market_idx
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS dormancy_settings (
-    setting    TEXT PRIMARY KEY,
+    tenant_key TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    setting    TEXT NOT NULL,
     value      JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    actor      TEXT
+    actor      TEXT,
+    PRIMARY KEY (tenant_key, setting)
 );
 
 CREATE TABLE IF NOT EXISTS dormancy_notices (
@@ -800,6 +834,8 @@ CREATE TABLE IF NOT EXISTS dormancy_notices (
 
 CREATE INDEX IF NOT EXISTS dormancy_notices_account_idx
     ON dormancy_notices (account_id, closed_on);
+CREATE UNIQUE INDEX IF NOT EXISTS dormancy_notices_single_active_idx
+    ON dormancy_notices (account_id) WHERE closed_on IS NULL;
 
 -- ---------------------------------------------------------------------------
 -- Fees (US-703, Epic 7).
@@ -880,13 +916,15 @@ CREATE TABLE IF NOT EXISTS migration_openings (
     legal_owner        UUID NOT NULL,
     currency           TEXT NOT NULL,
     opening_balance    NUMERIC(20,6) NOT NULL,
-    opening_accrued    NUMERIC(20,6) NOT NULL DEFAULT 0,
+    opening_accrued    NUMERIC(20,6) NOT NULL DEFAULT 0 CHECK (opening_accrued >= 0),
     accrued_disclosure TEXT,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS migration_openings_batch_idx
     ON migration_openings (batch_id, source_account_id);
+CREATE UNIQUE INDEX IF NOT EXISTS migration_openings_unique_idx
+    ON migration_openings (batch_id, source_account_id, currency);
 
 -- ---------------------------------------------------------------------------
 -- Open items across the seam (US-802, Epic 8).
@@ -929,6 +967,8 @@ CREATE TABLE IF NOT EXISTS migration_shadows (
 
 CREATE INDEX IF NOT EXISTS migration_shadows_batch_idx
     ON migration_shadows (batch_id, state);
+CREATE UNIQUE INDEX IF NOT EXISTS migration_shadows_unique_idx
+    ON migration_shadows (batch_id, source_payment_ref);
 
 -- ---------------------------------------------------------------------------
 -- History and documents across the seam (US-803, Epic 8).
@@ -1005,6 +1045,8 @@ CREATE TABLE IF NOT EXISTS migration_control_totals (
 
 CREATE INDEX IF NOT EXISTS migration_control_totals_batch_idx
     ON migration_control_totals (batch_id, scope);
+CREATE UNIQUE INDEX IF NOT EXISTS migration_control_totals_unique_idx
+    ON migration_control_totals (batch_id, scope, coalesce(source_account_id, ''), currency);
 
 CREATE TABLE IF NOT EXISTS migration_exceptions (
     id          UUID PRIMARY KEY,
@@ -1023,10 +1065,12 @@ CREATE INDEX IF NOT EXISTS migration_exceptions_batch_idx
     ON migration_exceptions (batch_id, kind);
 
 CREATE TABLE IF NOT EXISTS migration_tolerance_settings (
-    kind       TEXT PRIMARY KEY CHECK (kind IN ('balance', 'accrual', 'fee')),
+    tenant_key TEXT NOT NULL DEFAULT 'platform' REFERENCES tenants(tenant_key),
+    kind       TEXT NOT NULL CHECK (kind IN ('balance', 'accrual', 'fee')),
     amount     NUMERIC(20,6) NOT NULL CHECK (amount >= 0),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    actor      TEXT
+    actor      TEXT,
+    PRIMARY KEY (tenant_key, kind)
 );
 
 -- ---------------------------------------------------------------------------
@@ -1057,7 +1101,8 @@ CREATE TABLE IF NOT EXISTS interest_terms (
     -- launch value: 'monthly'.
     capitalisation    TEXT NOT NULL DEFAULT 'monthly',
     -- FR-610: withholding where applicable (0 = none).
-    withholding_rate  NUMERIC(8,6) NOT NULL DEFAULT 0,
+    withholding_rate  NUMERIC(8,6) NOT NULL DEFAULT 0
+                      CHECK (withholding_rate >= 0 AND withholding_rate <= 1),
     -- FR-605: tiered rates — 'flat' applies annual_rate to the whole
     -- balance; 'marginal' applies each band's rate to the portion of the
     -- balance within that band; 'whole_balance' applies the matched
@@ -1157,6 +1202,8 @@ CREATE TABLE IF NOT EXISTS interest_adjustments (
 
 CREATE INDEX IF NOT EXISTS interest_adjustments_target_idx
     ON interest_adjustments (target_id);
+CREATE UNIQUE INDEX IF NOT EXISTS interest_adjustments_single_reversal_idx
+    ON interest_adjustments (target_id) WHERE kind = 'posting_reversal';
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id          BIGSERIAL PRIMARY KEY,
@@ -1182,8 +1229,8 @@ BEGIN
         RAISE EXCEPTION '% is append-only: % not permitted', TG_TABLE_NAME, TG_OP;
     END IF;
     -- movements: UPDATE allowed only for status/reason transitions.
-    IF TG_TABLE_NAME = 'movements'
-        AND (NEW.id IS DISTINCT FROM OLD.id
+    IF TG_TABLE_NAME = 'movements' THEN
+        IF NEW.id IS DISTINCT FROM OLD.id
           OR NEW.account_id IS DISTINCT FROM OLD.account_id
           OR NEW.currency IS DISTINCT FROM OLD.currency
           OR NEW.amount IS DISTINCT FROM OLD.amount
@@ -1198,22 +1245,48 @@ BEGIN
           OR NEW.ownership_class IS DISTINCT FROM OLD.ownership_class
           OR NEW.recorded_at IS DISTINCT FROM OLD.recorded_at
           OR NEW.initiated_by IS DISTINCT FROM OLD.initiated_by
-          OR NEW.approved_by IS DISTINCT FROM OLD.approved_by)
-    THEN
-        RAISE EXCEPTION '% is append-only: only status and reason may change',
-            TG_TABLE_NAME;
-    END IF;
-    IF TG_TABLE_NAME = 'movements' THEN
-        -- WS 2.4: cleared, failed and cancelled are dead ends — the ledger
-        -- never un-settles, un-fails or un-cancels a movement.
-        IF (OLD.status = 'cleared' AND NEW.status IN ('cancelled', 'failed'))
-            OR (OLD.status = 'failed' AND NEW.status = 'cleared')
-            OR (OLD.status = 'cancelled' AND NEW.status = 'cleared')
+          OR NEW.approved_by IS DISTINCT FROM OLD.approved_by
         THEN
+            RAISE EXCEPTION '% is append-only: only status and reason may change',
+                TG_TABLE_NAME;
+        END IF;
+        -- Explicit lifecycle transition allowlist (FR-302 / WS 1.1):
+        -- received -> cleared | held | failed | cancelled
+        -- held     -> cleared | failed | cancelled
+        -- cleared  -> reversed
+        -- Same-status updates are allowed only to amend `reason`.
+        IF NEW.status = OLD.status THEN
+            IF NEW.reason IS DISTINCT FROM OLD.reason THEN
+                RETURN NEW;
+            END IF;
+            RAISE EXCEPTION 'movements update must change status or reason';
+        END IF;
+        IF NOT (
+            (OLD.status = 'received' AND NEW.status IN ('cleared', 'held', 'failed', 'cancelled'))
+            OR (OLD.status = 'held' AND NEW.status IN ('cleared', 'failed', 'cancelled'))
+            OR (OLD.status = 'cleared' AND NEW.status = 'reversed')
+            OR (OLD.status = 'cleared' AND OLD.direction = 'credit' AND NEW.status = 'held')
+        ) THEN
             RAISE EXCEPTION 'movement is % — it cannot move to %',
                 OLD.status, NEW.status;
         END IF;
-        -- status/reason-only transition: permitted lifecycle event.
+        RETURN NEW;
+    ELSIF TG_TABLE_NAME = 'event_outbox' THEN
+        -- Outbox rows are immutable except for marking `published_at` once.
+        IF NEW.seq IS DISTINCT FROM OLD.seq
+            OR NEW.event_id IS DISTINCT FROM OLD.event_id
+            OR NEW.tenant_key IS DISTINCT FROM OLD.tenant_key
+            OR NEW.account_id IS DISTINCT FROM OLD.account_id
+            OR NEW.currency IS DISTINCT FROM OLD.currency
+            OR NEW.event_type IS DISTINCT FROM OLD.event_type
+            OR NEW.schema_version IS DISTINCT FROM OLD.schema_version
+            OR NEW.payload IS DISTINCT FROM OLD.payload
+            OR NEW.created_at IS DISTINCT FROM OLD.created_at
+            OR OLD.published_at IS NOT NULL
+            OR NEW.published_at IS NULL
+        THEN
+            RAISE EXCEPTION 'event_outbox is append-only: only unpublished -> published_at is permitted';
+        END IF;
         RETURN NEW;
     END IF;
     RAISE EXCEPTION '% is append-only: % not permitted', TG_TABLE_NAME, TG_OP;
@@ -1397,3 +1470,125 @@ CREATE INDEX IF NOT EXISTS event_outbox_unpublished_idx
 
 CREATE INDEX IF NOT EXISTS event_outbox_account_idx
     ON event_outbox (tenant_key, account_id, seq);
+
+DROP TRIGGER IF EXISTS event_outbox_no_update ON event_outbox;
+CREATE TRIGGER event_outbox_no_update
+    BEFORE UPDATE ON event_outbox
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+DROP TRIGGER IF EXISTS event_outbox_no_delete ON event_outbox;
+CREATE TRIGGER event_outbox_no_delete
+    BEFORE DELETE ON event_outbox
+    FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+-- ---------------------------------------------------------------------------
+-- WS 3.1: referential integrity and hot-path indexes. Added NOT VALID so an
+-- existing deployment keeps its history while every new row is enforced.
+-- ---------------------------------------------------------------------------
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fee_policies_product_fk' AND conrelid = 'fee_policies'::regclass) THEN
+        ALTER TABLE fee_policies ADD CONSTRAINT fee_policies_product_fk
+            FOREIGN KEY (tenant_key, product_code) REFERENCES products (tenant_key, code) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'migration_batches_tenant_fk' AND conrelid = 'migration_batches'::regclass) THEN
+        ALTER TABLE migration_batches ADD CONSTRAINT migration_batches_tenant_fk
+            FOREIGN KEY (tenant) REFERENCES tenants (tenant_key) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'movements_balance_fk' AND conrelid = 'movements'::regclass) THEN
+        ALTER TABLE movements ADD CONSTRAINT movements_balance_fk
+            FOREIGN KEY (account_id, currency) REFERENCES balances (account_id, currency) NOT VALID;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS audit_log_entity_idx ON audit_log (entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS audit_log_occurred_idx ON audit_log (occurred_at);
+CREATE INDEX IF NOT EXISTS audit_log_account_idx ON audit_log ((detail->>'account_id'));
+CREATE INDEX IF NOT EXISTS account_owners_party_idx ON account_owners (party_id, role);
+CREATE INDEX IF NOT EXISTS migration_openings_account_idx ON migration_openings (account_id);
+-- WS 3.1: remaining referential integrity constraints and hot-path indexes.
+-- Added NOT VALID so existing deployments retain history while all new rows
+-- are enforced by the database.
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'movements_counterpart_fk' AND conrelid = 'movements'::regclass) THEN
+        ALTER TABLE movements ADD CONSTRAINT movements_counterpart_fk
+            FOREIGN KEY (counterpart_movement_id) REFERENCES movements (id) DEFERRABLE INITIALLY DEFERRED NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'operations_tenant_fk' AND conrelid = 'operations'::regclass) THEN
+        ALTER TABLE operations ADD CONSTRAINT operations_tenant_fk
+            FOREIGN KEY (tenant_key) REFERENCES tenants (tenant_key) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'event_outbox_tenant_fk' AND conrelid = 'event_outbox'::regclass) THEN
+        ALTER TABLE event_outbox ADD CONSTRAINT event_outbox_tenant_fk
+            FOREIGN KEY (tenant_key) REFERENCES tenants (tenant_key) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payments_reservation_fk' AND conrelid = 'payments'::regclass) THEN
+        ALTER TABLE payments ADD CONSTRAINT payments_reservation_fk
+            FOREIGN KEY (reservation_movement_id) REFERENCES movements (id) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payment_events_schedule_fk' AND conrelid = 'payment_events'::regclass) THEN
+        ALTER TABLE payment_events ADD CONSTRAINT payment_events_schedule_fk
+            FOREIGN KEY (schedule_id) REFERENCES payment_schedules (id) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'dispute_events_movement_fk' AND conrelid = 'dispute_events'::regclass) THEN
+        ALTER TABLE dispute_events ADD CONSTRAINT dispute_events_movement_fk
+            FOREIGN KEY (movement_id) REFERENCES movements (id) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'reimbursement_claims_paid_fk' AND conrelid = 'reimbursement_claims'::regclass) THEN
+        ALTER TABLE reimbursement_claims ADD CONSTRAINT reimbursement_claims_paid_fk
+            FOREIGN KEY (paid_movement_id) REFERENCES movements (id) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'interest_postings_movement_fk' AND conrelid = 'interest_postings'::regclass) THEN
+        ALTER TABLE interest_postings ADD CONSTRAINT interest_postings_movement_fk
+            FOREIGN KEY (movement_id) REFERENCES movements (id) NOT VALID;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS movements_reference_idx
+    ON movements (reference) WHERE reference IS NOT NULL;
+CREATE INDEX IF NOT EXISTS payments_beneficiary_status_idx
+    ON payments (beneficiary_id, status);
+CREATE INDEX IF NOT EXISTS payments_pending_expected_idx
+    ON payments (status, expected_by) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS payment_schedules_due_idx
+    ON payment_schedules (status, next_run_date) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS screening_decisions_beneficiary_idx
+    ON screening_decisions (beneficiary_id);
+CREATE INDEX IF NOT EXISTS screening_decisions_account_idx
+    ON screening_decisions (account_id);
+CREATE INDEX IF NOT EXISTS fee_policies_lookup_idx
+    ON fee_policies (tenant_key, product_code, effective_from DESC, id DESC);
+CREATE INDEX IF NOT EXISTS customer_limits_lookup_idx
+    ON customer_limits (tenant_key, customer_id, scope, effective_from DESC, id DESC);
+-- WS 3.1 follow-up: first-class tenant_key / account_id on audit_log
+-- and indexed movement_id on event_outbox.
+
+ALTER TABLE audit_log
+    ADD COLUMN IF NOT EXISTS tenant_key TEXT,
+    ADD COLUMN IF NOT EXISTS account_id UUID;
+
+CREATE INDEX IF NOT EXISTS audit_log_account_time_idx
+    ON audit_log (account_id, occurred_at, id) WHERE account_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS audit_log_tenant_time_idx
+    ON audit_log (tenant_key, occurred_at, id) WHERE tenant_key IS NOT NULL;
+
+ALTER TABLE event_outbox
+    ADD COLUMN IF NOT EXISTS movement_id UUID;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'event_outbox_movement_fk'
+          AND conrelid = 'event_outbox'::regclass
+    ) THEN
+        ALTER TABLE event_outbox
+            ADD CONSTRAINT event_outbox_movement_fk
+            FOREIGN KEY (movement_id) REFERENCES movements (id) NOT VALID;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS event_outbox_movement_idx
+    ON event_outbox (movement_id) WHERE movement_id IS NOT NULL;
