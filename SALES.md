@@ -1,6 +1,6 @@
 # Core Banking Platform — Sales Overview
 
-**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 373 acceptance tests.**
+**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 398 acceptance tests.**
 
 This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-22), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 65 commits: 37 story commits — one per story — plus baseline, scaffold, harness, documentation, and the 22-commit Part 2 remediation (WS 2.1–2.6).
 
@@ -97,13 +97,13 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 |---|---|
 | User stories delivered | **37 / 37** across 10 epics, strict ATDD (Red → Green → Refactor → Commit) |
 | Git commits | **65** — 37 story commits plus baseline, scaffold, harness, documentation, and the 22-commit Part 2 remediation (WS 2.1–2.6) |
-| Tests | **373** across **61 suites** |
+| Tests | **398** across **73 suites** |
 | Test-to-code ratio | **> 1.5 : 1** (24.5k lines of tests vs 15.9k lines of source) |
 | Mocks | **Zero.** Every test runs real SQL against real PostgreSQL with real triggers and real isolation (per-test schemas) |
 | Lints | **clippy: 0 warnings**, enforced on every commit |
 | Line coverage | **93.66%** of executable lines (6,014/6,421), instrumented across the full suite (cargo-tarpaulin); **94.4%** over the 23 domain-service modules (5,957/6,308) — three at 100% (outbox, audit, reconciliation). The largest uncovered blocks are the dev scaffold (`main.rs`), the schema-application helpers (the test harness applies the DDL directly), data-record accessors, and service edge branches |
 | Functional coverage | **94.0%** of the public API directly exercised (140/149, counting unit tests); the remainder is unchanged scaffold/harness surface, and every public function added since the pre-Part-2 audit is pinned by its own suite |
-| Database schema | 57 tables, 1,399 lines — append-only triggers across 15 tables, tenant-scoped configuration keys (`interest_terms` composite FK), idempotency PKs, transactional event outbox |
+| Database schema | 58 tables — append-only triggers across 16 tables, tenant-scoped configuration keys (`interest_terms` composite FK), idempotency PKs, transactional event outbox |
 
 The tests pin **behaviour, not just shapes**: idempotent replays, append-only enforcement, no retroactivity, fail-closed conversions, segregation, limit layering, hold expiry, screening-override contrast, freeze semantics, cross-tenant isolation, migration parity, atomic cut-over, tenant-isolated migration books, in-transaction event streams, funding-position reservations, closure without stranded money, dormancy inbound-only, fee predictability, dispute clocks, reimbursement deadlines.
 
@@ -127,7 +127,7 @@ The tests pin **behaviour, not just shapes**: idempotent replays, append-only en
 
 Honesty is a feature, especially with technical due diligence:
 
-**Today:** the customer sub-ledger domain core, versioned `/v1` HTTP API, and Pulsar/scheduler workers (`corebank-backend`), verified across the 373-test acceptance, concurrency, API, and unit suite against real PostgreSQL, alongside the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, and every open question is documented with the choice made.
+**Today:** the customer sub-ledger domain core, versioned `/v1` HTTP API, and Pulsar/scheduler workers (`corebank-backend`), verified across the 398-test acceptance, concurrency, API, and unit suite against real PostgreSQL, alongside the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, and every open question is documented with the choice made.
 
 **Next integration & hardening steps (staged, not speculative):**
 - **HTTP API & authentication layer (`TR-02`, `TR-12`)** — the technical requirements target API-first delivery (99.99%, ACID + events) with API-enforced authentication and step-up authorisation; the domain core is the tested foundation it will expose.
@@ -149,7 +149,7 @@ Honesty is a feature, especially with technical due diligence:
 
 ## Next steps
 
-- **Technical evaluation**: run the suite (`make test` — 373 tests against a stock PostgreSQL), read the decision record, walk the story map.
+- **Technical evaluation**: run the suite (`make test` — 398 tests against a stock PostgreSQL), read the decision record, walk the story map.
 - **Pilot scoping**: pick an operating mode (launch / replacement / BaaS) and a first domain slice; the migration engine and the parity gate make even a replacement pilot reversible by design.
 - **Integration planning**: the HTTP API and event layers are the next wiring steps on a frozen, fully-tested domain core.
 

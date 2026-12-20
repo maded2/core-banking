@@ -56,3 +56,50 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           lockfile: backend/Cargo.lock
+
+  coverage:
+    # R13: coverage gate — the suite is the evidence, so it is measured.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: corebank
+          POSTGRES_PASSWORD: corebank_dev
+          POSTGRES_DB: corebank
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U corebank -d corebank"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.92
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --locked
+
+      - name: Coverage gate (>= 80% lines)
+        env:
+          DATABASE_URL: postgres://corebank:corebank_dev@localhost:5432/corebank
+        run: |
+          cargo llvm-cov --manifest-path backend/Cargo.toml \
+            --workspace --all-targets --no-fail-fast \
+            --fail-under-lines 80 --summary-only
+
+  doc-counts:
+    # R13: headline counts in README/SALES/CHECKPOINT must match the tree.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify doc counts
+        run: ./dev/check-doc-counts.sh

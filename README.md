@@ -73,7 +73,7 @@ error is a small closed set (`Db` / `Validation` / `NotFound` / `Refused{reason}
 every refusal carries a message a customer or operator can act on.
 
 ### Append-only ledger enforced by the database
-The schema (57 tables) uses PostgreSQL triggers on 15 tables to reject edits to posted
+The schema (58 tables) uses PostgreSQL triggers on 16 tables to reject edits to posted
 history. Corrections are new linked movements, never updates: deposit/transfer reversals,
 fee waivers and interest reversals are guarded by partial unique indexes and row locks so
 they can happen once. Attribution (`initiated_by`, `approved_by`) is frozen at the
@@ -119,10 +119,10 @@ outboxing.
 
 | Metric | Value |
 |---|---|
-| Tests | **373** (across **61 suites**, including P0–P2 hardening and P4 HTTP/worker suites) |
+| Tests | **398** (across **73 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
-| Schema & Migrations | 57 tables via `sqlx::migrate!` (`backend/migrations/0001..0003`), append-only triggers on 15 tables |
+| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0005`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only triggers on 16 tables |
 
 ---
 
@@ -146,20 +146,39 @@ reading the outbox event stream — not to this crate.
 
 ## Getting started
 
-Prerequisites: Rust toolchain, Docker, and `localemu` (for the emulated RDS instance / k3d
-EKS environment).
+Prerequisites: Rust toolchain and Docker (postgres:16 + Pulsar via `make up`). `localemu`
+(k3d EKS + emulated RDS) is optional and used only for the cloud-emulation path.
 
 ```bash
 make up          # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
-make test        # cargo test against PostgreSQL (373 tests)
+make test        # cargo test against PostgreSQL (398 tests)
 make check       # cargo fmt --check + cargo clippy -- -D warnings
 make build       # cargo build
 make run         # start the HTTP server + periodic scheduler (+ optional outbox relay)
 make psql        # open psql into local PostgreSQL
 ```
 
+**API surface (R11):** `/v1` covers account opening, balances, audit trail,
+statements, deposits, beneficiaries (add/list), payments (submit, scheme
+status, status, return), batches, schedules, freeze/hold release, interest,
+closure, conversions, transfers, limits, fee policies, change authority,
+disputes, reimbursement, and migration (receive, stage openings/control
+totals/exceptions, dry-run, commit). All keyed commands accept the
+`Idempotency-Key` header (body field is the fallback). The remaining
+service functions (mandate/approval rails, fraud-setting administration,
+dispute investigation, dormancy scans, fee sweeps, statement search/export,
+reconciliation breaks, shadow settlements) are **Rust-API-only** by design —
+they are operator tools invoked from the worker/binary, not customer-facing
+endpoints.
+
 Set `DATABASE_URL` if you use an external PostgreSQL instance, and run
-`make migrate` (or let `main` / the test harness apply `backend/migrations/` automatically).
+`make migrate` (or let `main` apply `backend/migrations/` automatically at startup;
+production deployments should run migrations as a dedicated job — see `RUN_MIGRATIONS`).
+
+**Migration policy (R9):** `RUN_MIGRATIONS` defaults to `false`. Replicas never
+auto-migrate at boot; run `make migrate` (or `cargo sqlx migrate run`) as a
+dedicated, single-instance job before rolling new binaries. Local dev can set
+`RUN_MIGRATIONS=true` on a single instance.
 
 ---
 

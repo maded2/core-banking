@@ -10,11 +10,21 @@
 Implementation delivered and hardened: 37 stories across 10 epics, Part 2
 remediation (WS 2.1–2.6), and Phases 1–4 production-readiness remediation
 (P0–P2 ledger/schema/tenancy/migration/audit/outbox hardening + `sqlx::migrate!`
-`0001..0003`, tracing, `axum` `/v1` HTTP API with RFC 9457, `/metrics`,
+`0001..0005`, tracing, `axum` `/v1` HTTP API with RFC 9457, `/metrics`,
 optional HMAC & step-up auth, Pulsar outbox relay, advisory-locked periodic
 workers, standalone `postgres:16` Compose, and CI).
-Suite: **373 tests**, `cargo fmt --check` clean, clippy 0 warnings.
+Suite: **398 tests** (73 suites), `cargo fmt --check` clean, clippy 0 warnings.
 The open questions below remain open — none blocks delivery.
+
+**R1–R13 remediation series (ATDD, RED→GREEN→REFACTOR):** completed after the
+Phases 1–4 hardening — concurrent idempotency serialisation (R1), outbox
+ordering under partial failure (R2), first-class `audit_log` columns (R3),
+transactional tenant-validated config setters (R4), request-bound fail-closed
+auth (R5), FR-417 plain-language errors (R6), schema/migrations single source
+of truth (R7), injectable domain Clock (R8), migration-policy/scheduler/metrics
+hardening (R9), tenant FX pricing bounds (R10), `Idempotency-Key` header +
+core lifecycle API surface (R11), hold-uniqueness/integrity guards (R12),
+and doc-count/coverage CI gates (R13). Migrations now `0001..0005`.
 
 ---
 
