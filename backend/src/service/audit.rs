@@ -37,6 +37,41 @@ pub struct TrailEntry {
     pub reason: Option<String>,
 }
 
+/// R3: record one audit row with first-class tenant/account columns, so an
+/// account's complete population is reachable from the indexed columns
+/// rather than a JSONB scan. Accepts any SQLx executor (pool or tx).
+#[allow(clippy::too_many_arguments)]
+pub async fn record<'e, E>(
+    exec: E,
+    actor: &str,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    account_id: Option<Uuid>,
+    tenant_key: Option<&str>,
+    detail: serde_json::Value,
+    reason: Option<&str>,
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, account_id, tenant_key, detail, reason) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(account_id)
+    .bind(tenant_key)
+    .bind(detail)
+    .bind(reason)
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
 pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> {
     // Period bounds apply to the recording date (when the change happened),
     // not the value date (which business day it affects).
@@ -61,7 +96,9 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
         sql.push_str(&format!(" AND occurred_at::date <= ${next}"));
     }
 
-    sql.push_str(" ORDER BY occurred_at ASC, id ASC");
+    // R9: bounded reads — support pages by date range; cap a single
+    // unpaginated fetch so a huge period cannot OOM the response.
+    sql.push_str(" ORDER BY occurred_at ASC, id ASC LIMIT 1000");
 
     // Binds are positional: $1 account, then from, then to.
     let mut q = sqlx::query(&sql).bind(req.account_id.to_string());

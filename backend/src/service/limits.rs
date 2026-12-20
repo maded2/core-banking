@@ -74,10 +74,13 @@ pub struct SetLimitRequest {
 /// FR-1002 pattern: limits are effective-dated parameters — append-only
 /// (the table triggers refuse edits), audited, never silently changed.
 pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
+    // R4: validate, write and audit in one transaction — a crash between the
+    // limit row and its audit record can no longer leave an un-audited change.
+    let mut tx = pool.begin().await?;
     let tenant_exists: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
             .bind(&req.tenant_key)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?;
     if tenant_exists.is_none() {
         return Err(Error::refused(format!(
@@ -95,6 +98,39 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
             "effective_to must not precede effective_from",
         ));
     }
+    // R4 / FR-1008: a customer must not belong to another tenant — a party
+    // with accounts owned in a different tenant is refused before any write.
+    // A party with no accounts yet (e.g. a limit configured before onboarding)
+    // is allowed: the limit is inert until an account in this tenant exists.
+    let owns_accounts_here: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM account_owners o \
+           JOIN accounts a ON a.id = o.account_id \
+           JOIN products p ON p.id = a.product_id \
+           WHERE o.party_id = $1 AND p.tenant_key = $2)",
+    )
+    .bind(req.customer_id)
+    .bind(&req.tenant_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    let owns_accounts_elsewhere: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM account_owners o \
+           JOIN accounts a ON a.id = o.account_id \
+           JOIN products p ON p.id = a.product_id \
+           WHERE o.party_id = $1 AND p.tenant_key <> $2)",
+    )
+    .bind(req.customer_id)
+    .bind(&req.tenant_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !owns_accounts_here && owns_accounts_elsewhere {
+        return Err(Error::refused(format!(
+            "customer {} belongs to another tenant — a limit cannot be set \
+             across tenants (FR-1008)",
+            req.customer_id
+        )));
+    }
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO customer_limits (id, tenant_key, customer_id, scope, reference_currency, \
@@ -110,7 +146,7 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
     .bind(req.effective_from)
     .bind(req.effective_to)
     .bind(&req.actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
@@ -125,8 +161,9 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
         "effective_from": req.effective_from.to_string(),
         "effective_to": req.effective_to.map(|t| t.to_string()),
     }))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 

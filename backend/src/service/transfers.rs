@@ -59,11 +59,14 @@ pub struct TransferResult {
 
 /// FR-411 / TR-14: look up a previously executed command by its
 /// tenant-scoped idempotency key.
-async fn find_original(
-    pool: &PgPool,
+async fn find_original<'e, E>(
+    pool: E,
     tenant_key: &str,
     key: &str,
-) -> Result<Option<TransferResult>> {
+) -> Result<Option<TransferResult>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let row =
         sqlx::query("SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2")
             .bind(tenant_key)
@@ -324,6 +327,15 @@ pub(crate) async fn transfer_inner(
 
     let mut tx = pool.begin().await?;
 
+    // WS / R1: serialize concurrent commands sharing one idempotency key
+    // before touching balances. The loser replays the stored outcome
+    // instead of racing to a unique-key 23505 at commit.
+    tenancy::lock_idempotency_key(&mut *tx, &tenant, &req.idempotency_key).await?;
+    if let Some(original) = find_original(&mut *tx, &tenant, &req.idempotency_key).await? {
+        tx.rollback().await?;
+        return Ok(original);
+    }
+
     // WS 2.3 / FR-505: the availability check above is a fast path — it is
     // authoritative only under the row lock. Concurrent debits on the same
     // balance serialise on it, and each loser re-reads the committed figure
@@ -454,23 +466,26 @@ pub(crate) async fn transfer_inner(
     .await?;
 
     // FR-901: who moved money, what, when.
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, 'transfer_executed', 'movement', $2, $3)",
+    crate::service::audit::record(
+        &mut *tx,
+        &req.actor,
+        "transfer_executed",
+        "movement",
+        &debit_id.to_string(),
+        Some(req.from_account),
+        Some(&tenant),
+        serde_json::json!({
+            "from_account": req.from_account.to_string(),
+            "to_account": req.to_account.to_string(),
+            "currency": req.money.currency.code(),
+            "amount": req.money.amount.to_string(),
+            "reference": req.reference,
+            "value_date": req.value_date.to_string(),
+            "ownership_class": ownership.as_str(),
+            "approved_by": approved_by,
+        }),
+        None,
     )
-    .bind(&req.actor)
-    .bind(debit_id.to_string())
-    .bind(serde_json::json!({
-        "from_account": req.from_account.to_string(),
-        "to_account": req.to_account.to_string(),
-        "currency": req.money.currency.code(),
-        "amount": req.money.amount.to_string(),
-        "reference": req.reference,
-        "value_date": req.value_date.to_string(),
-        "ownership_class": ownership.as_str(),
-        "approved_by": approved_by,
-    }))
-    .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
@@ -680,19 +695,21 @@ pub async fn reverse_transfer(
     .await?;
 
     // FR-901: who reversed, what, when, why.
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
-         VALUES ($1, 'transfer_reversed', 'movement', $2, $3, $4)",
+    crate::service::audit::record(
+        &mut *tx,
+        &req.actor,
+        "transfer_reversed",
+        "movement",
+        &req.original_debit_movement_id.to_string(),
+        Some(source_account),
+        None,
+        serde_json::json!({
+            "reversal_debit_id": rev_debit.to_string(),
+            "reversal_credit_id": rev_credit.to_string(),
+            "amount": amount.to_string(),
+        }),
+        Some(req.reason.trim()),
     )
-    .bind(&req.actor)
-    .bind(req.original_debit_movement_id.to_string())
-    .bind(serde_json::json!({
-        "reversal_debit_id": rev_debit.to_string(),
-        "reversal_credit_id": rev_credit.to_string(),
-        "amount": amount.to_string(),
-    }))
-    .bind(req.reason.trim())
-    .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;

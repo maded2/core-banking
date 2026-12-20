@@ -44,8 +44,11 @@ pub async fn record_scheme_status(
         .await?
         .ok_or_else(|| Error::NotFound(format!("payment {}", req.payment_id)))?;
 
-    // FR-416: every customer state is traceable to a scheme status through
-    // a declared mapping. An unmapped code raises an alarm and never
+    // FR-416 / R12: every customer state is traceable to a scheme status
+    // through a declared mapping. Mappings are platform-global (one declared
+    // mapping per scheme code, keyed by scheme+code) — there is no per-tenant
+    // override today, deliberately: a tenant's scheme codes come from the
+    // same scheme operator. An unmapped code raises an alarm and never
     // defaults to Pending.
     let mapped: Option<String> = sqlx::query_scalar(
         "SELECT customer_state FROM scheme_status_mappings \
@@ -72,11 +75,14 @@ pub async fn record_scheme_status(
         ))
         .execute(pool)
         .await?;
-        return Err(Error::refused(format!(
-            "unmapped scheme code '{}' for scheme '{}': the declared mapping has no \
-             customer state for it, and an unmapped code never defaults to Pending",
-            req.scheme_code, req.scheme
-        )));
+        // FR-417 / R6: the scheme-native code is an internal detail — it is
+        // recorded in the audit row above, never echoed in a customer-facing
+        // refusal. An unrecognised status is reported in plain language.
+        return Err(Error::refused(
+            "the payment network returned an unmapped status — it is not declared \
+             in our mapping; the payment was left unchanged and the status has been \
+             recorded for investigation",
+        ));
     };
 
     // FR-402b: finality is the scheme's, not the status's — a completed

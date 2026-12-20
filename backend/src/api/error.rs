@@ -18,6 +18,7 @@ pub struct ProblemDetails {
 #[derive(Debug)]
 pub enum ApiError {
     Domain(Error),
+    BadRequest(String),
     Unauthorized(String),
     Forbidden(String),
     ServiceUnavailable(String),
@@ -30,6 +31,10 @@ impl From<Error> for ApiError {
 }
 
 impl ApiError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::BadRequest(msg.into())
+    }
+
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self::Unauthorized(msg.into())
     }
@@ -46,6 +51,12 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, kind, title, detail) = match self {
+            ApiError::BadRequest(msg) => (
+                StatusCode::BAD_REQUEST,
+                "https://corebank.local/problems/bad-request",
+                "Bad request",
+                msg,
+            ),
             ApiError::Unauthorized(msg) => (
                 StatusCode::UNAUTHORIZED,
                 "https://corebank.local/problems/unauthorized",

@@ -8,8 +8,6 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 
 use crate::error::{Error, Result};
 
-pub const SCHEMA_SQL: &str = include_str!("../schema.sql");
-
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// Runtime pool and TLS configuration for the ledger database (WS 4.1).
@@ -76,6 +74,15 @@ pub fn redact_url(url: &str) -> String {
         return url.to_string();
     };
     format!("{scheme}://***:***@{host_part}")
+}
+
+/// R9: migrations are opt-in at server start. Production deployments run
+/// them as a dedicated migration job; replicas default to `false` so a
+/// rolling deploy never races DDL. Set `RUN_MIGRATIONS=true` only on a
+/// single bootstrap instance.
+pub fn run_migrations_enabled() -> bool {
+    std::env::var("RUN_MIGRATIONS")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
 }
 
 /// Connect to the ledger database (TR-05: PostgreSQL) with default pool settings.

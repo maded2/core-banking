@@ -254,9 +254,15 @@ async fn unmapped_scheme_code_raises_an_alarm_and_never_defaults() {
     .await
     .unwrap_err();
     let msg = format!("{err}").to_lowercase();
+    // FR-417 / R6: the refusal is plain language and must NOT echo the
+    // scheme-native code — the alarm row carries the code for operations.
     assert!(
-        msg.contains("unmapped") || msg.contains("not declared") || msg.contains("zzzz"),
-        "the refusal should name the unmapped code: {msg}"
+        msg.contains("unmapped") || msg.contains("not declared"),
+        "the refusal should describe the unmapped status in plain language: {msg}"
+    );
+    assert!(
+        !msg.contains("zzzz"),
+        "FR-417: the refusal must not leak the scheme-native code: {msg}"
     );
 
     // An alarm was raised — operations can see it.

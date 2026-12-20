@@ -10,6 +10,7 @@
 //!   workers — outbox Pulsar relay and advisory-locked periodic workers
 
 pub mod api;
+pub mod clock;
 pub mod db;
 pub mod error;
 pub mod model;

@@ -167,7 +167,34 @@ pub async fn drain_outbox_once<P: AsyncEventPublisher>(
             schema_version,
             payload,
         };
-        publisher.publish(&event).await?;
+        if let Err(e) = publisher.publish(&event).await {
+            // R2: rows published before this failure must not be offered
+            // again — flush the prefix so the next pass resumes at the
+            // failed row, preserving per-account seq order (TR-09).
+            if !seqs.is_empty() {
+                let flush =
+                    sqlx::query("UPDATE event_outbox SET published_at = now() WHERE seq = ANY($1)")
+                        .bind(&seqs)
+                        .execute(&mut *tx)
+                        .await;
+                if let Err(flush_err) = flush {
+                    tracing::warn!(
+                        error = %flush_err,
+                        prefix = seqs.len(),
+                        "outbox prefix flush failed; rows will be re-offered"
+                    );
+                    return Err(e);
+                }
+                if let Err(commit_err) = tx.commit().await {
+                    tracing::warn!(
+                        error = %commit_err,
+                        "outbox prefix commit failed; rows will be re-offered"
+                    );
+                    return Err(e);
+                }
+            }
+            return Err(e);
+        }
         seqs.push(event.seq);
     }
     if !seqs.is_empty() {

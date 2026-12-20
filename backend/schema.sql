@@ -1592,3 +1592,21 @@ END $$;
 
 CREATE INDEX IF NOT EXISTS event_outbox_movement_idx
     ON event_outbox (movement_id) WHERE movement_id IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- R10: tenant FX pricing bounds (migration 0004).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS fx_pricing_policies (
+    tenant_key      TEXT PRIMARY KEY REFERENCES tenants(tenant_key),
+    min_spread      NUMERIC(20,10) NOT NULL CHECK (min_spread >= 0),
+    max_ttl_seconds BIGINT NOT NULL CHECK (max_ttl_seconds > 0),
+    actor           TEXT NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
+-- R12: database-enforced uniqueness for carried holds (migration 0005).
+-- ---------------------------------------------------------------------------
+CREATE UNIQUE INDEX IF NOT EXISTS migration_open_items_hold_unique_idx
+    ON migration_open_items (batch_id, source_account_id, (payload->>'currency'))
+    WHERE kind = 'hold';

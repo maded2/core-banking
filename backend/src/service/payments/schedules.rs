@@ -356,9 +356,9 @@ pub async fn skip_next_occurrence(
 }
 
 /// FR-410: amend/cancel are allowed only while the run day has not yet
-/// arrived — the day-before cut-off.
-fn require_window_open(view: &ScheduleView) -> Result<()> {
-    let today = Utc::now().date_naive();
+/// arrived — the day-before cut-off, read from the supplied domain clock.
+fn require_window_open(view: &ScheduleView, clock: &dyn crate::clock::Clock) -> Result<()> {
+    let today = clock.today();
     if today >= view.next_run_date {
         return Err(Error::refused(format!(
             "the amend/cancel cut-off has passed: the run day ({}) has arrived, \
@@ -378,6 +378,16 @@ pub struct AmendScheduleRequest {
 }
 
 pub async fn amend_schedule(pool: &PgPool, req: AmendScheduleRequest) -> Result<ScheduleView> {
+    amend_schedule_at(pool, req, &crate::clock::SystemClock).await
+}
+
+/// R8: `amend_schedule` with an explicit domain clock — the R8 seam the
+/// acceptance tests drive with a `FixedClock`.
+pub async fn amend_schedule_at(
+    pool: &PgPool,
+    req: AmendScheduleRequest,
+    clock: &dyn crate::clock::Clock,
+) -> Result<ScheduleView> {
     let view = schedule_view(pool, req.schedule_id).await?;
     if view.status != "active" {
         return Err(Error::refused(format!(
@@ -385,7 +395,7 @@ pub async fn amend_schedule(pool: &PgPool, req: AmendScheduleRequest) -> Result<
             view.status
         )));
     }
-    require_window_open(&view)?;
+    require_window_open(&view, clock)?;
 
     if let Some(amount) = req.amount {
         if amount <= Decimal::ZERO {
@@ -441,7 +451,7 @@ pub async fn cancel_schedule(
     if view.status == "cancelled" {
         return Err(Error::refused("schedule is already cancelled"));
     }
-    require_window_open(&view)?;
+    require_window_open(&view, &crate::clock::SystemClock)?;
 
     sqlx::query("UPDATE payment_schedules SET status = 'cancelled' WHERE id = $1")
         .bind(schedule_id)
@@ -478,7 +488,7 @@ pub async fn aged_pending_payments(pool: &PgPool, now: DateTime<Utc>) -> Result<
     let rows = sqlx::query(
         "SELECT id, account_id, currency, amount, expected_by FROM payments \
          WHERE status = 'pending' AND expected_by < $1 \
-         ORDER BY expected_by",
+         ORDER BY expected_by LIMIT 500",
     )
     .bind(now)
     .fetch_all(pool)

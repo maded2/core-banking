@@ -215,21 +215,24 @@ pub(crate) async fn deposit_with_reference(
     )
     .await?;
 
-    // FR-901: who put money in, and when.
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, reason) \
-         VALUES ($1, 'deposit_recorded', 'movement', $2, $3, NULL)",
+    // FR-901: who put money in, and when (R3: first-class columns).
+    crate::service::audit::record(
+        &mut *tx,
+        &req.actor,
+        "deposit_recorded",
+        "movement",
+        &movement_id.to_string(),
+        Some(req.account_id),
+        Some(&tenant),
+        serde_json::json!({
+            "account_id": req.account_id.to_string(),
+            "currency": req.money.currency.code(),
+            "amount": req.money.amount.to_string(),
+            "channel": req.channel,
+            "value_date": req.value_date.to_string(),
+        }),
+        None,
     )
-    .bind(&req.actor)
-    .bind(movement_id.to_string())
-    .bind(serde_json::json!({
-        "account_id": req.account_id.to_string(),
-        "currency": req.money.currency.code(),
-        "amount": req.money.amount.to_string(),
-        "channel": req.channel,
-        "value_date": req.value_date.to_string(),
-    }))
-    .execute(&mut *tx)
     .await?;
 
     // FR-411 / TR-14: record the outcome against the tenant-scoped

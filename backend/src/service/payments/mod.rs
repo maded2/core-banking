@@ -13,8 +13,8 @@ pub use quotes::{FeeBreakdown, PaymentQuote, QuotePaymentRequest, quote_payment}
 pub(crate) use quotes::{fee_total, load_config};
 pub use schedules::{
     AgedPayment, AmendScheduleRequest, CreateScheduleRequest, CreateTransferScheduleRequest,
-    ScheduleRunReport, ScheduleView, aged_pending_payments, amend_schedule, cancel_schedule,
-    create_schedule, create_transfer_schedule, run_due_schedules, schedule_view,
+    ScheduleRunReport, ScheduleView, aged_pending_payments, amend_schedule, amend_schedule_at,
+    cancel_schedule, create_schedule, create_transfer_schedule, run_due_schedules, schedule_view,
     skip_next_occurrence,
 };
 pub use settlement::{

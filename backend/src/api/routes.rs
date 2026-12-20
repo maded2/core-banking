@@ -18,7 +18,9 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use crate::api::auth::{AuthContext, verify_account_tenant};
+use crate::api::auth::{
+    AuthContext, IdempotencyKey, resolve_idempotency_key, verify_account_tenant,
+};
 use crate::api::error::ApiError;
 use crate::money::{Currency, Money};
 use crate::service::{
@@ -34,8 +36,13 @@ use crate::service::{
     interest::{self, AccrualRequest, CapitaliseRequest},
     lifecycle::{self, CloseAccountRequest},
     limits::{self, LimitScope, SetLimitRequest},
-    migration::{self, ReceiveBookRequest},
-    payments::{self, AddBeneficiaryRequest, CreateScheduleRequest, SubmitPaymentRequest},
+    migration::{
+        self, ControlTotalScope, ReceiveBookRequest, StageControlTotalRequest, StageOpeningRequest,
+    },
+    payments::{
+        self, AddBeneficiaryRequest, CreateScheduleRequest, RecordReturnRequest,
+        RecordSchemeStatusRequest, SubmitPaymentRequest,
+    },
     reimbursement::{self, DecideClaimRequest, Decision, FileClaimRequest},
     statements::{self, StatementRequest},
     tenancy,
@@ -95,7 +102,14 @@ pub fn router_with_config(pool: PgPool, cfg: ApiConfig) -> Router {
         .route("/v1/accounts/{id}/beneficiaries", post(add_beneficiary))
         .route("/v1/accounts/{id}/payments", post(submit_payment))
         .route("/v1/accounts/{id}/batches", post(submit_batch))
+        .route("/v1/accounts/{id}/beneficiaries", get(list_beneficiaries))
         .route("/v1/accounts/{id}/schedules", post(create_schedule))
+        .route("/v1/payments/{id}", get(get_payment_status))
+        .route(
+            "/v1/payments/{id}/scheme-status",
+            post(record_scheme_status),
+        )
+        .route("/v1/payments/{id}/return", post(record_payment_return))
         .route("/v1/accounts/{id}/freeze", post(freeze_account))
         .route(
             "/v1/accounts/{id}/holds/{movement_id}/release",
@@ -135,6 +149,22 @@ pub fn router_with_config(pool: PgPool, cfg: ApiConfig) -> Router {
             "/v1/migration/batches/{id}/commit",
             post(commit_migration_book),
         )
+        .route(
+            "/v1/migration/batches/{id}/openings",
+            post(stage_migration_opening),
+        )
+        .route(
+            "/v1/migration/batches/{id}/control-totals",
+            post(stage_migration_control_total),
+        )
+        .route(
+            "/v1/migration/batches/{id}/exceptions",
+            post(declare_migration_exception),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::auth::verify_signed_request,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), track_metrics))
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(
@@ -173,18 +203,24 @@ async fn metrics(
 ) -> Result<([(axum::http::header::HeaderName, &'static str); 1], String), ApiError> {
     let reqs = state.metrics.requests_total.load(Ordering::Relaxed);
     let errs = state.metrics.errors_total.load(Ordering::Relaxed);
-    let unpublished: i64 =
-        sqlx::query_scalar("SELECT count(*)::bigint FROM event_outbox WHERE published_at IS NULL")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or(0);
+    // R9: never fabricate a gauge — a DB failure is a 503, not a zero.
+    let (unpublished, oldest_age_seconds): (i64, i64) = sqlx::query_as(
+        "SELECT count(*)::bigint, \
+                coalesce(extract(epoch FROM (now() - min(created_at)))::bigint, 0) \
+         FROM event_outbox WHERE published_at IS NULL",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| ApiError::service_unavailable("database is not ready"))?;
     let body = format!(
         "# TYPE corebank_http_requests_total counter\n\
          corebank_http_requests_total {reqs}\n\
          # TYPE corebank_http_errors_total counter\n\
          corebank_http_errors_total {errs}\n\
          # TYPE corebank_outbox_unpublished_events gauge\n\
-         corebank_outbox_unpublished_events {unpublished}\n"
+         corebank_outbox_unpublished_events {unpublished}\n\
+         # TYPE corebank_outbox_oldest_unpublished_age_seconds gauge\n\
+         corebank_outbox_oldest_unpublished_age_seconds {oldest_age_seconds}\n"
     );
     Ok((
         [(
@@ -406,16 +442,19 @@ struct DepositPayload {
     value_date: NaiveDate,
     booking_date: NaiveDate,
     source_of_funds: Option<String>,
-    idempotency_key: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 async fn record_deposit(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Path(account_id): Path<Uuid>,
     Json(body): Json<DepositPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     verify_account_tenant(&state.pool, &auth, account_id).await?;
+    let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let ccy = Currency::parse(&body.currency)?;
     let money = Money::new(body.amount, ccy)?;
     let mv = deposits::deposit(
@@ -428,7 +467,7 @@ async fn record_deposit(
             value_date: body.value_date,
             booking_date: body.booking_date,
             source_of_funds: body.source_of_funds,
-            idempotency_key: body.idempotency_key,
+            idempotency_key,
             actor: auth.principal,
         },
     )
@@ -488,16 +527,19 @@ struct SubmitPaymentPayload {
     instant_requested: bool,
     #[serde(default)]
     accept_post_funding: bool,
-    idempotency_key: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 async fn submit_payment(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Path(account_id): Path<Uuid>,
     Json(body): Json<SubmitPaymentPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     verify_account_tenant(&state.pool, &auth, account_id).await?;
+    let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let sub = payments::submit_payment(
         &state.pool,
         SubmitPaymentRequest {
@@ -508,7 +550,7 @@ async fn submit_payment(
             reference: body.reference,
             instant_requested: body.instant_requested,
             accept_post_funding: body.accept_post_funding,
-            idempotency_key: body.idempotency_key,
+            idempotency_key,
             actor: auth.principal,
         },
     )
@@ -534,23 +576,26 @@ struct BatchItemPayload {
 #[derive(Debug, Deserialize)]
 struct SubmitBatchPayload {
     currency: String,
-    idempotency_key: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
     items: Vec<BatchItemPayload>,
 }
 
 async fn submit_batch(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Path(account_id): Path<Uuid>,
     Json(body): Json<SubmitBatchPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     verify_account_tenant(&state.pool, &auth, account_id).await?;
+    let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let res = batches::submit_batch(
         &state.pool,
         SubmitBatchRequest {
             account_id,
             currency: body.currency,
-            idempotency_key: body.idempotency_key,
+            idempotency_key,
             items: body
                 .items
                 .into_iter()
@@ -800,14 +845,17 @@ async fn quote_conversion(
 #[derive(Debug, Deserialize)]
 struct ExecuteConversionPayload {
     quote_id: Uuid,
-    idempotency_key: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 async fn execute_conversion(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Json(body): Json<ExecuteConversionPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let quote_account: Option<Uuid> =
         sqlx::query_scalar("SELECT account_id FROM fx_quotes WHERE id = $1")
             .bind(body.quote_id)
@@ -821,7 +869,7 @@ async fn execute_conversion(
         &state.pool,
         ExecuteRequest {
             quote_id: body.quote_id,
-            idempotency_key: body.idempotency_key,
+            idempotency_key,
             actor: auth.principal,
         },
     )
@@ -842,17 +890,20 @@ struct TransferPayload {
     amount: Decimal,
     currency: String,
     reference: Option<String>,
-    idempotency_key: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
     value_date: NaiveDate,
 }
 
 async fn execute_transfer(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Json(body): Json<TransferPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     verify_account_tenant(&state.pool, &auth, body.from_account).await?;
     verify_account_tenant(&state.pool, &auth, body.to_account).await?;
+    let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let ccy = Currency::parse(&body.currency)?;
     let money = Money::new(body.amount, ccy)?;
     let res = transfers::transfer(
@@ -862,7 +913,7 @@ async fn execute_transfer(
             to_account: body.to_account,
             money,
             reference: body.reference,
-            idempotency_key: body.idempotency_key,
+            idempotency_key,
             value_date: body.value_date,
             actor: auth.principal,
         },
@@ -1235,4 +1286,238 @@ async fn commit_migration_book(
         "accounts_created": res.accounts_created,
         "openings_committed": res.openings_committed,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// R11: payment lifecycle & migration staging endpoints
+// ---------------------------------------------------------------------------
+
+async fn verify_payment_tenant(
+    pool: &PgPool,
+    auth: &AuthContext,
+    payment_id: Uuid,
+) -> Result<(), ApiError> {
+    let account_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT account_id FROM payments WHERE id = $1")
+            .bind(payment_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(crate::error::Error::from)?;
+    match account_id {
+        Some(acct) => verify_account_tenant(pool, auth, acct).await,
+        None => Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "payment {payment_id}"
+        )))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SchemeStatusPayload {
+    scheme: String,
+    scheme_code: String,
+    occurred_at: DateTime<Utc>,
+    reason: Option<String>,
+}
+
+async fn record_scheme_status(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(payment_id): Path<Uuid>,
+    Json(body): Json<SchemeStatusPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    verify_payment_tenant(&state.pool, &auth, payment_id).await?;
+    let view = payments::record_scheme_status(
+        &state.pool,
+        RecordSchemeStatusRequest {
+            payment_id,
+            scheme: body.scheme,
+            scheme_code: body.scheme_code,
+            occurred_at: body.occurred_at,
+            reason: body.reason,
+        },
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "payment_id": view.payment_id,
+        "state": view.state,
+        "expected_by": view.expected_by,
+        "completed_at": view.completed_at,
+        "failed_at": view.failed_at,
+        "failure_reason": view.failure_reason,
+    })))
+}
+
+async fn get_payment_status(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    verify_payment_tenant(&state.pool, &auth, payment_id).await?;
+    let view = payments::payment_status(&state.pool, payment_id).await?;
+    Ok(Json(serde_json::json!({
+        "payment_id": view.payment_id,
+        "state": view.state,
+        "expected_by": view.expected_by,
+        "completed_at": view.completed_at,
+        "failed_at": view.failed_at,
+        "failure_reason": view.failure_reason,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PaymentReturnPayload {
+    reason: String,
+    occurred_at: DateTime<Utc>,
+}
+
+async fn record_payment_return(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(payment_id): Path<Uuid>,
+    Json(body): Json<PaymentReturnPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    verify_payment_tenant(&state.pool, &auth, payment_id).await?;
+    let res = payments::record_payment_return(
+        &state.pool,
+        RecordReturnRequest {
+            payment_id,
+            reason: body.reason,
+            occurred_at: body.occurred_at,
+            actor: auth.principal,
+        },
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "credit_movement_id": res.credit_movement_id,
+        "event_id": res.event_id,
+        "amount_returned": res.amount_returned,
+    })))
+}
+
+async fn list_beneficiaries(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(account_id): Path<Uuid>,
+) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
+    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    let list = payments::list_beneficiaries(&state.pool, account_id).await?;
+    Ok(Json(
+        list.into_iter()
+            .map(|b| {
+                serde_json::json!({
+                    "id": b.id,
+                    "name": b.name,
+                    "currency": b.currency,
+                    "first_time": b.first_time,
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct StageOpeningPayload {
+    source_account_id: String,
+    product_code: String,
+    legal_owner: Uuid,
+    currency: String,
+    opening_balance: Decimal,
+    opening_accrued: Option<Decimal>,
+    accrued_disclosure: Option<String>,
+}
+
+async fn stage_migration_opening(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(batch_id): Path<Uuid>,
+    Json(body): Json<StageOpeningPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
+    migration::stage_account_opening(
+        &state.pool,
+        StageOpeningRequest {
+            batch_id,
+            source_account_id: body.source_account_id,
+            product_code: body.product_code,
+            legal_owner: body.legal_owner,
+            currency: body.currency,
+            opening_balance: body.opening_balance,
+            opening_accrued: body.opening_accrued,
+            accrued_disclosure: body.accrued_disclosure,
+        },
+    )
+    .await?;
+    Ok(Json(
+        serde_json::json!({ "batch_id": batch_id, "staged": true }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct StageControlTotalPayload {
+    scope: String,
+    source_account_id: Option<String>,
+    currency: String,
+    amount: Decimal,
+}
+
+async fn stage_migration_control_total(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(batch_id): Path<Uuid>,
+    Json(body): Json<StageControlTotalPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
+    let scope = match body.scope.as_str() {
+        "account" => ControlTotalScope::Account,
+        "currency" => ControlTotalScope::Currency,
+        "accrued" => ControlTotalScope::Accrued,
+        other => {
+            return Err(crate::error::Error::validation(format!(
+                "unknown control total scope '{other}'"
+            ))
+            .into());
+        }
+    };
+    migration::stage_control_total(
+        &state.pool,
+        StageControlTotalRequest {
+            batch_id,
+            scope,
+            source_account_id: body.source_account_id,
+            currency: body.currency,
+            amount: body.amount,
+            actor: auth.principal,
+        },
+    )
+    .await?;
+    Ok(Json(
+        serde_json::json!({ "batch_id": batch_id, "staged": true }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeclareExceptionPayload {
+    scope: String,
+    reason: String,
+}
+
+async fn declare_migration_exception(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(batch_id): Path<Uuid>,
+    Json(body): Json<DeclareExceptionPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_step_up("migration exception declaration")?;
+    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
+    migration::declare_migration_exception(
+        &state.pool,
+        batch_id,
+        &body.scope,
+        &body.reason,
+        &auth.principal,
+    )
+    .await?;
+    Ok(Json(
+        serde_json::json!({ "batch_id": batch_id, "declared": true }),
+    ))
 }

@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 
 use crate::error::Result;
-use crate::service::{lifecycle, payments};
+use crate::service::{fees, lifecycle, payments, reconciliation};
 
 #[derive(Debug, Default)]
 pub struct PeriodicRunReport {
@@ -14,6 +14,11 @@ pub struct PeriodicRunReport {
     pub payments_submitted: usize,
     pub dormancy_noticed: usize,
     pub dormancy_made_dormant: usize,
+    /// R9: periodic fee sweep results.
+    pub fee_sweep_charged: usize,
+    pub fee_sweep_skipped: usize,
+    /// R9: reconciliation breaks surfaced by the read-only pass.
+    pub reconciliation_breaks: usize,
 }
 
 /// Execute one periodic worker pass under a PostgreSQL advisory lock so
@@ -40,12 +45,22 @@ pub async fn run_periodic_jobs_once(
     let run_res = async {
         let sched = payments::run_due_schedules(pool, as_of).await?;
         let dorm = lifecycle::scan_dormancy(pool, as_of, actor).await?;
+        // R9: periodic jobs cover the rest of the daily surface — fee sweep
+        // (first, so schedules see settled balances) and the read-only
+        // reconciliation pass that surfaces breaks for support.
+        let sweep = fees::run_fee_sweep(pool, as_of, actor).await?;
+        let breaks =
+            reconciliation::reconcile(pool, as_of.and_hms_opt(23, 59, 59).unwrap().and_utc())
+                .await?;
         Ok::<_, crate::error::Error>(PeriodicRunReport {
             acquired_leader_lock: true,
             schedules_due: sched.schedules_due,
             payments_submitted: sched.payments_submitted,
             dormancy_noticed: dorm.noticed.len(),
             dormancy_made_dormant: dorm.made_dormant.len(),
+            fee_sweep_charged: sweep.charged.len(),
+            fee_sweep_skipped: sweep.skipped.len(),
+            reconciliation_breaks: breaks.len(),
         })
     }
     .await;
@@ -77,6 +92,9 @@ pub async fn run_scheduler_loop(
                     payments_submitted = report.payments_submitted,
                     dormancy_noticed = report.dormancy_noticed,
                     dormancy_made_dormant = report.dormancy_made_dormant,
+                    fee_sweep_charged = report.fee_sweep_charged,
+                    fee_sweep_skipped = report.fee_sweep_skipped,
+                    reconciliation_breaks = report.reconciliation_breaks,
                     "periodic worker pass complete"
                 );
             }

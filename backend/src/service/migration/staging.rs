@@ -493,7 +493,10 @@ pub async fn stage_open_item(pool: &PgPool, req: StageOpenItemRequest) -> Result
         }
     }
 
-    sqlx::query(
+    // R12: the unique index is the authority for duplicate holds — a racer
+    // that passed the pre-check above still loses on conflict and is refused
+    // as a plain-language refusal, never a raw Db/23505 error.
+    let res = sqlx::query(
         "INSERT INTO migration_open_items (id, batch_id, kind, source_account_id, payload) \
          VALUES ($1, $2, $3, $4, $5)",
     )
@@ -503,7 +506,18 @@ pub async fn stage_open_item(pool: &PgPool, req: StageOpenItemRequest) -> Result
     .bind(req.source_account_id.trim())
     .bind(&req.payload)
     .execute(pool)
-    .await?;
+    .await;
+    if let Err(e) = res {
+        if let sqlx::Error::Database(db) = &e
+            && db.code().as_deref() == Some("23505")
+        {
+            return Err(Error::refused(
+                "the book already carries this open item — a duplicate staging \
+                 attempt lost the race and was refused (FR-1103)",
+            ));
+        }
+        return Err(e.into());
+    }
     Ok(())
 }
 

@@ -34,14 +34,17 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::service::{outbox, tenancy};
 
-async fn audit(
-    pool: &PgPool,
+pub(crate) async fn audit<'e, E>(
+    pool: E,
     actor: &str,
     action: &str,
     entity_type: &str,
     entity_id: &str,
     detail: serde_json::Value,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query(
         "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -113,7 +116,9 @@ pub async fn set_reimbursement_market_in_tenant(
             "a reimbursement cap must be positive, or absent for no cap",
         ));
     }
-    tenancy::require_active_tenant(pool, tenant_key).await?;
+    // R4: validate, write and audit in one transaction.
+    let mut tx = pool.begin().await?;
+    tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
         "INSERT INTO reimbursement_markets (tenant_key, market, enabled, cap, deadline_days, \
          interest_rate, updated_at, actor) \
@@ -129,10 +134,10 @@ pub async fn set_reimbursement_market_in_tenant(
     .bind(cfg.deadline_days)
     .bind(cfg.interest_rate)
     .bind(actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     audit(
-        pool,
+        &mut *tx,
         actor,
         "reimbursement_market_set",
         "reimbursement_market",
@@ -146,6 +151,7 @@ pub async fn set_reimbursement_market_in_tenant(
         }),
     )
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -666,7 +672,7 @@ pub async fn overdue_claims(pool: &PgPool, as_of: NaiveDate) -> Result<Vec<Claim
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM reimbursement_claims \
          WHERE status IN ('filed', 'decided_upheld') AND deadline < $1 \
-         ORDER BY deadline, id",
+         ORDER BY deadline, id LIMIT 500",
     )
     .bind(as_of)
     .fetch_all(pool)

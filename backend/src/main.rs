@@ -22,9 +22,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "0.0.0.0:3000".into())
         .parse()?;
 
+    // R5: fail closed — a non-loopback listener without a signing secret
+    // would accept spoofed principals and tenants.
+    let auth_secret = env::var("AUTH_HMAC_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.into_bytes());
+    if let Err(msg) = corebank_backend::api::auth::require_secure_listen_or_secret(
+        listen_addr,
+        auth_secret.as_deref(),
+    ) {
+        return Err(msg.into());
+    }
+
     let db_cfg = DatabaseConfig::from_env()?;
     let pool = db::connect_with_config(&database_url, db_cfg).await?;
-    if env::var("RUN_MIGRATIONS").as_deref() != Ok("false") {
+    if db::run_migrations_enabled() {
         db::apply_schema_pool(&pool).await?;
     }
 

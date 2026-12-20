@@ -1,11 +1,12 @@
 //! Acceptance-test harness.
 //!
 //! Every test gets its own isolated Postgres schema on the shared ledger
-//! database (localemu RDS), applies `backend/schema.sql` to it, and drops
-//! the schema afterwards. Tests never see each other's data and can run
-//! in parallel.
+//! database (the `make up` postgres:16 on port 5432), applies the
+//! versioned migrations (`backend/migrations/`) to it, and drops the
+//! schema afterwards. Tests never see each other's data and can run in
+//! parallel.
 //!
-//! Set `DATABASE_URL` to override the default (localemu RDS endpoint).
+//! Set `DATABASE_URL` to override the default.
 
 #![allow(dead_code)]
 
@@ -24,7 +25,7 @@ use corebank_backend::service::deposits::{self, DepositRequest};
 
 static SCHEMA_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const DEFAULT_DATABASE_URL: &str = "postgres://corebank:corebank_dev@localhost:33449/corebank";
+pub const DEFAULT_DATABASE_URL: &str = "postgres://corebank:corebank_dev@localhost:5432/corebank";
 
 /// Append `-c search_path=<schema>` to a PostgreSQL connection URL,
 /// preserving any existing query parameters (e.g. `?sslmode=prefer`) and

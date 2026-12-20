@@ -23,7 +23,7 @@ pub async fn list_batches(pool: &PgPool, tenant: &str) -> Result<Vec<BatchView>>
     let rows = sqlx::query(
         "SELECT id, tenant, source_name, cutover_date, mapping_version, status, \
          actor, created_at, committed_at \
-         FROM migration_batches WHERE tenant = $1 ORDER BY created_at, id",
+         FROM migration_batches WHERE tenant = $1 ORDER BY created_at, id LIMIT 500",
     )
     .bind(tenant)
     .fetch_all(pool)
@@ -74,7 +74,7 @@ pub async fn migration_history_for(pool: &PgPool, account_id: Uuid) -> Result<Ve
                        WHERE o.batch_id = h.batch_id \
                          AND o.source_account_id = h.source_account_id \
                          AND o.account_id = $1) \
-         ORDER BY h.value_date, h.id",
+         ORDER BY h.value_date, h.id LIMIT 1000",
     )
     .bind(account_id)
     .fetch_all(pool)
@@ -116,7 +116,7 @@ pub async fn documents_for(pool: &PgPool, account_id: Uuid) -> Result<Vec<Docume
                        WHERE o.batch_id = d.batch_id \
                          AND o.source_account_id = d.source_account_id \
                          AND o.account_id = $1) \
-         ORDER BY d.issued_on NULLS LAST, d.title",
+         ORDER BY d.issued_on NULLS LAST, d.title LIMIT 500",
     )
     .bind(account_id)
     .fetch_all(pool)

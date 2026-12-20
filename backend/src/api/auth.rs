@@ -1,4 +1,4 @@
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -61,37 +61,11 @@ impl FromRequestParts<AppState> for AuthContext {
             })
             .unwrap_or(false);
 
-        if let Some(secret) = &state.auth_hmac_secret {
-            let ts_str = parts
-                .headers
-                .get("x-auth-timestamp")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .ok_or_else(|| ApiError::unauthorized("missing x-auth-timestamp header"))?;
-            let ts: i64 = ts_str
-                .parse()
-                .map_err(|_| ApiError::unauthorized("invalid x-auth-timestamp"))?;
-            let now = Utc::now().timestamp();
-            if (now - ts).abs() > 300 {
-                return Err(ApiError::unauthorized("expired x-auth-timestamp"));
-            }
-
-            let sig_hex = parts
-                .headers
-                .get("x-auth-signature")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .ok_or_else(|| ApiError::unauthorized("missing x-auth-signature header"))?;
-            let sig_bytes = decode_hex(sig_hex)
-                .ok_or_else(|| ApiError::unauthorized("malformed x-auth-signature"))?;
-
-            let mut mac = HmacSha256::new_from_slice(secret)
-                .map_err(|_| ApiError::unauthorized("invalid server hmac configuration"))?;
-            mac.update(format!("{principal}|{tenant_key}|{step_up}|{ts}").as_bytes());
-            mac.verify_slice(&sig_bytes)
-                .map_err(|_| ApiError::unauthorized("invalid x-auth-signature"))?;
-        }
-
+        // R5: signature verification is request-bound and runs in the
+        // middleware `verify_signed_request` (it needs the body). Here we
+        // only extract the authenticated context. When no secret is
+        // configured the middleware refuses non-loopback deployments.
+        let _ = state;
         Ok(Self {
             principal,
             tenant_key,
@@ -111,7 +85,8 @@ impl AuthContext {
     }
 }
 
-/// Compute hex HMAC-SHA256 signature for gateway/test callers.
+/// Compute hex HMAC-SHA256 signature for gateway/test callers (legacy form,
+/// not request-bound — kept for existing tests).
 pub fn compute_auth_signature(
     secret: &[u8],
     principal: &str,
@@ -119,11 +94,53 @@ pub fn compute_auth_signature(
     step_up: bool,
     timestamp: i64,
 ) -> String {
+    hmac_hex(
+        secret,
+        format!("{principal}|{tenant_key}|{step_up}|{timestamp}").as_bytes(),
+    )
+}
+
+/// R5: request-bound signature — binds the signed payload to the HTTP method,
+/// path and a SHA-256 of the body, so a captured signature cannot be replayed
+/// against another endpoint or with a doctored body.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_auth_signature_for(
+    secret: &[u8],
+    principal: &str,
+    tenant_key: &str,
+    step_up: bool,
+    timestamp: i64,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> String {
+    let body_hash = sha256_hex(body);
+    hmac_hex(
+        secret,
+        format!("{principal}|{tenant_key}|{step_up}|{timestamp}|{method}|{path}|{body_hash}")
+            .as_bytes(),
+    )
+}
+
+fn hmac_hex(secret: &[u8], payload: &[u8]) -> String {
+    use sha2::Digest;
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key size");
-    mac.update(format!("{principal}|{tenant_key}|{step_up}|{timestamp}").as_bytes());
+    mac.update(payload);
     let bytes = mac.finalize().into_bytes();
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    let _ = <Sha256 as Digest>::digest(b"");
+    out
+}
+
+fn sha256_hex(body: &[u8]) -> String {
+    use sha2::Digest;
+    let d = Sha256::digest(body);
+    let mut out = String::with_capacity(d.len() * 2);
+    for b in d {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
@@ -154,4 +171,175 @@ pub async fn verify_account_tenant(
         )));
     }
     Ok(())
+}
+
+/// R5: request-bound HMAC verification middleware.
+///
+/// Runs after routing so `req.uri().path()` is the matched path. Reads the
+/// body, verifies `x-auth-signature` over
+/// `principal|tenant|step_up|ts|METHOD|path|sha256(body)` when a secret is
+/// configured, and re-injects the body unchanged for the handler.
+pub async fn verify_signed_request(
+    State(state): State<crate::api::routes::AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // Observability and health endpoints are unauthenticated: they are
+    // served on the internal listener and must stay scrapeable without
+    // credentials. Every /v1 route is authenticated.
+    if !request.uri().path().starts_with("/v1") {
+        return next.run(request).await;
+    }
+    let Some(secret) = state.auth_hmac_secret.clone() else {
+        return next.run(request).await;
+    };
+    let (parts, body) = request.into_parts();
+    let principal = match parts
+        .headers
+        .get("x-principal")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(v) => v.trim().to_string(),
+        None => {
+            return ApiError::unauthorized("missing or empty x-principal header").into_response();
+        }
+    };
+    let tenant_key = match parts
+        .headers
+        .get("x-tenant-key")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(v) => v.trim().to_string(),
+        None => {
+            return ApiError::unauthorized("missing or empty x-tenant-key header").into_response();
+        }
+    };
+    let step_up = parts
+        .headers
+        .get("x-step-up")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "verified" | "1"
+            )
+        })
+        .unwrap_or(false);
+    let ts_str = match parts
+        .headers
+        .get("x-auth-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        Some(v) => v.to_string(),
+        None => return ApiError::unauthorized("missing x-auth-timestamp header").into_response(),
+    };
+    let ts: i64 = match ts_str.parse() {
+        Ok(v) => v,
+        Err(_) => return ApiError::unauthorized("invalid x-auth-timestamp").into_response(),
+    };
+    let now = Utc::now().timestamp();
+    if (now - ts).abs() > 300 {
+        return ApiError::unauthorized("expired x-auth-timestamp").into_response();
+    }
+    let sig_hex = match parts
+        .headers
+        .get("x-auth-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        Some(v) => v.to_string(),
+        None => return ApiError::unauthorized("missing x-auth-signature header").into_response(),
+    };
+    let sig_bytes = match decode_hex(&sig_hex) {
+        Some(b) => b,
+        None => return ApiError::unauthorized("malformed x-auth-signature").into_response(),
+    };
+    let body_bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return ApiError::unauthorized("unreadable request body").into_response(),
+    };
+    let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key size");
+    mac.update(
+        format!(
+            "{principal}|{tenant_key}|{step_up}|{ts}|{}|{}|{}",
+            parts.method.as_str(),
+            parts.uri.path(),
+            sha256_hex(&body_bytes)
+        )
+        .as_bytes(),
+    );
+    if mac.verify_slice(&sig_bytes).is_err() {
+        return ApiError::unauthorized("invalid x-auth-signature").into_response();
+    }
+    let rebuilt = axum::http::Request::from_parts(parts, axum::body::Body::from(body_bytes));
+    next.run(rebuilt).await
+}
+
+// keep unused imports honest
+use axum::response::IntoResponse as _;
+
+/// R5: fail-closed startup guard. Returns an error when the API would listen
+/// on a non-loopback address without an HMAC secret — spoofing any principal
+/// and tenant would otherwise be one header away.
+pub fn require_secure_listen_or_secret(
+    listen_addr: std::net::SocketAddr,
+    auth_secret: Option<&[u8]>,
+) -> Result<(), String> {
+    let is_loopback = listen_addr.ip().is_loopback();
+    if !is_loopback && auth_secret.map(|s| s.is_empty()).unwrap_or(true) {
+        return Err(format!(
+            "refusing to listen on {listen_addr} without AUTH_HMAC_SECRET: \
+             any caller could spoof x-principal/x-tenant-key. Set AUTH_HMAC_SECRET, \
+             or bind to a loopback address for local development."
+        ));
+    }
+    Ok(())
+}
+
+/// R11: client-supplied idempotency key from the `Idempotency-Key` header.
+/// Empty/whitespace values are a 400. Handlers fall back to the body field
+/// when the header is absent.
+#[derive(Debug, Clone)]
+pub struct IdempotencyKey(pub String);
+
+impl FromRequestParts<AppState> for IdempotencyKey {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(raw) = parts
+            .headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        else {
+            return Ok(Self(String::new()));
+        };
+        if raw.is_empty() {
+            return Err(ApiError::bad_request(
+                "Idempotency-Key header must not be empty",
+            ));
+        }
+        Ok(Self(raw.to_string()))
+    }
+}
+
+/// Resolve the effective idempotency key: header wins, body is the fallback.
+/// An empty header is already rejected by the extractor.
+pub fn resolve_idempotency_key(
+    header: &IdempotencyKey,
+    body: Option<String>,
+) -> Result<String, ApiError> {
+    if !header.0.is_empty() {
+        return Ok(header.0.clone());
+    }
+    match body.filter(|s| !s.trim().is_empty()) {
+        Some(k) => Ok(k),
+        None => Err(ApiError::bad_request(
+            "an idempotency key is required (Idempotency-Key header or body field)",
+        )),
+    }
 }

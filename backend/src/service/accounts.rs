@@ -274,15 +274,18 @@ pub(crate) async fn open_account_as(
     }
 
     // 8. Opening is a state change affecting entitlement: permanently
-    //    recorded with who/what/when (FR-901).
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, 'account_opened', 'account', $2, $3)",
+    //    recorded with who/what/when (FR-901; R3: first-class columns).
+    crate::service::audit::record(
+        &mut *exec,
+        &req.actor,
+        "account_opened",
+        "account",
+        &account_id.to_string(),
+        Some(account_id),
+        Some(tenant_key),
+        terms_snapshot.clone(),
+        None,
     )
-    .bind(&req.actor)
-    .bind(account_id.to_string())
-    .bind(&terms_snapshot)
-    .execute(&mut *exec)
     .await?;
 
     let account = Account {

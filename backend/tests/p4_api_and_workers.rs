@@ -6,7 +6,7 @@ use std::pin::Pin;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use chrono::NaiveDate;
-use corebank_backend::api::auth::compute_auth_signature;
+use corebank_backend::api::auth::compute_auth_signature_for;
 use corebank_backend::api::{self, ApiConfig};
 use corebank_backend::db;
 use corebank_backend::error::Result;
@@ -308,9 +308,19 @@ async fn hmac_auth_metrics_expanded_routes_and_outbox_movement_id_work() {
         .unwrap();
     assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Signed request -> 201
+    // 2. Signed request (R5: request-bound signature over method+path+body) -> 201
     let ts = chrono::Utc::now().timestamp();
-    let sig = compute_auth_signature(&secret, "ops", "platform", false, ts);
+    let body_text = json!({ "tenant_key": "hmac-t", "name": "HMAC Bank" }).to_string();
+    let sig = compute_auth_signature_for(
+        &secret,
+        "ops",
+        "platform",
+        false,
+        ts,
+        "POST",
+        "/v1/tenants",
+        body_text.as_bytes(),
+    );
     let signed = app
         .clone()
         .oneshot(
@@ -322,9 +332,7 @@ async fn hmac_auth_metrics_expanded_routes_and_outbox_movement_id_work() {
                 .header("x-tenant-key", "platform")
                 .header("x-auth-timestamp", ts.to_string())
                 .header("x-auth-signature", sig)
-                .body(Body::from(
-                    json!({ "tenant_key": "hmac-t", "name": "HMAC Bank" }).to_string(),
-                ))
+                .body(Body::from(body_text))
                 .unwrap(),
         )
         .await
@@ -366,21 +374,30 @@ async fn hmac_auth_metrics_expanded_routes_and_outbox_movement_id_work() {
     assert_eq!(div.movements_without_events, 0);
     assert_eq!(div.events_without_movements, 0);
 
-    let freeze_sig = compute_auth_signature(&secret, "compliance", "platform", false, ts);
+    let freeze_body =
+        json!({ "reason": "aml review", "scope": "full", "duration_hours": 24 }).to_string();
+    let freeze_uri = format!("/v1/accounts/{acct}/freeze");
+    let freeze_sig = compute_auth_signature_for(
+        &secret,
+        "compliance",
+        "platform",
+        false,
+        ts,
+        "POST",
+        &freeze_uri,
+        freeze_body.as_bytes(),
+    );
     let freeze_res = app
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/v1/accounts/{acct}/freeze"))
+                .uri(freeze_uri)
                 .header("content-type", "application/json")
                 .header("x-principal", "compliance")
                 .header("x-tenant-key", "platform")
                 .header("x-auth-timestamp", ts.to_string())
                 .header("x-auth-signature", freeze_sig)
-                .body(Body::from(
-                    json!({ "reason": "aml review", "scope": "full", "duration_hours": 24 })
-                        .to_string(),
-                ))
+                .body(Body::from(freeze_body))
                 .unwrap(),
         )
         .await

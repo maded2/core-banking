@@ -347,6 +347,17 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
 
     let mut tx = pool.begin().await?;
 
+    // WS / R1: serialize concurrent commands sharing one idempotency key
+    // before any state is read or written. The loser re-checks the stored
+    // outcome inside the transaction and replays it instead of racing to
+    // a unique-key 23505 at commit.
+    tenancy::lock_idempotency_key(&mut *tx, &tenant, &req.idempotency_key).await?;
+    if let Some(stored) = tenancy::operation_result(&mut *tx, &tenant, &req.idempotency_key).await?
+    {
+        tx.rollback().await?;
+        return parse_submission(&stored);
+    }
+
     // Global lock order:
     // 1) accounts FOR SHARE (lifecycle + operating instructions re-check)
     let acct_row =
@@ -500,22 +511,25 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .await?;
 
     // FR-901: who submitted, what, when — with the disclosed price.
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, 'payment_submitted', 'payment', $2, $3)",
+    crate::service::audit::record(
+        &mut *tx,
+        &req.actor,
+        "payment_submitted",
+        "payment",
+        &payment_id.to_string(),
+        Some(req.account_id),
+        Some(&tenant),
+        serde_json::json!({
+            "currency": req.currency,
+            "amount": req.amount.to_string(),
+            "fee_total": fees.to_string(),
+            "beneficiary_id": req.beneficiary_id.to_string(),
+            "effective_cut_off": cut_off.to_rfc3339(),
+            "expected_value_date": expected_value_date.to_string(),
+            "instant": instant,
+        }),
+        None,
     )
-    .bind(&req.actor)
-    .bind(payment_id.to_string())
-    .bind(serde_json::json!({
-        "currency": req.currency,
-        "amount": req.amount.to_string(),
-        "fee_total": fees.to_string(),
-        "beneficiary_id": req.beneficiary_id.to_string(),
-        "effective_cut_off": cut_off.to_rfc3339(),
-        "expected_value_date": expected_value_date.to_string(),
-        "instant": instant,
-    }))
-    .execute(&mut *tx)
     .await?;
 
     // FR-805 / FR-304: each fired control records its own hold — reason,

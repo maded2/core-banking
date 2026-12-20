@@ -67,6 +67,83 @@ pub struct ConversionResult {
     pub duplicated: bool,
 }
 
+/// R10: set (or update) a tenant's FX pricing bounds, audited, in one tx.
+pub async fn set_fx_pricing_policy(
+    pool: &PgPool,
+    tenant_key: &str,
+    min_spread: Decimal,
+    max_ttl_seconds: i64,
+    actor: &str,
+) -> Result<()> {
+    if min_spread < Decimal::ZERO {
+        return Err(Error::validation("min_spread must not be negative (R10)"));
+    }
+    if max_ttl_seconds <= 0 {
+        return Err(Error::validation("max_ttl_seconds must be positive (R10)"));
+    }
+    let mut tx = pool.begin().await?;
+    tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
+    sqlx::query(
+        "INSERT INTO fx_pricing_policies (tenant_key, min_spread, max_ttl_seconds, actor, updated_at) \
+         VALUES ($1, $2, $3, $4, now()) \
+         ON CONFLICT (tenant_key) DO UPDATE \
+         SET min_spread = $2, max_ttl_seconds = $3, actor = $4, updated_at = now()",
+    )
+    .bind(tenant_key)
+    .bind(min_spread)
+    .bind(max_ttl_seconds)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
+    crate::service::audit::record(
+        &mut *tx,
+        actor,
+        "fx_pricing_policy_set",
+        "fx_pricing_policy",
+        tenant_key,
+        None,
+        Some(tenant_key),
+        serde_json::json!({
+            "min_spread": min_spread.to_string(),
+            "max_ttl_seconds": max_ttl_seconds,
+        }),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// R10: apply the tenant's FX pricing bounds when a policy row exists.
+/// No row → legacy behaviour (caller-supplied spread/ttl are honoured).
+async fn enforce_fx_policy(
+    pool: &PgPool,
+    tenant_key: &str,
+    spread: Decimal,
+    ttl_seconds: i64,
+) -> Result<()> {
+    let row: Option<(Decimal, i64)> = sqlx::query_as(
+        "SELECT min_spread, max_ttl_seconds FROM fx_pricing_policies WHERE tenant_key = $1",
+    )
+    .bind(tenant_key)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((min_spread, max_ttl)) = row {
+        if spread < min_spread {
+            return Err(Error::refused(format!(
+                "the requested conversion spread {spread} is below the tenant minimum {min_spread} — \
+                 a quote cannot be priced below the configured margin"
+            )));
+        }
+        if ttl_seconds > max_ttl {
+            return Err(Error::refused(format!(
+                "the requested quote validity {ttl_seconds}s exceeds the tenant maximum {max_ttl}s"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Quote a conversion: disclose everything (FR-205), commit nothing.
 /// Refusals distinguish "not convertible" from "insufficient funds"
 /// (FR-217) — different reasons, never one generic error.
@@ -82,6 +159,7 @@ pub async fn quote_conversion(pool: &PgPool, req: QuoteRequest) -> Result<Quote>
         return Err(Error::validation("conversion spread cannot be negative"));
     }
     let tenant = tenancy::require_active_account_tenant(pool, req.account_id).await?;
+    enforce_fx_policy(pool, &tenant, req.spread, req.ttl_seconds).await?;
     // FR-217: "not convertible" — no rate exists for this pair.
     let rate = sqlx::query_scalar::<_, Decimal>(
         "SELECT rate FROM fx_rates WHERE tenant_key = $1 AND from_ccy = $2 AND to_ccy = $3",
@@ -163,6 +241,33 @@ pub async fn quote_conversion(pool: &PgPool, req: QuoteRequest) -> Result<Quote>
     })
 }
 
+/// Parse a stored conversion outcome into the public result. Used by both
+/// the fast replay check and the in-transaction replay after the idempotency
+/// lock (WS / R1).
+fn parse_stored_conversion(stored: &serde_json::Value) -> Result<ConversionResult> {
+    let malformed =
+        |field: &str| Error::validation(format!("stored conversion result is malformed: {field}"));
+    let parse_uuid = |field: &str| {
+        stored[field]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| malformed(field))
+    };
+    let parse_amount = |field: &str| {
+        stored[field]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| malformed(field))
+    };
+    Ok(ConversionResult {
+        debit_movement_id: parse_uuid("debit_movement_id")?,
+        credit_movement_id: parse_uuid("credit_movement_id")?,
+        amount_from: parse_amount("amount_from")?,
+        amount_to: parse_amount("amount_to")?,
+        duplicated: true,
+    })
+}
+
 /// Execute a quote. FR-207: an expired quote is refused with a disclosed
 /// reason and moves nothing. FR-205: the money moves exactly as disclosed.
 #[tracing::instrument(skip(pool, req), fields(quote_id = %req.quote_id, idempotency_key = %req.idempotency_key))]
@@ -194,28 +299,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     // the quote is executed once; the replay never re-claims it.
     let tenant = tenancy::require_active_account_tenant(pool, account_id).await?;
     if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await? {
-        let malformed = |field: &str| {
-            Error::validation(format!("stored conversion result is malformed: {field}"))
-        };
-        let parse_uuid = |field: &str| {
-            stored[field]
-                .as_str()
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .ok_or_else(|| malformed(field))
-        };
-        let parse_amount = |field: &str| {
-            stored[field]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| malformed(field))
-        };
-        return Ok(ConversionResult {
-            debit_movement_id: parse_uuid("debit_movement_id")?,
-            credit_movement_id: parse_uuid("credit_movement_id")?,
-            amount_from: parse_amount("amount_from")?,
-            amount_to: parse_amount("amount_to")?,
-            duplicated: true,
-        });
+        return parse_stored_conversion(&stored);
     }
 
     if status != "open" {
@@ -304,6 +388,17 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     let credit_id = Uuid::now_v7();
 
     let mut tx = pool.begin().await?;
+
+    // WS / R1: serialize concurrent executions sharing one idempotency key
+    // before claiming the quote. The loser replays the stored outcome
+    // instead of failing on an already-executed quote.
+    tenancy::lock_idempotency_key(&mut *tx, &tenant, &req.idempotency_key).await?;
+    if let Some(stored) = tenancy::operation_result(&mut *tx, &tenant, &req.idempotency_key).await?
+    {
+        let parsed = parse_stored_conversion(&stored);
+        tx.rollback().await?;
+        return parsed;
+    }
 
     // WS 2.3: atomic quote claim — only one executor can flip 'open' to
     // 'executed'; a concurrent loser sees zero rows and is refused without
@@ -445,18 +540,21 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .await?;
 
     // FR-901: who converted, what, when.
-    sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, 'conversion_executed', 'movement', $2, $3)",
+    crate::service::audit::record(
+        &mut *tx,
+        &req.actor,
+        "conversion_executed",
+        "movement",
+        &debit_id.to_string(),
+        Some(account_id),
+        Some(&tenant),
+        serde_json::json!({
+            "quote_id": req.quote_id.to_string(),
+            "from": {"currency": from_currency.code(), "amount": amount_from.to_string()},
+            "to": {"currency": to_currency.code(), "amount": amount_to.to_string()},
+        }),
+        None,
     )
-    .bind(&req.actor)
-    .bind(debit_id.to_string())
-    .bind(serde_json::json!({
-        "quote_id": req.quote_id.to_string(),
-        "from": {"currency": from_currency.code(), "amount": amount_from.to_string()},
-        "to": {"currency": to_currency.code(), "amount": amount_to.to_string()},
-    }))
-    .execute(&mut *tx)
     .await?;
 
     // FR-411 / TR-14: record the outcome against the tenant-scoped
