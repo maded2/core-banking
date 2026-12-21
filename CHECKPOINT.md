@@ -13,7 +13,7 @@ remediation (WS 2.1–2.6), and Phases 1–4 production-readiness remediation
 `0001..0005`, tracing, `axum` `/v1` HTTP API with RFC 9457, `/metrics`,
 optional HMAC & step-up auth, Pulsar outbox relay, advisory-locked periodic
 workers, standalone `postgres:16` Compose, and CI).
-Suite: **412 tests** (77 suites), `cargo fmt --check` clean, clippy 0 warnings.
+Suite: **413 tests** (78 suites), `cargo fmt --check` clean, clippy 0 warnings.
 The open questions below remain open — none blocks delivery.
 
 **R1–R13 remediation series (ATDD, RED→GREEN→REFACTOR):** completed after the

@@ -306,6 +306,16 @@ pub async fn check_transfer_outflow(
 /// Evaluate the attempt against every limit layer in force for the
 /// customer on this day: per-transaction caps, then the customer-aggregated
 /// daily outflow across accounts and channels, on the defined basis.
+///
+/// T7 — effective-date collision rule: config tables are append-only and
+/// effective-dated, so two rows can share the same
+/// `(customer, scope, effective_from)`. The lookup below resolves that with
+/// `DISTINCT ON (scope) … ORDER BY effective_from DESC, id DESC` — i.e.
+/// **last-write-wins**: the most recently inserted row prevails. This is
+/// deliberate, not an accident: in an append-only model a same-day correction
+/// inserts a new row with the same `effective_from` to supersede the prior
+/// one, so refusing same-day writes would break corrections. The rule is
+/// pinned by `tests/r_effective_date_rule.rs`.
 pub async fn check_outflow(
     pool: &PgPool,
     customer_id: Uuid,
@@ -315,7 +325,8 @@ pub async fn check_outflow(
     tenant_key: &str,
 ) -> Result<()> {
     // The limits in force — the latest effective row per scope, within
-    // the account's tenant (FR-1008).
+    // the account's tenant (FR-1008). Ties on effective_from resolve
+    // last-write-wins via `id DESC` (see the doc comment above).
     let limits = sqlx::query(
         "SELECT DISTINCT ON (scope) scope, reference_currency, limit_amount \
          FROM customer_limits \
