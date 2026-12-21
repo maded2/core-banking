@@ -93,3 +93,43 @@ async fn trail_returns_column_populated_rows_without_detail_account_id() {
         "trail must find rows via the account_id column alone"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T1 — the backfill trigger populates account_id/tenant_key for account-scoped
+// audit rows written by services that still use a raw INSERT (no explicit
+// columns). Freeze writes entity_type='account' / entity_id=<account>.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn freeze_audit_row_is_backfilled_with_account_and_tenant() {
+    let db = TestDb::new().await;
+    db.seed_product("CURRENT", &["GBP"], false).await;
+    let acct = db.open_account("CURRENT").await;
+
+    corebank_backend::service::fraud::freeze_account(
+        &db.pool,
+        corebank_backend::service::fraud::FreezeRequest {
+            account_id: acct,
+            reason: "suspicious activity".into(),
+            scope: "full".into(),
+            duration_hours: 24,
+            actor: "compliance".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (with_cols, total): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE account_id = $1 AND tenant_key IS NOT NULL), count(*) \
+         FROM audit_log WHERE action = 'account_frozen'",
+    )
+    .bind(acct)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(total, 1, "the freeze wrote one audit row");
+    assert_eq!(
+        with_cols, total,
+        "T1: the backfill trigger must populate account_id and tenant_key \
+         on account-scoped audit rows"
+    );
+}

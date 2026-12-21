@@ -8,6 +8,11 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 
 use crate::error::{Error, Result};
 
+/// The canonical migration set. `sqlx::migrate!` reads `./migrations` at
+/// compile time, but Cargo does not track that directory for incremental
+/// builds — after adding a migration *file* without touching crate source,
+/// the macro can keep the previously-embedded set until the library is
+/// recompiled (e.g. `touch src/db.rs`). Clean/CI builds are unaffected.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// Runtime pool and TLS configuration for the ledger database (WS 4.1).
