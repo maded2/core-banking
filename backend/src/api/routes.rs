@@ -54,15 +54,10 @@ pub struct ApiConfig {
     pub auth_hmac_secret: Option<Vec<u8>>,
 }
 
-impl ApiConfig {
-    pub fn from_env() -> Self {
-        let auth_hmac_secret = std::env::var("AUTH_HMAC_SECRET")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.into_bytes());
-        Self { auth_hmac_secret }
-    }
-}
+// T4: `ApiConfig::from_env` was removed — the HMAC secret is read from the
+// environment exactly once, at startup (`main.rs`), and passed explicitly.
+// Construct `ApiConfig { auth_hmac_secret }` directly; there is no second
+// env-read path to drift out of sync.
 
 #[derive(Default)]
 pub struct ApiMetrics {

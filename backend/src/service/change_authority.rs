@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::money::Currency;
+use crate::service::interest;
 use crate::service::limits;
 use crate::service::tenancy;
 
@@ -348,7 +349,8 @@ async fn apply_change(
     match change_class {
         "interest_terms" => {
             let product_code = payload_str(payload, "product_code")?;
-            let currency = payload_str(payload, "currency")?;
+            let currency = Currency::parse(&payload_str(payload, "currency")?)
+                .map_err(|_| Error::validation("stored currency is malformed (FR-1112)"))?;
             let annual_rate = Decimal::from_str_exact(&payload_str(payload, "annual_rate")?)
                 .map_err(|_| Error::validation("stored rate is malformed (FR-1112)"))?;
             let effective_from =
@@ -362,20 +364,17 @@ async fn apply_change(
                 Ok(None) => None,
                 Err(e) => return Err(e),
             };
-            sqlx::query(
-                "INSERT INTO interest_terms (id, tenant_key, product_code, currency, \
-                 annual_rate, day_count_basis, effective_from, effective_to) \
-                 VALUES ($1, $2, $3, $4, $5, 'act_365_fixed', $6, $7)",
-            )
-            .bind(Uuid::now_v7())
-            .bind(tenant_key)
-            .bind(&product_code)
-            .bind(&currency)
-            .bind(annual_rate)
-            .bind(effective_from)
-            .bind(effective_to)
-            .execute(&mut *tx)
-            .await?;
+            // T3: the insert lives in `interest::insert_terms_tx` — shared with
+            // any future direct setter so one rule set applies everywhere.
+            let req = interest::TermsRequest {
+                tenant_key: tenant_key.to_string(),
+                product_code,
+                currency,
+                annual_rate,
+                effective_from,
+                effective_to,
+            };
+            interest::insert_terms_tx(tx, &req).await?;
         }
         "customer_limit" => {
             let scope = match payload_str(payload, "scope")?.as_str() {
@@ -398,16 +397,9 @@ async fn apply_change(
                 Ok(None) => None,
                 Err(e) => return Err(e),
             };
-            if limit_amount <= Decimal::ZERO {
-                return Err(Error::validation("limit amount must be positive"));
-            }
-            if let Some(to) = effective_to
-                && to < effective_from
-            {
-                return Err(Error::validation(
-                    "effective_to must not precede effective_from",
-                ));
-            }
+            // T3: all validation (amount, date order, tenant, customer
+            // ownership) lives in `set_limit_validated` — the governance path
+            // and the direct setter share one rule set.
             let req = limits::SetLimitRequest {
                 tenant_key: tenant_key.to_string(),
                 customer_id,
@@ -418,7 +410,7 @@ async fn apply_change(
                 effective_to,
                 actor: actor.to_string(),
             };
-            limits::insert_limit_tx(tx, &req).await?;
+            limits::set_limit_validated(tx, &req).await?;
         }
         "disclosure" => {
             let product_code = payload_opt_str(payload, "product_code")?;
@@ -437,26 +429,9 @@ async fn apply_change(
                 Ok(None) => None,
                 Err(e) => return Err(e),
             };
-            if doc_type.trim().is_empty() {
-                return Err(Error::validation(
-                    "a disclosure names its document type (FR-1009)",
-                ));
-            }
-            if text.trim().is_empty() {
-                return Err(Error::validation("a disclosure carries its text (FR-1009)"));
-            }
-            if version <= 0 {
-                return Err(Error::validation(
-                    "a disclosure version is positive (FR-1009)",
-                ));
-            }
-            if let Some(to) = effective_to
-                && to < effective_from
-            {
-                return Err(Error::validation(
-                    "effective_to must not precede effective_from",
-                ));
-            }
+            // T3: all validation (doc type, text, version, date order, tenant,
+            // product existence) lives in `set_disclosure_validated` — the
+            // governance path and the direct setter share one rule set.
             let req = tenancy::SetDisclosureRequest {
                 tenant_key: tenant_key.to_string(),
                 product_code,
@@ -468,7 +443,7 @@ async fn apply_change(
                 effective_to,
                 actor: actor.to_string(),
             };
-            tenancy::insert_disclosure_tx(tx, &req).await?;
+            tenancy::set_disclosure_validated(tx, &req).await?;
         }
         other => {
             return Err(Error::validation(format!(

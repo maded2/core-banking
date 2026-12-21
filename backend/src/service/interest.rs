@@ -24,6 +24,42 @@ use crate::money::Currency;
 use crate::service::balance;
 use crate::service::outbox;
 
+/// T3: the interest-terms write, shared by the governance path
+/// (`change_authority::apply_change`) and any future direct setter, so one
+/// rule set applies wherever terms are configured. The submit-time
+/// `validate_payload` already enforces currency, rate, date order and
+/// product-existence; this helper is the single insert.
+#[derive(Debug)]
+pub struct TermsRequest {
+    pub tenant_key: String,
+    pub product_code: String,
+    pub currency: Currency,
+    pub annual_rate: Decimal,
+    pub effective_from: NaiveDate,
+    pub effective_to: Option<NaiveDate>,
+}
+
+pub(crate) async fn insert_terms_tx(
+    tx: &mut sqlx::postgres::PgConnection,
+    req: &TermsRequest,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO interest_terms (id, tenant_key, product_code, currency, \
+         annual_rate, day_count_basis, effective_from, effective_to) \
+         VALUES ($1, $2, $3, $4, $5, 'act_365_fixed', $6, $7)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(&req.tenant_key)
+    .bind(&req.product_code)
+    .bind(req.currency.code())
+    .bind(req.annual_rate)
+    .bind(req.effective_from)
+    .bind(req.effective_to)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 pub struct AccrualRequest {
     pub account_id: Uuid,
     pub currency: Currency,

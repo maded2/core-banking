@@ -114,10 +114,15 @@ pub(crate) async fn insert_limit_tx(
     Ok(id)
 }
 
-pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
-    // R4: validate, write and audit in one transaction — a crash between the
-    // limit row and its audit record can no longer leave an un-audited change.
-    let mut tx = pool.begin().await?;
+/// T3: the validated limit write — every rule the direct setter enforces
+/// (tenant registered, positive amount, date order, customer not owned by
+/// another tenant) plus the row+audit insert. Shared by `set_limit` and
+/// `change_authority::apply_change` so governance-approved changes cannot
+/// bypass the rules.
+pub(crate) async fn set_limit_validated(
+    tx: &mut sqlx::postgres::PgConnection,
+    req: &SetLimitRequest,
+) -> Result<Uuid> {
     let tenant_exists: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
             .bind(&req.tenant_key)
@@ -172,7 +177,14 @@ pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
             req.customer_id
         )));
     }
-    let id = insert_limit_tx(&mut tx, &req).await?;
+    insert_limit_tx(&mut *tx, req).await
+}
+
+pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
+    // R4: validate, write and audit in one transaction — a crash between the
+    // limit row and its audit record can no longer leave an un-audited change.
+    let mut tx = pool.begin().await?;
+    let id = set_limit_validated(&mut tx, &req).await?;
     tx.commit().await?;
     Ok(id)
 }

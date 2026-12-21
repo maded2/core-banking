@@ -5,6 +5,13 @@ use serde::Serialize;
 
 use crate::error::Error;
 
+/// T6: classify a sqlx error as "database temporarily unavailable" (pool
+/// exhaustion or a connect/IO failure) versus an internal error. Unavailable
+/// errors are retryable and surface as 503; internal errors surface as 500.
+fn is_db_unavailable(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::PoolTimedOut | sqlx::Error::Io(_))
+}
+
 /// RFC 9457 Problem Details payload for HTTP API responses.
 #[derive(Debug, Serialize)]
 pub struct ProblemDetails {
@@ -95,12 +102,24 @@ impl IntoResponse for ApiError {
             ),
             ApiError::Domain(Error::Db(err)) => {
                 tracing::error!(error = %err, "database error in HTTP handler");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "https://corebank.local/problems/internal",
-                    "Internal server error",
-                    "an internal database error occurred".to_string(),
-                )
+                if is_db_unavailable(&err) {
+                    // T6: a pool timeout or connect/IO failure is transient and
+                    // retryable — surface 503, not a generic 500.
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "https://corebank.local/problems/service-unavailable",
+                        "Service unavailable",
+                        "the database is temporarily unavailable; please retry the request"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "https://corebank.local/problems/internal",
+                        "Internal server error",
+                        "an internal database error occurred".to_string(),
+                    )
+                }
             }
             ApiError::Domain(Error::Migration(err)) => {
                 tracing::error!(error = %err, "migration error in HTTP handler");

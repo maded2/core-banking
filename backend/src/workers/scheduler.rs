@@ -6,6 +6,18 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 
 /// S6: track last-run times for periodic jobs to implement per-job cadence.
+///
+/// T5: watermarks are **per-replica in-memory state** — each process keeps its
+/// own last-run times. That is safe because `run_periodic_jobs_once` holds the
+/// `corebank-periodic-worker` advisory lock for the whole pass, so only one
+/// replica executes jobs at a time. Consequences:
+///
+/// * A replica that misses a cadence window (e.g. it was not the lock holder)
+///   simply runs the job on its next pass after acquiring the lock.
+/// * A replica restart resets its watermarks, so a job may run once more than
+///   the cadence implies. This is harmless because every job is idempotent:
+///   schedules dedupe on `schedule_runs`, fees dedupe on the monthly key, and
+///   reconciliation is read-only.
 #[derive(Debug, Default)]
 pub struct JobWatermarks {
     last_run: HashMap<String, Instant>,
@@ -113,6 +125,12 @@ pub async fn run_periodic_jobs_once(
 }
 
 /// Run periodic jobs on `interval` until `shutdown` signals `true`.
+///
+/// T5: each replica owns a [`JobWatermarks`] (per-process last-run state); the
+/// advisory lock inside `run_periodic_jobs_once` serialises replicas, so the
+/// per-job cadence (fee sweep daily, reconciliation hourly) is enforced without
+/// cross-replica coordination. See [`JobWatermarks`] for the restart/miss
+/// semantics.
 pub async fn run_scheduler_loop(
     pool: PgPool,
     interval: Duration,

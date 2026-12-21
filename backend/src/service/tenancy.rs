@@ -347,7 +347,15 @@ pub(crate) async fn insert_disclosure_tx(
     Ok(id)
 }
 
-pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<Uuid> {
+/// T3: the validated disclosure write — every rule the direct setter enforces
+/// (doc type, text, version, date order, tenant registered, product offered
+/// by the tenant) plus the row+audit insert. Shared by `set_disclosure` and
+/// `change_authority::apply_change` so governance-approved changes cannot
+/// bypass the rules.
+pub(crate) async fn set_disclosure_validated(
+    tx: &mut sqlx::postgres::PgConnection,
+    req: &SetDisclosureRequest,
+) -> Result<Uuid> {
     if req.doc_type.trim().is_empty() {
         return Err(Error::validation(
             "a disclosure names its document type (FR-1009)",
@@ -368,7 +376,6 @@ pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<
             "effective_to must not precede effective_from",
         ));
     }
-    let mut tx = pool.begin().await?;
     let tenant_exists: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM tenants WHERE tenant_key = $1")
             .bind(&req.tenant_key)
@@ -399,7 +406,12 @@ pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<
             )));
         }
     }
-    let id = insert_disclosure_tx(&mut tx, &req).await?;
+    insert_disclosure_tx(&mut *tx, req).await
+}
+
+pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<Uuid> {
+    let mut tx = pool.begin().await?;
+    let id = set_disclosure_validated(&mut tx, &req).await?;
     tx.commit().await?;
     Ok(id)
 }
