@@ -182,11 +182,23 @@ pub(crate) async fn deposit_with_reference(
     .execute(&mut *tx)
     .await?;
 
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        movement_id,
+        req.account_id,
+        req.money.currency.code(),
+        req.money.amount,
+        "credit",
+        req.value_date,
+        req.booking_date,
+    )
+    .await?;
+
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, channel, counterparty, status, \
-         source_of_funds, reference, initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $6, $7, $8, 'received', $9, $10, $11)",
+         source_of_funds, reference, initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $6, $7, $8, 'received', $9, $10, $11, $12, $13)",
     )
     .bind(movement_id)
     .bind(req.account_id)
@@ -199,6 +211,8 @@ pub(crate) async fn deposit_with_reference(
     .bind(&req.source_of_funds)
     .bind(reference)
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 
@@ -541,11 +555,23 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
         return Err(Error::refused("this movement has already been reversed"));
     }
 
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        reversal_id,
+        original.account_id,
+        original.currency.code(),
+        req.amount.amount,
+        "debit",
+        req.value_date,
+        req.value_date,
+    )
+    .await?;
+
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, counterpart_movement_id, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'deposit-reversal', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'deposit-reversal', $6, $7, $8, $9, $10)",
     )
     .bind(reversal_id)
     .bind(original.account_id)
@@ -555,6 +581,8 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     .bind(&req.reason)
     .bind(original.id)
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

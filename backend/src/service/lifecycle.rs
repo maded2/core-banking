@@ -602,12 +602,23 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .execute(&mut *tx)
             .await?;
             let debit_id = Uuid::now_v7();
+            let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+                &mut *tx,
+                debit_id,
+                req.account_id,
+                &code,
+                residual,
+                "debit",
+                req.on_date,
+                req.on_date,
+            )
+            .await?;
             sqlx::query(
                 "INSERT INTO movements (id, account_id, currency, amount, direction, \
                  value_date, booking_date, status, channel, reason, reference, \
-                 counterpart_movement_id, initiated_by) \
+                 counterpart_movement_id, initiated_by, chain_seq, row_mac) \
                  VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'account-closure', \
-                         $6, $7, NULL, $8)",
+                         $6, $7, NULL, $8, $9, $10)",
             )
             .bind(debit_id)
             .bind(req.account_id)
@@ -617,6 +628,8 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .bind("account closure residual routed to suspense (FR-312)")
             .bind(format!("closure {}", req.account_id))
             .bind(&req.actor)
+            .bind(chain_seq)
+            .bind(row_mac)
             .execute(&mut *tx)
             .await?;
             // WS 2.6 (TR-08): the routed residual rides the stream —
@@ -665,12 +678,23 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             (debit_id, req.account_id, "debit", credit_id),
             (credit_id, receiving, "credit", debit_id),
         ] {
+            let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+                &mut *tx,
+                id,
+                account,
+                &code,
+                residual,
+                direction,
+                req.on_date,
+                req.on_date,
+            )
+            .await?;
             sqlx::query(
                 "INSERT INTO movements (id, account_id, currency, amount, direction, \
                  value_date, booking_date, status, channel, reason, reference, \
-                 counterpart_movement_id, initiated_by) \
+                 counterpart_movement_id, initiated_by, chain_seq, row_mac) \
                  VALUES ($1, $2, $3, $4, $5, $6, $6, 'cleared', 'account-closure', \
-                         $7, $8, $9, $10)",
+                         $7, $8, $9, $10, $11, $12)",
             )
             .bind(id)
             .bind(account)
@@ -682,6 +706,8 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .bind(format!("closure {}", req.account_id))
             .bind(counterpart)
             .bind(&req.actor)
+            .bind(chain_seq)
+            .bind(row_mac)
             .execute(&mut *tx)
             .await?;
             // WS 2.6 (TR-08): both payout legs ride the stream.

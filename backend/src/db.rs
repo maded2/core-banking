@@ -1,10 +1,13 @@
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::str::FromStr;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use sqlx::PgConnection;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
+use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
@@ -122,4 +125,192 @@ pub async fn apply_schema(conn: &mut PgConnection) -> Result<()> {
 pub async fn apply_schema_pool(pool: &PgPool) -> Result<()> {
     MIGRATOR.run(pool).await?;
     Ok(())
+}
+
+/// Deterministic FNV-1a 64-bit hash for consistent tenant-to-shard routing
+/// when no explicit `TENANT_SHARDS` override is configured.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Multi-shard PostgreSQL pool router keyed by `tenant_key` (`DR-20`, `TR-15`).
+///
+/// Each shard is an independent `PgPool` (which internally uses PostgreSQL
+/// declarative partitioning on high-volume tables). When only a single database
+/// is configured, `ShardRouter::single(pool)` wraps it as `"default"` so all
+/// callers and tests work uniformly.
+#[derive(Clone, Debug)]
+pub struct ShardRouter {
+    shards: BTreeMap<String, PgPool>,
+    shard_ids: Vec<String>,
+    default_shard: String,
+    tenant_overrides: BTreeMap<String, String>,
+    account_cache: Arc<RwLock<HashMap<Uuid, String>>>,
+}
+
+impl ShardRouter {
+    /// Wrap a single `PgPool` as a one-shard router (`"default"`).
+    pub fn single(pool: PgPool) -> Self {
+        let mut shards = BTreeMap::new();
+        shards.insert("default".to_string(), pool);
+        Self {
+            shards,
+            shard_ids: vec!["default".to_string()],
+            default_shard: "default".to_string(),
+            tenant_overrides: BTreeMap::new(),
+            account_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Construct a router from explicit shard pools and optional `tenant_key -> shard_id` overrides.
+    pub fn from_shards(
+        shards: BTreeMap<String, PgPool>,
+        default_shard: impl Into<String>,
+        tenant_overrides: BTreeMap<String, String>,
+    ) -> Result<Self> {
+        if shards.is_empty() {
+            return Err(Error::validation("ShardRouter requires at least one shard"));
+        }
+        let default_shard = default_shard.into();
+        if !shards.contains_key(&default_shard) {
+            return Err(Error::validation(format!(
+                "default shard '{default_shard}' is not present in shard map"
+            )));
+        }
+        for (tenant, shard_id) in &tenant_overrides {
+            if !shards.contains_key(shard_id) {
+                return Err(Error::validation(format!(
+                    "tenant '{tenant}' mapped to unknown shard '{shard_id}'"
+                )));
+            }
+        }
+        let shard_ids = shards.keys().cloned().collect();
+        Ok(Self {
+            shards,
+            shard_ids,
+            default_shard,
+            tenant_overrides,
+            account_cache: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    /// Build a `ShardRouter` from `SHARD_URLS` (JSON `{"shard_id": "postgres://..."}`)
+    /// and `TENANT_SHARDS` (JSON `{"tenant_key": "shard_id"}`), falling back to
+    /// `default_database_url` as `"default"` when `SHARD_URLS` is unset or empty.
+    pub async fn from_env(default_database_url: &str, cfg: DatabaseConfig) -> Result<Self> {
+        let shard_urls_raw = env::var("SHARD_URLS").ok().filter(|s| !s.trim().is_empty());
+        let mut url_map: BTreeMap<String, String> = match shard_urls_raw {
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|e| Error::validation(format!("invalid SHARD_URLS JSON: {e}")))?,
+            None => {
+                let mut m = BTreeMap::new();
+                m.insert("default".to_string(), default_database_url.to_string());
+                m
+            }
+        };
+        if url_map.is_empty() {
+            url_map.insert("default".to_string(), default_database_url.to_string());
+        }
+
+        let tenant_overrides: BTreeMap<String, String> = match env::var("TENANT_SHARDS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|e| Error::validation(format!("invalid TENANT_SHARDS JSON: {e}")))?,
+            None => BTreeMap::new(),
+        };
+
+        let mut shards = BTreeMap::new();
+        for (shard_id, url) in &url_map {
+            let pool = connect_with_config(url, cfg.clone()).await?;
+            shards.insert(shard_id.clone(), pool);
+        }
+
+        let default_shard = if shards.contains_key("default") {
+            "default".to_string()
+        } else {
+            shards.keys().next().cloned().expect("non-empty shards")
+        };
+
+        Self::from_shards(shards, default_shard, tenant_overrides)
+    }
+
+    /// Resolve the shard ID for `tenant_key`.
+    pub fn shard_id_for_tenant(&self, tenant_key: &str) -> &str {
+        if let Some(id) = self.tenant_overrides.get(tenant_key) {
+            return id.as_str();
+        }
+        if self.shard_ids.len() == 1 {
+            return self.default_shard.as_str();
+        }
+        let idx = (fnv1a_64(tenant_key.as_bytes()) as usize) % self.shard_ids.len();
+        self.shard_ids[idx].as_str()
+    }
+
+    /// Return the `PgPool` owning `tenant_key`.
+    pub fn pool_for_tenant(&self, tenant_key: &str) -> &PgPool {
+        let shard_id = self.shard_id_for_tenant(tenant_key);
+        &self.shards[shard_id]
+    }
+
+    /// Return the default/primary shard `PgPool`.
+    pub fn default_pool(&self) -> &PgPool {
+        &self.shards[&self.default_shard]
+    }
+
+    /// Iterate over all `(shard_id, pool)` pairs in deterministic order.
+    pub fn all_shards(&self) -> impl Iterator<Item = (&str, &PgPool)> {
+        self.shards.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Number of configured physical shards.
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Record an `account_id -> shard_id` mapping in the in-memory cache.
+    pub fn cache_account_shard(&self, account_id: Uuid, shard_id: impl Into<String>) {
+        if let Ok(mut guard) = self.account_cache.write() {
+            guard.insert(account_id, shard_id.into());
+        }
+    }
+
+    /// Resolve the `PgPool` owning `account_id`, using the cache or probing shards.
+    pub async fn pool_for_account(&self, account_id: Uuid) -> Result<&PgPool> {
+        if self.shards.len() == 1 {
+            return Ok(self.default_pool());
+        }
+        if let Ok(guard) = self.account_cache.read()
+            && let Some(shard_id) = guard.get(&account_id)
+            && let Some(pool) = self.shards.get(shard_id)
+        {
+            return Ok(pool);
+        }
+        for (shard_id, pool) in &self.shards {
+            let exists: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM accounts WHERE id = $1 LIMIT 1")
+                    .bind(account_id)
+                    .fetch_optional(pool)
+                    .await?;
+            if exists.is_some() {
+                self.cache_account_shard(account_id, shard_id.clone());
+                return Ok(pool);
+            }
+        }
+        Err(Error::NotFound(format!("account {account_id}")))
+    }
+
+    /// Apply versioned migrations to every shard in the router.
+    pub async fn apply_schema_all(&self) -> Result<()> {
+        for pool in self.shards.values() {
+            apply_schema_pool(pool).await?;
+        }
+        Ok(())
+    }
 }

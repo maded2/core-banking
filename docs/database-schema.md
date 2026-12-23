@@ -1,0 +1,149 @@
+# Core Banking — Database Schema Documentation
+
+The ledger database runs on **PostgreSQL 16** and comprises **58 tables** managed by versioned `sqlx` migrations in [backend/migrations/](file:///home/eddie/work/core-banking/backend/migrations/0001_initial_schema.sql) (`0001` through `0008`). [backend/schema.sql](file:///home/eddie/work/core-banking/backend/schema.sql) is kept in lockstep and verified by [schema_source_of_truth.rs](file:///home/eddie/work/core-banking/backend/tests/schema_source_of_truth.rs).
+
+---
+
+## 1. Sharding & Partitioning Architecture
+
+* **Physical Cluster Sharding (`DR-20`, `TR-15`):** Each tenant is routed to a dedicated PostgreSQL cluster/pool by `ShardRouter` keyed on `tenant_key`. All tables for a tenant live in the same shard so internal transfers, owner-level limits, funding positions, and idempotency keys execute within a single shard-local ACID transaction.
+* **In-Shard Declarative Partitioning (`0007_shard_partitioning.sql`):** Within each shard, `event_outbox` is natively partitioned via `PARTITION BY HASH (account_id)` into **16 leaf partitions** (`event_outbox_p0`..`event_outbox_p15`) with `PRIMARY KEY (account_id, seq)` and `UNIQUE (account_id, event_id)`.
+
+---
+
+## 2. Core Entity Relationships
+
+```mermaid
+erDiagram
+    tenants ||--o{ products : "owns"
+    tenants ||--o{ operations : "idempotency"
+    tenants ||--o{ funding_positions : "funds"
+    products ||--o{ accounts : "instantiates"
+    accounts ||--o{ account_owners : "owned by"
+    accounts ||--o{ balances : "holds currency"
+    balances ||--o{ movements : "records"
+    movements ||--o{ event_outbox : "emits"
+    accounts ||--o{ payments : "initiates"
+    beneficiaries ||--o{ payments : "receives"
+    accounts ||--o{ interest_accruals : "accrues"
+    accounts ||--o{ disputes : "raises"
+```
+
+---
+
+## 3. Table Catalogue (58 Tables)
+
+### 3.1 Tenancy, Disclosures & Change Authority
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `tenants` | `tenant_key` | Registered tenants (`name`, `status` active/suspended, `actor`, `created_at`). |
+| `tenant_disclosures` | `id` | Append-only versioned disclosures per `(tenant_key, doc_type, product_code, jurisdiction, version)`. |
+| `tenant_change_authority` | `tenant_key` | Maker/checker governance settings per tenant (`require_dual_control`, `approver_roles`). |
+| `tenant_change_requests` | `id` | Pending/approved/rejected configuration change requests (`tenant_key`, `kind`, `payload`, `status`). |
+| `tenant_change_approvals` | `id` | Append-only approval/rejection decisions linked to `tenant_change_requests(id)`. |
+
+### 3.2 Products, Accounts, Ownership & Core Ledger
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `products` | `id` | Tenant-scoped product definitions (`UNIQUE (tenant_key, code)`, `pays_interest`, `eligible_currencies`, `fee_schedule`, `min_balance`). |
+| `accounts` | `id` | Customer accounts (`product_id`, `identifier`, `status`, `operating_instructions`, `dormancy_status`, `closed_on`). |
+| `ownership_relationships` | `id` | Versioned, time-bounded ownership/related-party evidence between `from_account` and `to_account`. |
+| `account_owners` | `(account_id, party_id)` | Legal and beneficial owners per account (`role`). |
+| `balances` | `(account_id, currency)` | Per-account, per-currency balance buckets (`origin`, `created_on`, `market_marker`, `last_seq` for transactional movement chaining). |
+| `movements` | `id` | Append-only ledger movements (`account_id`, `currency`, `amount`, `direction`, `status`, `value_date`, `booking_date`, `channel`, `counterpart_movement_id`, `ownership_class`, `initiated_by`, `approved_by`, `chain_seq`, `row_mac`). |
+| `operations` | `(tenant_key, idempotency_key)` | Tenant-scoped command idempotency store (`result` JSONB, `created_at`). |
+| `suspense` | `id` | Unapplied/suspense items (`account_id`, `currency`, `amount`, `reason`, `status`). |
+
+### 3.3 FX & Pricing
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `fx_rates` | `(tenant_key, from_ccy, to_ccy)` | Reference FX rates per tenant. |
+| `fx_quotes` | `id` | Time-bounded FX conversion quotes (`account_id`, `credit_account`, `from_ccy`, `to_ccy`, `rate`, `spread`, `expires_at`, `status`). |
+| `fx_pricing_policies` | `tenant_key` | Tenant-scoped FX spread/markup bounds (`0004_fx_pricing_policies.sql`). |
+
+### 3.4 Payments, Beneficiaries, Schedules, Batches & Funding
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `beneficiaries` | `id` | Account-scoped payment beneficiaries (`account_id`, `name`, `currency`, `destination`). |
+| `payment_configs` | `(tenant_key, currency)` | Currency rail cut-offs, settlement windows, and instant eligibility. |
+| `payments` | `id` | Outbound payments (`account_id`, `beneficiary_id`, `currency`, `amount`, `status`, `reservation_movement_id`, `expected_by`, `instant_requested`). |
+| `scheme_status_mappings` | `(scheme, external_status)` | Maps external rail status codes to internal payment states. |
+| `payment_events` | `id` | Payment lifecycle event history (`payment_id`, `schedule_id`, `event_type`, `detail`). |
+| `payment_schedules` | `id` | Recurring payment instructions (`account_id`, `beneficiary_id`, `cadence`, `next_run_date`, `status`). |
+| `schedule_runs` | `(schedule_id, run_date)` | Idempotent execution log for due schedule runs (`payment_id`). |
+| `payment_batches` | `id` | Bulk payment batch headers (`account_id`, `currency`, `total_amount`, `status`). |
+| `payment_batch_items` | `id` | Individual items in a batch (`batch_id`, `beneficiary_id`, `amount`, `payment_id`, `status`). |
+| `funding_positions` | `(tenant_key, currency)` | Tenant-level confirmed funding liquidity (`available`, `updated_at`). |
+| `screening_decisions` | `id` | Sanctions/AML screening outcomes (`account_id`, `beneficiary_id`, `decision`, `origin`). |
+
+### 3.5 Authority, Limits, Fraud, Dormancy & Fees
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `account_mandates` | `id` | Authorized signatories and mandate roles per account (`account_id`, `actor`, `role`). |
+| `approval_requests` | `id` | Dual-control / joint-account approval requests (`account_id`, `kind`, `payload`, `status`). |
+| `customer_limits` | `id` | Effective-dated customer outflow limits (`tenant_key`, `customer_id`, `scope`, `effective_from`, `limit_amount`). |
+| `hold_details` | `id` | Detailed hold metadata linked to `movements(id)` and `accounts(id)`. |
+| `fraud_control_settings` | `(tenant_key, setting)` | Tenant fraud velocity and threshold settings. |
+| `account_freezes` | `id` | Active/expired account freezes (`account_id`, `scope`, `reason`, `expires_at`). |
+| `screening_overrides` | `id` | Append-only operator overrides for screening hits. |
+| `dormancy_settings` | `(tenant_key, setting)` | Tenant inactivity thresholds for dormancy notices/transitions. |
+| `dormancy_notices` | `id` | Issued dormancy notices per account (`account_id`, `noticed_on`). |
+| `fee_policies` | `id` | Effective-dated product fee schedules (`tenant_key`, `product_code`, `effective_from`). |
+
+### 3.6 Disputes & Reimbursement
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `disputes` | `id` | Customer transaction disputes (`account_id`, `movement_id`, `currency`, `amount`, `status`). |
+| `dispute_deadlines` | `id` | Regulatory/scheme SLA deadlines per dispute. |
+| `dispute_events` | `id` | Append-only dispute state transitions (`dispute_id`, `movement_id`, `event_type`). |
+| `dispute_clock_settings` | `(tenant_key, clock)` | Tenant dispute SLA clock configuration. |
+| `reimbursement_markets` | `(tenant_key, market)` | Market-specific reimbursement rules and caps. |
+| `reimbursement_claims` | `id` | Fraud/APP reimbursement claims (`account_id`, `paid_movement_id`, `status`, `decision`). |
+
+### 3.7 Interest Engine
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `interest_terms` | `id` | Append-only effective-dated interest rate tiers (`(tenant_key, product_code)` FK, `currency`, `effective_from`). |
+| `interest_accruals` | `id` | Append-only daily Act/365 accrual records (`account_id`, `currency`, `accrual_date`, `amount`). |
+| `interest_postings` | `id` | Append-only monthly capitalisation records (`account_id`, `movement_id`, `period_start`, `period_end`). |
+| `interest_adjustments` | `id` | Append-only interest reversals/corrections (unique `target_id` where `kind = 'posting_reversal'`). |
+
+### 3.8 Migration
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `migration_batches` | `id` | Cut-over batch headers (`tenant` FK to `tenants`, `status`). |
+| `migration_openings` | `id` | Staged opening balances (`batch_id`, `account_id`, `currency`, `amount`). |
+| `migration_open_items` | `id` | Staged open items/holds (`UNIQUE (batch_id, source_account_id, (payload->>'currency')) WHERE kind = 'hold'`). |
+| `migration_shadows` | `id` | Parallel-run shadow ledger comparisons (`batch_id`, `account_id`). |
+| `migration_history` | `id` | Append-only historical movement imports. |
+| `migration_documents` | `id` | Append-only migrated customer documents. |
+| `migration_control_totals` | `id` | Staged control totals for parity gate verification. |
+| `migration_exceptions` | `id` | Append-only declared `A-14` migration exceptions. |
+| `migration_tolerance_settings` | `(tenant_key, kind)` | Tenant parity tolerance thresholds. |
+
+### 3.9 Audit Log & Transactional Outbox
+
+| Table | Primary Key | Key Columns & Purpose |
+|---|---|---|
+| `audit_log` | `id` | Append-only audit trail (`occurred_at`, `actor`, `action`, `entity_type`, `entity_id`, `detail`, `reason`, `tenant_key`, `account_id`). |
+| `event_outbox` | `(account_id, seq)` | **Hash-partitioned (`HASH (account_id)`, 16 partitions `event_outbox_p0..p15`)** transactional outbox (`event_id`, `tenant_key`, `account_id`, `movement_id`, `currency`, `event_type`, `schema_version`, `payload`, `created_at`, `published_at`). |
+
+---
+
+## 4. Database-Enforced Invariants & Triggers
+
+* **Append-Only Enforcement (`reject_mutation()`):** Installed on **16 tables** (`movements`, `audit_log`, `interest_terms`, `customer_limits`, `screening_overrides`, `dispute_events`, `fee_policies`, `migration_history`, `migration_documents`, `migration_exceptions`, `tenant_disclosures`, `tenant_change_approvals`, `interest_accruals`, `interest_postings`, `interest_adjustments`, and `event_outbox` / `event_outbox_p*`).
+  * `DELETE` is unconditionally rejected on all 16 tables.
+  * `movements` `UPDATE` is restricted to `status`/`reason` with an explicit transition allowlist (`received -> cleared|held|failed|cancelled`, `held -> cleared|failed|cancelled`, `cleared -> reversed`). `chain_seq` and `row_mac` are frozen at insertion (`0008_ledger_integrity_hmac.sql`).
+  * `event_outbox` (including `event_outbox_p0`..`p15`) `UPDATE` is restricted strictly to setting `published_at` from `NULL` to non-`NULL`.
+* **Tamper-Evident Ledger Signing (`0008_ledger_integrity_hmac.sql`):** Each movement allocates a contiguous per-`(account_id, currency)` `chain_seq` from `balances.last_seq` inside the same ACID transaction and stores a 32-byte `HMAC-SHA256` `row_mac` keyed by `LEDGER_HMAC_SECRET`, indexed by `movements_account_currency_chain_seq_idx` to detect field tampering, middle deletions, and tail deletions.
+* **Audit Backfill Trigger (`audit_log_backfill_columns`):** Automatically populates `audit_log.account_id` and `audit_log.tenant_key` on `INSERT` when omitted (`0006_audit_backfill_trigger.sql`).
+* **Hot-Path Indexes:** Secondary indexes cover `event_outbox (seq) WHERE published_at IS NULL`, `event_outbox (tenant_key, account_id, seq)`, `event_outbox (movement_id)`, `audit_log (account_id, occurred_at, id)`, `audit_log (tenant_key, occurred_at, id)`, `payments (status, expected_by)`, `payment_schedules (status, next_run_date)`, `fee_policies`, and `customer_limits`.

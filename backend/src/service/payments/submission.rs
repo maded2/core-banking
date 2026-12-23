@@ -451,11 +451,22 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
 
     // TR-22: capacity reserved at acceptance — a held debit for the full
     // cost (amount + fee), visible in the availability it reduces.
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        reservation_id,
+        req.account_id,
+        &req.currency,
+        total_cost,
+        "debit",
+        now.date_naive(),
+        now.date_naive(),
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'held', 'payment-reservation', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'held', 'payment-reservation', $6, $7, $8, $9, $10)",
     )
     .bind(reservation_id)
     .bind(req.account_id)
@@ -465,6 +476,8 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     .bind(format!("capacity reservation for payment {payment_id}"))
     .bind(&req.reference)
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

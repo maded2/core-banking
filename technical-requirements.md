@@ -106,7 +106,7 @@ None of these can be resolved by the six stated requirements; each is a trade-of
 | | |
 |---|---|
 | **The conflict** | Sharding buys throughput and blast-radius reduction, and charges for it in distributed correctness: transfers, limit checks and consolidated statements all become cross-shard problems unless the key is chosen carefully. |
-| **What must be decided** | The shard key (DR-20 proposes **tenant**), and the prohibition on distributed transactions in the payment path. |
+| **What must be decided** | The shard key (DR-20 decides **`tenant_key`** for physical DB clusters, with **`account_id`** for in-shard `HASH` partitioning and Pulsar message keys), and the prohibition on distributed transactions in the payment path. |
 | **Why it matters** | A shard key of account or customer would put a two-phase commit in the highest-volume write in the system, making the 99.99% target and the failover story incompatible with each other. |
 
 ### T-8 — Sharding versus month-end burst and hot tenants
@@ -138,7 +138,7 @@ None of these can be resolved by the six stated requirements; each is a trade-of
 | TQ-05 | **Month-end capitalisation window** — target duration, per market, with eight calendars. | TR-14, T-6 | Architecture + Finance |
 | TQ-06 | **Availability by function**, not platform-wide (T-2): which functions carry 99.99%. | TR-03, NFR-04 | Business |
 | TQ-07 | **Region topology per tenant** (T-3) — single global, or per-jurisdiction. | TR-07 | Architecture + Compliance |
-| TQ-08 | **Tenant sizing and pooling policy** — when does a tenant get a dedicated shard; what isolation does a pooled shard still guarantee (SC-16)? | TR-15, C3 | Architecture + Compliance |
+| TQ-08 | **Tenant sizing and pooling policy** — resolved to dedicated DB cluster per tenant by default (`SHARD_URLS` / `TENANT_SHARDS`); pooled shards remain supported for small tenants (SC-16). | TR-15, C3 | Architecture + Compliance |
 | TQ-09 | **Cross-tenant movement** — permitted, prohibited, or permitted only as a payment between tenants? | TR-17, Q-41 | Product + Legal |
 | TQ-10 | **Which queries may cross shards**, and what staleness is acceptable for each (reporting, protection, FX position). | TR-18, T-4 | Finance + Architecture |
 | TQ-11 | **Queueing budget per currency and rail** — what share of the instant deadline is ours before the scheme sees it? | TR-19, T-9, FR-420 | Architecture + Product |

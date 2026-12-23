@@ -324,11 +324,22 @@ pub(crate) async fn record_movement(
     initiated_by: &str,
 ) -> Result<Uuid> {
     let movement_id = Uuid::now_v7();
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        movement_id,
+        account_id,
+        money.currency.code(),
+        money.amount,
+        "credit",
+        value_date,
+        value_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, source_of_funds, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8, $9, $10)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -338,6 +349,8 @@ pub(crate) async fn record_movement(
     .bind(channel)
     .bind(source_of_funds)
     .bind(initiated_by)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

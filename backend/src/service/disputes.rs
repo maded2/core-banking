@@ -355,11 +355,23 @@ pub async fn issue_provisional_credit(
             req.amount
         )));
     }
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        movement_id,
+        account_id,
+        &currency,
+        req.amount,
+        "credit",
+        req.on_date,
+        req.on_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, reason, reference, initiated_by) \
+         value_date, booking_date, status, channel, reason, reference, initiated_by, \
+         chain_seq, row_mac) \
          VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', \
-                 'dispute-provisional-credit', $6, $7, $8)",
+                 'dispute-provisional-credit', $6, $7, $8, $9, $10)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -369,6 +381,8 @@ pub async fn issue_provisional_credit(
     .bind("provisional credit while the dispute is open")
     .bind(format!("dispute {}", req.dispute_id))
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

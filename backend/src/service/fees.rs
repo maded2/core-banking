@@ -384,10 +384,22 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
     }
 
     let movement_id = Uuid::now_v7();
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        movement_id,
+        account_id,
+        debit_ccy.code(),
+        amount_settled,
+        "debit",
+        as_of,
+        as_of,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, reason, reference, initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'fee', $6, $7, $8)",
+         value_date, booking_date, status, channel, reason, reference, initiated_by, \
+         chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'fee', $6, $7, $8, $9, $10)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -397,6 +409,8 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
     .bind(disclosure)
     .bind(reference_key)
     .bind(actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 
@@ -720,11 +734,22 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
     let account_id: Uuid = locked.try_get("account_id")?;
     let currency: String = locked.try_get("currency")?;
     let amount: Decimal = locked.try_get("amount")?;
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        waiver_id,
+        account_id,
+        &currency,
+        amount,
+        "credit",
+        req.on_date,
+        req.on_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
-         counterpart_movement_id, initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'fee-waiver', $6, $7, $8, $9)",
+         counterpart_movement_id, initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'fee-waiver', $6, $7, $8, $9, $10, $11)",
     )
     .bind(waiver_id)
     .bind(account_id)
@@ -735,6 +760,8 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
     .bind(format!("waiver of {}", req.fee_movement_id))
     .bind(req.fee_movement_id)
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

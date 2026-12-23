@@ -424,11 +424,23 @@ pub async fn resolve_suspense(
         .execute(&mut *tx)
         .await?;
         let mid = Uuid::now_v7();
+        let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+            &mut *tx,
+            mid,
+            account_id,
+            &currency,
+            amount,
+            "credit",
+            req.on_date,
+            req.on_date,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO movements (id, account_id, currency, amount, direction, \
-             value_date, booking_date, status, channel, reason, reference, initiated_by) \
+             value_date, booking_date, status, channel, reason, reference, initiated_by, \
+             chain_seq, row_mac) \
              VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'suspense-resolution', \
-                     $6, $7, $8)",
+                     $6, $7, $8, $9, $10)",
         )
         .bind(mid)
         .bind(account_id)
@@ -438,6 +450,8 @@ pub async fn resolve_suspense(
         .bind(&reason)
         .bind(format!("suspense {}", req.suspense_id))
         .bind(&req.actor)
+        .bind(chain_seq)
+        .bind(row_mac)
         .execute(&mut *tx)
         .await?;
 

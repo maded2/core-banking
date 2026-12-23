@@ -872,13 +872,13 @@ R-24: **the three states under-describe the money.** "Pending" covers accepted-b
 
 ---
 
-## DR-20 — Scale by sharding, keyed on tenant (provisional)
+## DR-20 — Scale by sharding, keyed on tenant (with per-account in-shard partitioning)
 
 | | |
 |---|---|
 | **Question** | Is sharding adopted for scalability, and on what key? |
-| **Decision** | **Sharding is adopted, with the tenant as the shard key.** A tenant's accounts, balances, movements and configuration live in one shard. |
-| **Status** | **Provisional** — pending TQ-08 (pooled vs dedicated sizing), TQ-09 (cross-tenant movement) and TQ-10 (permitted cross-shard queries) |
+| **Decision** | **Two-level sharding is adopted:** (1) **Physical DB clusters are sharded by `tenant_key`** (each tenant is expected to use a separate PostgreSQL cluster via `ShardRouter`), keeping a tenant's accounts, balances, movements, limits, funding positions, and configuration in one shard; (2) **Within each shard**, high-volume append-only tables (`event_outbox`) are natively partitioned by `HASH (account_id)` across 16 leaf partitions (`0007_shard_partitioning.sql`); (3) **Processing is sharded per tenant/shard** via per-shard Pulsar command topics (`{PULSAR_COMMAND_TOPIC_PREFIX}-{shard_id}`, `Key_Shared` keyed by `{tenant_key}:{account_id}`), per-shard Pulsar command consumers, per-shard `scheduler` workers, and per-shard `outbox_relay` workers. |
+| **Status** | **Decided** — 2026-12-23 (confirmed & implemented; TQ-08 resolved to dedicated DB cluster per tenant by default; TQ-09/TQ-10 remain bounded by TR-17/TR-18) |
 | **Decided by** | Architecture + Product |
 
 ### Why tenant is the right key, and account or customer is not

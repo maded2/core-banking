@@ -527,11 +527,24 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
         ));
     }
 
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        movement_id,
+        account_id,
+        &currency,
+        reimbursed,
+        "credit",
+        req.on_date,
+        req.on_date,
+    )
+    .await?;
+
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
-         value_date, booking_date, status, channel, reason, reference, initiated_by) \
+         value_date, booking_date, status, channel, reason, reference, initiated_by, \
+         chain_seq, row_mac) \
          VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', \
-                 'fraud-reimbursement', $6, $7, $8)",
+                 'fraud-reimbursement', $6, $7, $8, $9, $10)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -541,6 +554,8 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     .bind(format!("fraud reimbursement for claim {}", req.claim_id))
     .bind(req.claim_id.to_string())
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

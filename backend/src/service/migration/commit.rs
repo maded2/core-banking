@@ -201,11 +201,23 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     ("credit", row.balance)
                 };
                 let movement_id = Uuid::now_v7();
+                let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+                    &mut *tx,
+                    movement_id,
+                    account_id,
+                    &row.currency,
+                    amount,
+                    direction,
+                    cutover,
+                    cutover,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO movements (id, account_id, currency, amount, direction, \
-                     value_date, booking_date, status, channel, reason, reference, initiated_by) \
+                     value_date, booking_date, status, channel, reason, reference, initiated_by, \
+                     chain_seq, row_mac) \
                      VALUES ($1, $2, $3, $4, $5, $6, $6, 'cleared', 'migration-opening', \
-                             $7, $8, $9)",
+                             $7, $8, $9, $10, $11)",
                 )
                 .bind(movement_id)
                 .bind(account_id)
@@ -221,6 +233,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     row.currency
                 ))
                 .bind(actor)
+                .bind(chain_seq)
+                .bind(row_mac)
                 .execute(&mut *tx)
                 .await?;
                 // WS 2.6 (TR-08): the carried opening rides the stream —
@@ -389,12 +403,23 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     )));
                 }
                 let movement_id = Uuid::now_v7();
+                let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+                    &mut *tx,
+                    movement_id,
+                    account_id,
+                    ccy.code(),
+                    amount,
+                    "debit",
+                    cutover,
+                    cutover,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO movements (id, account_id, currency, amount, direction, \
                      value_date, booking_date, status, channel, reason, reference, \
-                     initiated_by) \
+                     initiated_by, chain_seq, row_mac) \
                      VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'held', 'migration-hold', \
-                             $6, $7, $8)",
+                             $6, $7, $8, $9, $10)",
                 )
                 .bind(movement_id)
                 .bind(account_id)
@@ -406,6 +431,8 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                     "migration book {batch_id} source {source} {ccy} hold"
                 ))
                 .bind(actor)
+                .bind(chain_seq)
+                .bind(row_mac)
                 .execute(&mut *tx)
                 .await?;
                 // WS 2.6 (TR-08): the carried hold rides the stream.

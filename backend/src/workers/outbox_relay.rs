@@ -37,14 +37,7 @@ impl PulsarEventPublisher {
     /// Build from `PULSAR_ADMIN_URL` (e.g. `http://localhost:8080`) and topic
     /// (e.g. `public/default/ledger-events`).
     pub fn from_admin_url(admin_url: &str, topic: &str) -> Self {
-        let base = admin_url.trim_end_matches('/');
-        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-            format!("wss://{rest}")
-        } else if let Some(rest) = base.strip_prefix("http://") {
-            format!("ws://{rest}")
-        } else {
-            base.to_string()
-        };
+        let ws_base = admin_to_ws_base(admin_url);
         Self {
             ws_url: format!("{ws_base}/ws/v2/producer/persistent/{topic}"),
             stream: None,
@@ -239,7 +232,18 @@ pub async fn run_outbox_relay<P: AsyncEventPublisher>(
     }
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn admin_to_ws_base(admin_url: &str) -> String {
+    let base = admin_url.trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    }
+}
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -261,4 +265,37 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     out
+}
+
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> std::result::Result<u32, Error> {
+        match b {
+            b'A'..=b'Z' => Ok(u32::from(b - b'A')),
+            b'a'..=b'z' => Ok(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(b - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(Error::validation("invalid base64 character")),
+        }
+    }
+    let bytes = input.trim().as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(Error::validation("invalid base64 length"));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
+        let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if chunk[2] != b'=' {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }

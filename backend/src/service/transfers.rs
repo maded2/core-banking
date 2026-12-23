@@ -394,11 +394,22 @@ pub(crate) async fn transfer_inner(
     // FR-505: one commercial intent is one atomic transaction — both legs
     // commit together or not at all. FR-503: internal finality is immediate;
     // both legs are cleared at submission, no scheme in the path.
+    let (debit_seq, debit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        debit_id,
+        req.from_account,
+        req.money.currency.code(),
+        req.money.amount,
+        "debit",
+        req.value_date,
+        req.value_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, reference, counterpart_movement_id, \
-         ownership_class, initiated_by, approved_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7, $8, $9, $10)",
+         ownership_class, initiated_by, approved_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(debit_id)
     .bind(req.from_account)
@@ -410,14 +421,27 @@ pub(crate) async fn transfer_inner(
     .bind(ownership.as_str())
     .bind(&req.actor)
     .bind(approved_by)
+    .bind(debit_seq)
+    .bind(debit_mac)
     .execute(&mut *tx)
     .await?;
 
+    let (credit_seq, credit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        credit_id,
+        req.to_account,
+        req.money.currency.code(),
+        req.money.amount,
+        "credit",
+        req.value_date,
+        req.value_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, reference, counterpart_movement_id, \
-         ownership_class, initiated_by, approved_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8, $9, $10)",
+         ownership_class, initiated_by, approved_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(credit_id)
     .bind(req.to_account)
@@ -429,6 +453,8 @@ pub(crate) async fn transfer_inner(
     .bind(ownership.as_str())
     .bind(&req.actor)
     .bind(approved_by)
+    .bind(credit_seq)
+    .bind(credit_mac)
     .execute(&mut *tx)
     .await?;
 
@@ -639,11 +665,22 @@ pub async fn reverse_transfer(
     }
 
     // The mirror of the original: debit the destination, credit the source.
+    let (rev_debit_seq, rev_debit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        rev_debit,
+        dest_account,
+        currency.code(),
+        amount,
+        "debit",
+        req.value_date,
+        req.value_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
-         counterpart_movement_id, ownership_class, initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9, $10)",
+         counterpart_movement_id, ownership_class, initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(rev_debit)
     .bind(dest_account)
@@ -655,14 +692,27 @@ pub async fn reverse_transfer(
     .bind(rev_credit)
     .bind(&ownership)
     .bind(&req.actor)
+    .bind(rev_debit_seq)
+    .bind(rev_debit_mac)
     .execute(&mut *tx)
     .await?;
 
+    let (rev_credit_seq, rev_credit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        rev_credit,
+        source_account,
+        currency.code(),
+        amount,
+        "credit",
+        req.value_date,
+        req.value_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
-         counterpart_movement_id, ownership_class, initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9, $10)",
+         counterpart_movement_id, ownership_class, initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'transfer-reversal', $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(rev_credit)
     .bind(source_account)
@@ -674,6 +724,8 @@ pub async fn reverse_transfer(
     .bind(rev_debit)
     .bind(&ownership)
     .bind(&req.actor)
+    .bind(rev_credit_seq)
+    .bind(rev_credit_mac)
     .execute(&mut *tx)
     .await?;
 

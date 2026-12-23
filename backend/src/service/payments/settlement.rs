@@ -376,11 +376,22 @@ pub async fn record_payment_return(
 
     // FR-402a: a NEW credit movement linked to the payment — the payment's
     // own status is never silently reversed.
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        credit_id,
+        account_id,
+        &currency,
+        amount_returned,
+        "credit",
+        req.occurred_at.date_naive(),
+        req.occurred_at.date_naive(),
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, reference, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'payment-return', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'payment-return', $6, $7, $8, $9, $10)",
     )
     .bind(credit_id)
     .bind(account_id)
@@ -391,6 +402,8 @@ pub async fn record_payment_return(
     // FR-412: the remittance reference survives end-to-end.
     .bind(&reference)
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

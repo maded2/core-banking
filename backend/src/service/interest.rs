@@ -705,11 +705,22 @@ async fn post_accrued_tx(
 
     // Paid into the balance as principal (FR-608).
     if let Some(mid) = movement_id {
+        let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+            &mut **tx,
+            mid,
+            account_id,
+            currency.code(),
+            net,
+            "credit",
+            period_end,
+            period_end,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO movements (id, account_id, currency, amount, direction, \
              value_date, booking_date, status, channel, reference, \
-             initiated_by) \
-             VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8)",
+             initiated_by, chain_seq, row_mac) \
+             VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', $6, $7, $8, $9, $10)",
         )
         .bind(mid)
         .bind(account_id)
@@ -719,6 +730,8 @@ async fn post_accrued_tx(
         .bind(mode.channel)
         .bind(format!("Interest {period_start}..{period_end}"))
         .bind(actor)
+        .bind(chain_seq)
+        .bind(row_mac)
         .execute(&mut **tx)
         .await?;
 
@@ -1024,11 +1037,22 @@ pub async fn reverse_posting(pool: &PgPool, req: ReversePostingRequest) -> Resul
     }
 
     // Pay back exactly what was paid in: a new debit movement.
+    let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        movement_id,
+        account_id,
+        currency.code(),
+        net,
+        "debit",
+        req.value_date,
+        req.value_date,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, reason, counterpart_movement_id, \
-         reference, initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'interest-reversal', $6, $7, $8, $9)",
+         reference, initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'interest-reversal', $6, $7, $8, $9, $10, $11)",
     )
     .bind(movement_id)
     .bind(account_id)
@@ -1039,6 +1063,8 @@ pub async fn reverse_posting(pool: &PgPool, req: ReversePostingRequest) -> Resul
     .bind(orig_movement_id)
     .bind(format!("reversal of posting {}", req.posting_id))
     .bind(&req.actor)
+    .bind(chain_seq)
+    .bind(row_mac)
     .execute(&mut *tx)
     .await?;
 

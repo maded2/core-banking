@@ -478,11 +478,22 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
 
     // One atomic conversion: debit and credit move together, exactly the
     // amounts disclosed in the quote (FR-205).
+    let (debit_seq, debit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        debit_id,
+        account_id,
+        from_currency.code(),
+        amount_from,
+        "debit",
+        today,
+        today,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, counterpart_movement_id, reference, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'conversion', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'conversion', $6, $7, $8, $9, $10)",
     )
     .bind(debit_id)
     .bind(account_id)
@@ -492,14 +503,27 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .bind(credit_id)
     .bind(req.quote_id.to_string())
     .bind(&req.actor)
+    .bind(debit_seq)
+    .bind(debit_mac)
     .execute(&mut *tx)
     .await?;
 
+    let (credit_seq, credit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        credit_id,
+        account_id,
+        to_currency.code(),
+        amount_to,
+        "credit",
+        today,
+        today,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, counterpart_movement_id, reference, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'conversion', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'conversion', $6, $7, $8, $9, $10)",
     )
     .bind(credit_id)
     .bind(account_id)
@@ -509,6 +533,8 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .bind(debit_id)
     .bind(req.quote_id.to_string())
     .bind(&req.actor)
+    .bind(credit_seq)
+    .bind(credit_mac)
     .execute(&mut *tx)
     .await?;
 
@@ -956,11 +982,22 @@ pub async fn execute_cross_currency_transfer(
 
     // FR-504 / FR-505: one atomic movement pair across the two accounts,
     // exactly the amounts disclosed in the quote (FR-205).
+    let (debit_seq, debit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        debit_id,
+        from_account,
+        from_currency.code(),
+        amount_from,
+        "debit",
+        today,
+        today,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, counterpart_movement_id, reference, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'debit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7, $8, $9, $10)",
     )
     .bind(debit_id)
     .bind(from_account)
@@ -970,14 +1007,27 @@ pub async fn execute_cross_currency_transfer(
     .bind(credit_id)
     .bind(quote_id.to_string())
     .bind(actor)
+    .bind(debit_seq)
+    .bind(debit_mac)
     .execute(&mut *tx)
     .await?;
 
+    let (credit_seq, credit_mac) = crate::service::integrity::allocate_and_sign(
+        &mut *tx,
+        credit_id,
+        to_account,
+        to_currency.code(),
+        amount_to,
+        "credit",
+        today,
+        today,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO movements (id, account_id, currency, amount, direction, \
          value_date, booking_date, status, channel, counterpart_movement_id, reference, \
-         initiated_by) \
-         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7, $8)",
+         initiated_by, chain_seq, row_mac) \
+         VALUES ($1, $2, $3, $4, 'credit', $5, $5, 'cleared', 'cross-currency-transfer', $6, $7, $8, $9, $10)",
     )
     .bind(credit_id)
     .bind(to_account)
@@ -987,6 +1037,8 @@ pub async fn execute_cross_currency_transfer(
     .bind(debit_id)
     .bind(quote_id.to_string())
     .bind(actor)
+    .bind(credit_seq)
+    .bind(credit_mac)
     .execute(&mut *tx)
     .await?;
 

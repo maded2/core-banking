@@ -1,12 +1,16 @@
 use std::env;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 use corebank_backend::api;
-use corebank_backend::db::{self, DatabaseConfig};
+use corebank_backend::db::{self, DatabaseConfig, ShardRouter};
+use corebank_backend::workers::command_bus::{
+    self, DEFAULT_COMMAND_TOPIC_PREFIX, PulsarCommandPublisher, shard_command_topic,
+};
 use corebank_backend::workers::outbox_relay::{self, PulsarEventPublisher};
 use corebank_backend::workers::scheduler;
 
@@ -36,53 +40,79 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let db_cfg = DatabaseConfig::from_env()?;
-    let pool = db::connect_with_config(&database_url, db_cfg).await?;
+    let shards = ShardRouter::from_env(&database_url, db_cfg).await?;
     if db::run_migrations_enabled() {
-        db::apply_schema_pool(&pool).await?;
+        shards.apply_schema_all().await?;
     }
 
     tracing::info!(
         database = %db::redact_url(&database_url),
         pulsar_admin = %db::redact_url(&pulsar_admin),
         listen = %listen_addr,
+        shards = shards.shard_count(),
         "starting corebank-backend server"
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let sched_handle = tokio::spawn(scheduler::run_scheduler_loop(
-        pool.clone(),
-        Duration::from_secs(60),
-        shutdown_rx.clone(),
-    ));
+    let enable_relay = env::var("ENABLE_OUTBOX_RELAY").as_deref() == Ok("true");
+    let topic =
+        env::var("PULSAR_OUTBOX_TOPIC").unwrap_or_else(|_| "public/default/ledger-events".into());
+    let enable_command_bus = env::var("ENABLE_COMMAND_BUS").as_deref() == Ok("true");
+    let cmd_topic_prefix = env::var("PULSAR_COMMAND_TOPIC_PREFIX")
+        .unwrap_or_else(|_| DEFAULT_COMMAND_TOPIC_PREFIX.to_string());
+    let cmd_subscription = env::var("PULSAR_COMMAND_SUBSCRIPTION")
+        .unwrap_or_else(|_| "corebank-shard-worker".to_string());
 
-    let relay_handle = if env::var("ENABLE_OUTBOX_RELAY").as_deref() == Ok("true") {
-        let topic = env::var("PULSAR_OUTBOX_TOPIC")
-            .unwrap_or_else(|_| "public/default/ledger-events".into());
-        let publisher = PulsarEventPublisher::from_admin_url(&pulsar_admin, &topic);
-        Some(tokio::spawn(outbox_relay::run_outbox_relay(
-            pool.clone(),
-            publisher,
-            Duration::from_secs(1),
-            shutdown_rx,
-        )))
-    } else {
-        None
-    };
+    let mut worker_handles = Vec::new();
+    for (shard_id, shard_pool) in shards.all_shards() {
+        tracing::info!(shard = shard_id, "spawning per-shard periodic workers");
+        worker_handles.push(tokio::spawn(scheduler::run_scheduler_loop(
+            shard_pool.clone(),
+            Duration::from_secs(60),
+            shutdown_rx.clone(),
+        )));
+
+        if enable_relay {
+            let publisher = PulsarEventPublisher::from_admin_url(&pulsar_admin, &topic);
+            worker_handles.push(tokio::spawn(outbox_relay::run_outbox_relay(
+                shard_pool.clone(),
+                publisher,
+                Duration::from_secs(1),
+                shutdown_rx.clone(),
+            )));
+        }
+
+        if enable_command_bus {
+            let cmd_topic = shard_command_topic(&cmd_topic_prefix, shard_id);
+            tracing::info!(shard = shard_id, topic = %cmd_topic, "spawning per-shard pulsar command consumer");
+            worker_handles.push(tokio::spawn(command_bus::run_command_consumer(
+                shard_pool.clone(),
+                pulsar_admin.clone(),
+                cmd_topic,
+                cmd_subscription.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
+    }
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     // S12: reuse the secret already read for the guard — no second env read.
     let api_cfg = api::ApiConfig {
         auth_hmac_secret: auth_secret,
     };
-    let app = api::router_with_config(pool, api_cfg);
+    let app = if enable_command_bus {
+        let cmd_publisher = Arc::new(PulsarCommandPublisher::from_admin_url(&pulsar_admin));
+        api::router_with_shards_and_commands(shards, api_cfg, cmd_publisher, cmd_topic_prefix)
+    } else {
+        api::router_with_shards(shards, api_cfg)
+    };
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))
         .await?;
 
-    let _ = sched_handle.await;
-    if let Some(h) = relay_handle {
-        let _ = h.await;
+    for handle in worker_handles {
+        let _ = handle.await;
     }
     Ok(())
 }

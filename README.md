@@ -74,7 +74,9 @@ every refusal carries a message a customer or operator can act on.
 
 ### Append-only ledger enforced by the database
 The schema (58 tables) uses PostgreSQL triggers on 16 tables to reject edits to posted
-history. Corrections are new linked movements, never updates: deposit/transfer reversals,
+history, paired with transactional per-`(account_id, currency)` `chain_seq` counters and
+in-process `HMAC-SHA256` `row_mac` signatures (`LEDGER_HMAC_SECRET`, migration `0008`) to
+detect field tampering, middle deletions, and tail deletions. Corrections are new linked movements, never updates: deposit/transfer reversals,
 fee waivers and interest reversals are guarded by partial unique indexes and row locks so
 they can happen once. Attribution (`initiated_by`, `approved_by`) is frozen at the
 database level, and illegal backward movement-state transitions are rejected by trigger.
@@ -122,7 +124,7 @@ outboxing.
 | Tests | **413** (across **78 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
-| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0005`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only triggers on 16 tables |
+| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0008`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only triggers on 16 tables |
 
 ---
 
@@ -205,15 +207,19 @@ dedicated, single-instance job before rolling new binaries. Local dev can set
 **Delivered today:** the customer sub-ledger domain core, versioned `/v1` HTTP API
 (`axum` with tenant isolation, optional `AUTH_HMAC_SECRET` signature verification,
 step-up enforcement, `/metrics`, and RFC 9457 Problem Details),
-Pulsar WebSocket outbox relay + advisory-locked periodic workers, `sqlx::migrate!`
+multi-cluster tenant sharding (`ShardRouter` via `SHARD_URLS`/`TENANT_SHARDS`),
+native `HASH (account_id)` partitioning on `event_outbox` (`0007_shard_partitioning.sql`),
+per-shard Pulsar command bus (`ENABLE_COMMAND_BUS=true` with `{prefix}-{shard_id}` topics),
+per-shard Pulsar WebSocket outbox relay + advisory-locked periodic workers,
+tamper-evident movement signing (`LEDGER_HMAC_SECRET` with per-balance `chain_seq` + `HMAC-SHA256`), `sqlx::migrate!`
 migrations, and full test coverage against real PostgreSQL.
+See [API & Pulsar Messaging](docs/api-and-pulsar-messaging.md) and [Database Schema](docs/database-schema.md).
 All blocking questions are closed; 26 non-blocking questions remain documented with the
 choice made — policy-gated regimes (reimbursement, jurisdiction composition, legal PSP)
 ship inert by configuration until policy sign-off.
 
 **Next, deliberately staged:**
 - **Downstream General Ledger consumer** (`DR-21`, `DR-22`, `TR-06`/`TR-08`/`TR-09`) — consume the Pulsar `ledger-events` topic to post double-entry counterpart legs and perform nostro reconciliation (`FR-423`).
-- **Tenant scale & sharding** (`DR-20`, `TR-15`) — horizontal scaling and shard-wide tenant keys, pending confirmation of the provisional sharding decision.
 - **Operational verifications** — scheme access per currency (`A-09`), offshore CNH clearing (`A-16`), and a funding partner per currency (`A-17`), each of which could remove a currency rather than change a requirement.
 
 ---

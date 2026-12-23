@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -22,6 +22,7 @@ use crate::api::auth::{
     AuthContext, IdempotencyKey, resolve_idempotency_key, verify_account_tenant,
 };
 use crate::api::error::ApiError;
+use crate::db::ShardRouter;
 use crate::money::{Currency, Money};
 use crate::service::{
     accounts::{self, OpenAccountRequest},
@@ -48,6 +49,10 @@ use crate::service::{
     tenancy,
     transfers::{self, TransferRequest},
 };
+use crate::workers::command_bus::{
+    AsyncCommandPublisher, CommandEnvelope, DEFAULT_COMMAND_TOPIC_PREFIX, LedgerCommand,
+    shard_command_topic,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct ApiConfig {
@@ -68,8 +73,53 @@ pub struct ApiMetrics {
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    pub shards: ShardRouter,
     pub auth_hmac_secret: Option<Vec<u8>>,
+    pub command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
+    pub command_topic_prefix: String,
     pub metrics: Arc<ApiMetrics>,
+}
+
+impl AppState {
+    /// Resolve the shard `PgPool` for `tenant_key`.
+    pub fn pool_for(&self, tenant_key: &str) -> &PgPool {
+        self.shards.pool_for_tenant(tenant_key)
+    }
+
+    async fn publish_command(
+        &self,
+        bus: &dyn AsyncCommandPublisher,
+        tenant_key: &str,
+        idempotency_key: String,
+        actor: String,
+        account_id: Option<Uuid>,
+        command: LedgerCommand,
+    ) -> Result<Response, ApiError> {
+        let shard_id = self.shards.shard_id_for_tenant(tenant_key);
+        let topic = shard_command_topic(&self.command_topic_prefix, shard_id);
+        let command_id = Uuid::now_v7();
+        let envelope = CommandEnvelope {
+            command_id,
+            tenant_key: tenant_key.to_string(),
+            idempotency_key: idempotency_key.clone(),
+            actor,
+            account_id,
+            command,
+        };
+        let key = envelope.partition_key();
+        bus.publish(&topic, &key, &envelope).await?;
+        Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "accepted",
+                "command_id": command_id,
+                "shard": shard_id,
+                "topic": topic,
+                "idempotency_key": idempotency_key,
+            })),
+        )
+            .into_response())
+    }
 }
 
 /// Build the versioned HTTP router with default configuration.
@@ -77,11 +127,42 @@ pub fn router(pool: PgPool) -> Router {
     router_with_config(pool, ApiConfig::default())
 }
 
-/// Build the versioned HTTP router (`/healthz`, `/readyz`, `/metrics`, `/v1/**`).
+/// Build the versioned HTTP router (`/healthz`, `/readyz`, `/metrics`, `/v1/**`)
+/// backed by a single `PgPool`.
 pub fn router_with_config(pool: PgPool, cfg: ApiConfig) -> Router {
+    router_with_shards(ShardRouter::single(pool), cfg)
+}
+
+/// Build the versioned HTTP router (`/healthz`, `/readyz`, `/metrics`, `/v1/**`)
+/// backed by a multi-shard [`ShardRouter`].
+pub fn router_with_shards(shards: ShardRouter, cfg: ApiConfig) -> Router {
+    build_router(shards, cfg, None, DEFAULT_COMMAND_TOPIC_PREFIX.to_string())
+}
+
+/// Build the versioned HTTP router backed by a multi-shard [`ShardRouter`] and
+/// an event-driven per-shard Pulsar command bus (`DR-21`, `TR-19`).
+pub fn router_with_shards_and_commands(
+    shards: ShardRouter,
+    cfg: ApiConfig,
+    command_bus: Arc<dyn AsyncCommandPublisher>,
+    command_topic_prefix: String,
+) -> Router {
+    build_router(shards, cfg, Some(command_bus), command_topic_prefix)
+}
+
+fn build_router(
+    shards: ShardRouter,
+    cfg: ApiConfig,
+    command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
+    command_topic_prefix: String,
+) -> Router {
+    let pool = shards.default_pool().clone();
     let state = AppState {
         pool,
+        shards,
         auth_hmac_secret: cfg.auth_hmac_secret,
+        command_bus,
+        command_topic_prefix,
         metrics: Arc::new(ApiMetrics::default()),
     };
     Router::new()
@@ -186,19 +267,30 @@ async fn healthz() -> Json<serde_json::Value> {
 }
 
 async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|_| ApiError::service_unavailable("database is not ready"))?;
-    // S9: verify migrations are applied — check that the movements table exists.
-    let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('movements')::text")
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|_| ApiError::service_unavailable("database is not ready"))?;
-    if migrated.is_none() {
-        return Err(ApiError::service_unavailable("migrations not applied"));
+    for (shard_id, pool) in state.shards.all_shards() {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| {
+                ApiError::service_unavailable(format!("shard '{shard_id}' database is not ready"))
+            })?;
+        // S9: verify migrations are applied — check that the movements table exists.
+        let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('movements')::text")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| {
+                ApiError::service_unavailable(format!("shard '{shard_id}' database is not ready"))
+            })?;
+        if migrated.is_none() {
+            return Err(ApiError::service_unavailable(format!(
+                "migrations not applied on shard '{shard_id}'"
+            )));
+        }
     }
-    Ok(Json(serde_json::json!({ "status": "ready" })))
+    Ok(Json(serde_json::json!({
+        "status": "ready",
+        "shards": state.shards.shard_count(),
+    })))
 }
 
 async fn metrics(
@@ -207,21 +299,30 @@ async fn metrics(
     let reqs = state.metrics.requests_total.load(Ordering::Relaxed);
     let errs = state.metrics.errors_total.load(Ordering::Relaxed);
     // R9: never fabricate a gauge — a DB failure is a 503, not a zero.
-    let (unpublished, oldest_age_seconds): (i64, i64) = sqlx::query_as(
-        "SELECT count(*)::bigint, \
-                coalesce(extract(epoch FROM (now() - min(created_at)))::bigint, 0) \
-         FROM event_outbox WHERE published_at IS NULL",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|_| ApiError::service_unavailable("database is not ready"))?;
+    let mut unpublished_total: i64 = 0;
+    let mut oldest_age_seconds: i64 = 0;
+    for (_shard_id, pool) in state.shards.all_shards() {
+        let (unpublished, age): (i64, i64) = sqlx::query_as(
+            "SELECT count(*)::bigint, \
+                    coalesce(extract(epoch FROM (now() - min(created_at)))::bigint, 0) \
+             FROM event_outbox WHERE published_at IS NULL",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|_| ApiError::service_unavailable("database is not ready"))?;
+        unpublished_total += unpublished;
+        oldest_age_seconds = oldest_age_seconds.max(age);
+    }
+    let shard_count = state.shards.shard_count();
     let body = format!(
         "# TYPE corebank_http_requests_total counter\n\
          corebank_http_requests_total {reqs}\n\
          # TYPE corebank_http_errors_total counter\n\
          corebank_http_errors_total {errs}\n\
+         # TYPE corebank_shards_total gauge\n\
+         corebank_shards_total {shard_count}\n\
          # TYPE corebank_outbox_unpublished_events gauge\n\
-         corebank_outbox_unpublished_events {unpublished}\n\
+         corebank_outbox_unpublished_events {unpublished_total}\n\
          # TYPE corebank_outbox_oldest_unpublished_age_seconds gauge\n\
          corebank_outbox_oldest_unpublished_age_seconds {oldest_age_seconds}\n"
     );
@@ -244,12 +345,33 @@ async fn register_tenant(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(body): Json<RegisterTenantPayload>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    tenancy::register_tenant(&state.pool, &body.tenant_key, &body.name, &auth.principal).await?;
+) -> Result<Response, ApiError> {
+    if let Some(bus) = &state.command_bus {
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &body.tenant_key,
+                Uuid::now_v7().to_string(),
+                auth.principal,
+                None,
+                LedgerCommand::RegisterTenant {
+                    tenant_key: body.tenant_key.clone(),
+                    name: body.name,
+                },
+            )
+            .await;
+    }
+    let pool = state.pool_for(&body.tenant_key);
+    tenancy::register_tenant(pool, &body.tenant_key, &body.name, &auth.principal).await?;
     Ok((
         StatusCode::CREATED,
-        Json(serde_json::json!({ "tenant_key": body.tenant_key, "status": "active" })),
-    ))
+        Json(serde_json::json!({
+            "tenant_key": body.tenant_key,
+            "shard": state.shards.shard_id_for_tenant(&body.tenant_key),
+            "status": "active",
+        })),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,7 +401,7 @@ async fn open_account(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(body): Json<OpenAccountPayload>,
-) -> Result<(StatusCode, Json<OpenAccountResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let initial_funding = match body.initial_funding {
         Some(m) => {
             let ccy = Currency::parse(&m.currency)?;
@@ -287,8 +409,31 @@ async fn open_account(
         }
         None => None,
     };
+    if let Some(bus) = &state.command_bus {
+        let (initial_amount, initial_currency) = match initial_funding {
+            Some(m) => (Some(m.amount), Some(m.currency.code().to_string())),
+            None => (None, None),
+        };
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &auth.tenant_key,
+                Uuid::now_v7().to_string(),
+                auth.principal,
+                None,
+                LedgerCommand::OpenAccount {
+                    product_code: body.product_code,
+                    legal_owner: body.legal_owner,
+                    beneficial_owners: body.beneficial_owners,
+                    initial_amount,
+                    initial_currency,
+                    opened_on: body.opened_on,
+                },
+            )
+            .await;
+    }
     let opened = accounts::open_account_in_tenant(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         &auth.tenant_key,
         OpenAccountRequest {
             product_code: body.product_code,
@@ -307,7 +452,8 @@ async fn open_account(
             identifier: opened.identifier,
             status: "open".to_string(),
         }),
-    ))
+    )
+        .into_response())
 }
 
 #[derive(Debug, Serialize)]
@@ -324,9 +470,9 @@ async fn get_balance(
     auth: AuthContext,
     Path((account_id, currency)): Path<(Uuid, String)>,
 ) -> Result<Json<BalanceResponse>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let ccy = Currency::parse(&currency)?;
-    let view = deposits::balance_view(&state.pool, account_id, ccy).await?;
+    let view = deposits::balance_view(state.pool_for(&auth.tenant_key), account_id, ccy).await?;
     Ok(Json(BalanceResponse {
         account_id,
         currency: ccy.code().to_string(),
@@ -359,9 +505,9 @@ async fn get_audit_trail(
     Path(account_id): Path<Uuid>,
     Query(q): Query<DateRangeQuery>,
 ) -> Result<Json<Vec<AuditEntryResponse>>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let entries = audit::trail(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         TrailRequest {
             account_id,
             from: q.from,
@@ -411,10 +557,10 @@ async fn get_statement(
     Path(account_id): Path<Uuid>,
     Query(q): Query<StatementQuery>,
 ) -> Result<Json<StatementResponse>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let ccy = Currency::parse(&q.currency)?;
     let st = statements::statement(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         StatementRequest {
             account_id,
             currency: ccy,
@@ -455,13 +601,34 @@ async fn record_deposit(
     header_key: IdempotencyKey,
     Path(account_id): Path<Uuid>,
     Json(body): Json<DepositPayload>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+) -> Result<Response, ApiError> {
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let ccy = Currency::parse(&body.currency)?;
     let money = Money::new(body.amount, ccy)?;
+    if let Some(bus) = &state.command_bus {
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &auth.tenant_key,
+                idempotency_key,
+                auth.principal,
+                Some(account_id),
+                LedgerCommand::RecordDeposit {
+                    account_id,
+                    amount: money.amount,
+                    currency: money.currency.code().to_string(),
+                    channel: body.channel,
+                    counterparty: body.counterparty,
+                    value_date: body.value_date,
+                    booking_date: body.booking_date,
+                    source_of_funds: body.source_of_funds,
+                },
+            )
+            .await;
+    }
     let mv = deposits::deposit(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         DepositRequest {
             account_id,
             money,
@@ -484,7 +651,8 @@ async fn record_deposit(
             "amount": mv.amount,
             "status": format!("{:?}", mv.status).to_lowercase(),
         })),
-    ))
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -502,9 +670,9 @@ async fn add_beneficiary(
     Json(body): Json<AddBeneficiaryPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     auth.require_step_up("beneficiary creation")?;
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let benef = payments::add_beneficiary(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         AddBeneficiaryRequest {
             account_id,
             name: body.name,
@@ -540,11 +708,31 @@ async fn submit_payment(
     header_key: IdempotencyKey,
     Path(account_id): Path<Uuid>,
     Json(body): Json<SubmitPaymentPayload>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+) -> Result<Response, ApiError> {
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
+    if let Some(bus) = &state.command_bus {
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &auth.tenant_key,
+                idempotency_key,
+                auth.principal,
+                Some(account_id),
+                LedgerCommand::SubmitPayment {
+                    account_id,
+                    beneficiary_id: body.beneficiary_id,
+                    currency: body.currency,
+                    amount: body.amount,
+                    reference: body.reference,
+                    instant_requested: body.instant_requested,
+                    accept_post_funding: body.accept_post_funding,
+                },
+            )
+            .await;
+    }
     let sub = payments::submit_payment(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         SubmitPaymentRequest {
             account_id,
             beneficiary_id: body.beneficiary_id,
@@ -566,7 +754,8 @@ async fn submit_payment(
             "fee_total": sub.fee_total,
             "reservation_movement_id": sub.reservation_movement_id,
         })),
-    ))
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -591,10 +780,10 @@ async fn submit_batch(
     Path(account_id): Path<Uuid>,
     Json(body): Json<SubmitBatchPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let res = batches::submit_batch(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         SubmitBatchRequest {
             account_id,
             currency: body.currency,
@@ -640,9 +829,9 @@ async fn create_schedule(
     Path(account_id): Path<Uuid>,
     Json(body): Json<CreateSchedulePayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let sched = payments::create_schedule(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         CreateScheduleRequest {
             account_id,
             beneficiary_id: body.beneficiary_id,
@@ -673,10 +862,27 @@ async fn freeze_account(
     auth: AuthContext,
     Path(account_id): Path<Uuid>,
     Json(body): Json<FreezePayload>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+) -> Result<Response, ApiError> {
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    if let Some(bus) = &state.command_bus {
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &auth.tenant_key,
+                Uuid::now_v7().to_string(),
+                auth.principal,
+                Some(account_id),
+                LedgerCommand::FreezeAccount {
+                    account_id,
+                    reason: body.reason,
+                    scope: body.scope,
+                    duration_hours: body.duration_hours,
+                },
+            )
+            .await;
+    }
     let id = fraud::freeze_account(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         FreezeRequest {
             account_id,
             reason: body.reason,
@@ -686,21 +892,34 @@ async fn freeze_account(
         },
     )
     .await?;
-    Ok(Json(serde_json::json!({ "freeze_id": id })))
+    Ok(Json(serde_json::json!({ "freeze_id": id })).into_response())
 }
 
 async fn release_hold(
     State(state): State<AppState>,
     auth: AuthContext,
     Path((account_id, hold_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     auth.require_step_up("fraud hold release")?;
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
-    fraud::release_hold(&state.pool, hold_id, &auth.principal).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    if let Some(bus) = &state.command_bus {
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &auth.tenant_key,
+                Uuid::now_v7().to_string(),
+                auth.principal,
+                Some(account_id),
+                LedgerCommand::ReleaseHold { hold_id },
+            )
+            .await;
+    }
+    fraud::release_hold(state.pool_for(&auth.tenant_key), hold_id, &auth.principal).await?;
     Ok(Json(serde_json::json!({
         "hold_id": hold_id,
         "released": true,
-    })))
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -715,10 +934,10 @@ async fn accrue_interest(
     Path(account_id): Path<Uuid>,
     Json(body): Json<AccrueInterestPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let currency = Currency::parse(&body.currency)?;
     let acc = interest::accrue_day(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         AccrualRequest {
             account_id,
             currency,
@@ -745,10 +964,10 @@ async fn capitalise_interest(
     Path(account_id): Path<Uuid>,
     Json(body): Json<CapitaliseInterestPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let currency = Currency::parse(&body.currency)?;
     let posting = interest::capitalise_month(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         CapitaliseRequest {
             account_id,
             currency,
@@ -778,13 +997,29 @@ async fn close_account(
     auth: AuthContext,
     Path(account_id): Path<Uuid>,
     Json(body): Json<CloseAccountPayload>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+) -> Result<Response, ApiError> {
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     if let Some(residual) = body.residual_account {
-        verify_account_tenant(&state.pool, &auth, residual).await?;
+        verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, residual).await?;
+    }
+    if let Some(bus) = &state.command_bus {
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &auth.tenant_key,
+                Uuid::now_v7().to_string(),
+                auth.principal,
+                Some(account_id),
+                LedgerCommand::CloseAccount {
+                    account_id,
+                    residual_account: body.residual_account,
+                    on_date: body.on_date,
+                },
+            )
+            .await;
     }
     let res = lifecycle::close_account(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         CloseAccountRequest {
             account_id,
             residual_account: body.residual_account,
@@ -798,7 +1033,8 @@ async fn close_account(
         "holds_released": res.holds_released,
         "pending_payments_failed": res.pending_payments_failed,
         "schedules_cancelled": res.schedules_cancelled,
-    })))
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -817,11 +1053,11 @@ async fn quote_conversion(
     Path(account_id): Path<Uuid>,
     Json(body): Json<QuoteConversionPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let from_currency = Currency::parse(&body.from_currency)?;
     let to_currency = Currency::parse(&body.to_currency)?;
     let quote = conversion::quote_conversion(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         QuoteRequest {
             account_id,
             from_currency,
@@ -862,14 +1098,14 @@ async fn execute_conversion(
     let quote_account: Option<Uuid> =
         sqlx::query_scalar("SELECT account_id FROM fx_quotes WHERE id = $1")
             .bind(body.quote_id)
-            .fetch_optional(&state.pool)
+            .fetch_optional(state.pool_for(&auth.tenant_key))
             .await
             .map_err(crate::error::Error::from)?;
     if let Some(acct_id) = quote_account {
-        verify_account_tenant(&state.pool, &auth, acct_id).await?;
+        verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, acct_id).await?;
     }
     let res = conversion::execute_conversion(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         ExecuteRequest {
             quote_id: body.quote_id,
             idempotency_key,
@@ -903,14 +1139,33 @@ async fn execute_transfer(
     auth: AuthContext,
     header_key: IdempotencyKey,
     Json(body): Json<TransferPayload>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, body.from_account).await?;
-    verify_account_tenant(&state.pool, &auth, body.to_account).await?;
+) -> Result<Response, ApiError> {
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.from_account).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.to_account).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let ccy = Currency::parse(&body.currency)?;
     let money = Money::new(body.amount, ccy)?;
+    if let Some(bus) = &state.command_bus {
+        return state
+            .publish_command(
+                bus.as_ref(),
+                &auth.tenant_key,
+                idempotency_key,
+                auth.principal,
+                Some(body.from_account),
+                LedgerCommand::ExecuteTransfer {
+                    from_account: body.from_account,
+                    to_account: body.to_account,
+                    amount: money.amount,
+                    currency: money.currency.code().to_string(),
+                    reference: body.reference,
+                    value_date: body.value_date,
+                },
+            )
+            .await;
+    }
     let res = transfers::transfer(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         TransferRequest {
             from_account: body.from_account,
             to_account: body.to_account,
@@ -929,7 +1184,8 @@ async fn execute_transfer(
             "credit_movement_id": res.credit_movement_id,
             "duplicated": res.duplicated,
         })),
-    ))
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -959,7 +1215,7 @@ async fn set_limit(
     };
     let reference_currency = Currency::parse(&body.reference_currency)?;
     let id = limits::set_limit(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         SetLimitRequest {
             tenant_key: auth.tenant_key,
             customer_id: body.customer_id,
@@ -1009,7 +1265,7 @@ async fn set_fee_policy(
         }
     };
     let id = fees::set_fee_policy(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         SetFeePolicyRequest {
             tenant_key: auth.tenant_key,
             product_code: body.product_code,
@@ -1045,7 +1301,7 @@ async fn submit_change_request(
     Json(body): Json<SubmitChangePayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let id = change_authority::submit_change(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         &SubmitChangeRequest {
             tenant_key: auth.tenant_key,
             change_class: body.change_class,
@@ -1070,7 +1326,7 @@ async fn approve_change_request(
     let req_tenant: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM tenant_change_requests WHERE id = $1")
             .bind(request_id)
-            .fetch_optional(&state.pool)
+            .fetch_optional(state.pool_for(&auth.tenant_key))
             .await
             .map_err(crate::error::Error::from)?;
     if let Some(t) = req_tenant
@@ -1082,7 +1338,7 @@ async fn approve_change_request(
         )));
     }
     change_authority::approve_change(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         &ApproveChangeRequest {
             request_id,
             approver: auth.principal,
@@ -1105,9 +1361,9 @@ async fn raise_dispute(
     auth: AuthContext,
     Json(body): Json<RaiseDisputePayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, body.account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
     let dispute_id = disputes::raise_dispute(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         RaiseDisputeRequest {
             account_id: body.account_id,
             movement_id: body.movement_id,
@@ -1139,9 +1395,9 @@ async fn file_reimbursement_claim(
     auth: AuthContext,
     Json(body): Json<FileClaimPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(&state.pool, &auth, body.account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
     let id = reimbursement::file_claim(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         FileClaimRequest {
             market: body.market,
             account_id: body.account_id,
@@ -1175,7 +1431,7 @@ async fn decide_reimbursement_claim(
     let claim_tenant: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM reimbursement_claims WHERE id = $1")
             .bind(claim_id)
-            .fetch_optional(&state.pool)
+            .fetch_optional(state.pool_for(&auth.tenant_key))
             .await
             .map_err(crate::error::Error::from)?;
     if let Some(t) = claim_tenant
@@ -1197,7 +1453,7 @@ async fn decide_reimbursement_claim(
         }
     };
     reimbursement::decide_claim(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         DecideClaimRequest {
             claim_id,
             outcome,
@@ -1222,7 +1478,7 @@ async fn receive_migration_book(
     Json(body): Json<ReceiveBookPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let batch_id = migration::receive_book(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         ReceiveBookRequest {
             tenant: auth.tenant_key,
             source_name: body.source_name,
@@ -1265,8 +1521,8 @@ async fn dry_run_migration_book(
     auth: AuthContext,
     Path(batch_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
-    let report = migration::dry_run(&state.pool, batch_id).await?;
+    verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
+    let report = migration::dry_run(state.pool_for(&auth.tenant_key), batch_id).await?;
     Ok(Json(serde_json::json!({
         "batch_id": report.batch_id,
         "commit_ready": report.commit_ready,
@@ -1282,8 +1538,9 @@ async fn commit_migration_book(
     Path(batch_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require_step_up("migration commit")?;
-    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
-    let res = migration::commit_batch(&state.pool, batch_id, &auth.principal).await?;
+    verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
+    let res = migration::commit_batch(state.pool_for(&auth.tenant_key), batch_id, &auth.principal)
+        .await?;
     Ok(Json(serde_json::json!({
         "batch_id": res.batch_id,
         "accounts_created": res.accounts_created,
@@ -1328,9 +1585,9 @@ async fn record_scheme_status(
     Path(payment_id): Path<Uuid>,
     Json(body): Json<SchemeStatusPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_payment_tenant(&state.pool, &auth, payment_id).await?;
+    verify_payment_tenant(state.pool_for(&auth.tenant_key), &auth, payment_id).await?;
     let view = payments::record_scheme_status(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         RecordSchemeStatusRequest {
             payment_id,
             scheme: body.scheme,
@@ -1355,8 +1612,8 @@ async fn get_payment_status(
     auth: AuthContext,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_payment_tenant(&state.pool, &auth, payment_id).await?;
-    let view = payments::payment_status(&state.pool, payment_id).await?;
+    verify_payment_tenant(state.pool_for(&auth.tenant_key), &auth, payment_id).await?;
+    let view = payments::payment_status(state.pool_for(&auth.tenant_key), payment_id).await?;
     Ok(Json(serde_json::json!({
         "payment_id": view.payment_id,
         "state": view.state,
@@ -1379,9 +1636,9 @@ async fn record_payment_return(
     Path(payment_id): Path<Uuid>,
     Json(body): Json<PaymentReturnPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_payment_tenant(&state.pool, &auth, payment_id).await?;
+    verify_payment_tenant(state.pool_for(&auth.tenant_key), &auth, payment_id).await?;
     let res = payments::record_payment_return(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         RecordReturnRequest {
             payment_id,
             reason: body.reason,
@@ -1402,8 +1659,8 @@ async fn list_beneficiaries(
     auth: AuthContext,
     Path(account_id): Path<Uuid>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    verify_account_tenant(&state.pool, &auth, account_id).await?;
-    let list = payments::list_beneficiaries(&state.pool, account_id).await?;
+    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    let list = payments::list_beneficiaries(state.pool_for(&auth.tenant_key), account_id).await?;
     Ok(Json(
         list.into_iter()
             .map(|b| {
@@ -1435,9 +1692,9 @@ async fn stage_migration_opening(
     Path(batch_id): Path<Uuid>,
     Json(body): Json<StageOpeningPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
+    verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     migration::stage_account_opening(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         StageOpeningRequest {
             batch_id,
             source_account_id: body.source_account_id,
@@ -1469,7 +1726,7 @@ async fn stage_migration_control_total(
     Path(batch_id): Path<Uuid>,
     Json(body): Json<StageControlTotalPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
+    verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     let scope = match body.scope.as_str() {
         "account" => ControlTotalScope::Account,
         "currency" => ControlTotalScope::Currency,
@@ -1482,7 +1739,7 @@ async fn stage_migration_control_total(
         }
     };
     migration::stage_control_total(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         StageControlTotalRequest {
             batch_id,
             scope,
@@ -1511,9 +1768,9 @@ async fn declare_migration_exception(
     Json(body): Json<DeclareExceptionPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require_step_up("migration exception declaration")?;
-    verify_batch_tenant(&state.pool, &auth, batch_id).await?;
+    verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     migration::declare_migration_exception(
-        &state.pool,
+        state.pool_for(&auth.tenant_key),
         batch_id,
         &body.scope,
         &body.reason,
