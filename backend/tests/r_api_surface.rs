@@ -40,6 +40,7 @@ async fn idempotency_key_header_is_accepted_and_empty_header_is_400() {
                 .header("content-type", "application/json")
                 .header("x-principal", "teller")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "ops_agent")
                 .header("Idempotency-Key", "hdr-dep-1")
                 .body(Body::from(
                     json!({
@@ -67,6 +68,7 @@ async fn idempotency_key_header_is_accepted_and_empty_header_is_400() {
                 .header("content-type", "application/json")
                 .header("x-principal", "teller")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "ops_agent")
                 .header("Idempotency-Key", "  ")
                 .body(Body::from(
                     json!({
@@ -123,6 +125,7 @@ async fn payment_lifecycle_is_reachable_over_http() {
             .header("content-type", "application/json")
             .header("x-principal", "customer")
             .header("x-tenant-key", "platform")
+            .header("x-role", "platform_admin")
             .body(Body::from(body.to_string()))
             .unwrap();
         if step_up {
@@ -161,6 +164,7 @@ async fn payment_lifecycle_is_reachable_over_http() {
                 .uri(format!("/v1/accounts/{acct}/beneficiaries"))
                 .header("x-principal", "customer")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "platform_admin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -214,6 +218,7 @@ async fn payment_lifecycle_is_reachable_over_http() {
                 .uri(format!("/v1/payments/{payment_id}"))
                 .header("x-principal", "customer")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "platform_admin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -258,6 +263,7 @@ async fn migration_openings_and_control_totals_stage_over_http() {
                 .header("content-type", "application/json")
                 .header("x-principal", "migrator")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "migration_admin")
                 .body(Body::from(
                     json!({
                         "source_name": "legacy",
@@ -289,6 +295,7 @@ async fn migration_openings_and_control_totals_stage_over_http() {
                 .header("content-type", "application/json")
                 .header("x-principal", "migrator")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "migration_admin")
                 .body(Body::from(
                     json!({
                         "source_account_id": "SRC-1",
@@ -313,6 +320,7 @@ async fn migration_openings_and_control_totals_stage_over_http() {
                 .header("content-type", "application/json")
                 .header("x-principal", "migrator")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "migration_admin")
                 .body(Body::from(
                     json!({
                         "scope": "currency",

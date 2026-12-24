@@ -63,20 +63,35 @@ async fn find_original<'e, E>(
     pool: E,
     tenant_key: &str,
     key: &str,
+    expected_hash: &str,
 ) -> Result<Option<TransferResult>>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let row =
-        sqlx::query("SELECT result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2")
-            .bind(tenant_key)
-            .bind(key)
-            .fetch_optional(pool)
-            .await?;
+    let row = sqlx::query(
+        "SELECT kind, result FROM operations WHERE tenant_key = $1 AND idempotency_key = $2",
+    )
+    .bind(tenant_key)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
     let Some(row) = row else {
         return Ok(None);
     };
+    let kind: String = row.try_get("kind")?;
+    if kind != "transfer" {
+        return Err(Error::refused(
+            "this idempotency key was used for a different operation kind (TR-14)",
+        ));
+    }
     let result: serde_json::Value = row.try_get("result")?;
+    if let Some(stored_hash) = result["request_hash"].as_str()
+        && stored_hash != expected_hash
+    {
+        return Err(Error::refused(
+            "this idempotency key was used with a different transfer payload (TR-14)",
+        ));
+    }
     let parse = |field: &str| {
         result[field]
             .as_str()
@@ -184,8 +199,20 @@ pub async fn transfer(pool: &PgPool, req: TransferRequest) -> Result<TransferRes
     // FR-411 / TR-14: a duplicate resubmission within the tenant returns
     // the original outcome — a committed command is past the point of
     // irrevocability (FR-105), so the replay never re-asks authority.
+    // H-4 / TR-14: compute deterministic request hash so reusing an
+    // idempotency key for a different account/kind/payload is refused.
+    let request_hash = format!(
+        "transfer|{}|{}|{}|{}|{}",
+        req.from_account,
+        req.to_account,
+        req.money.currency.code(),
+        req.money.amount.normalize(),
+        req.reference.as_deref().unwrap_or("")
+    );
     let tenant = tenancy::require_active_account_tenant(pool, req.from_account).await?;
-    if let Some(original) = find_original(pool, &tenant, &req.idempotency_key).await? {
+    if let Some(original) =
+        find_original(pool, &tenant, &req.idempotency_key, &request_hash).await?
+    {
         return Ok(original);
     }
 
@@ -251,8 +278,19 @@ pub(crate) async fn transfer_inner(
     // FR-411 / TR-14: a duplicate resubmission within the tenant returns
     // the original outcome — the approval rail's replay takes the same
     // rail as the direct path.
+    // H-4 / TR-14: deterministic request hash binding replay to payload.
+    let request_hash = format!(
+        "transfer|{}|{}|{}|{}|{}",
+        req.from_account,
+        req.to_account,
+        req.money.currency.code(),
+        req.money.amount.normalize(),
+        req.reference.as_deref().unwrap_or("")
+    );
     let tenant = tenancy::require_active_account_tenant(pool, req.from_account).await?;
-    if let Some(original) = find_original(pool, &tenant, &req.idempotency_key).await? {
+    if let Some(original) =
+        find_original(pool, &tenant, &req.idempotency_key, &request_hash).await?
+    {
         return Ok(original);
     }
 
@@ -331,9 +369,49 @@ pub(crate) async fn transfer_inner(
     // before touching balances. The loser replays the stored outcome
     // instead of racing to a unique-key 23505 at commit.
     tenancy::lock_idempotency_key(&mut *tx, &tenant, &req.idempotency_key).await?;
-    if let Some(original) = find_original(&mut *tx, &tenant, &req.idempotency_key).await? {
+    if let Some(original) =
+        find_original(&mut *tx, &tenant, &req.idempotency_key, &request_hash).await?
+    {
         tx.rollback().await?;
         return Ok(original);
+    }
+
+    // WS 2.3 / M-1: lock the source and destination accounts FOR SHARE in
+    // deterministic UUID order and re-verify lifecycle & operating instructions
+    // inside the transaction so a concurrent freeze/closure cannot race past
+    // the pool-level checks above.
+    let (first_lock, second_lock) = if req.from_account <= req.to_account {
+        (req.from_account, req.to_account)
+    } else {
+        (req.to_account, req.from_account)
+    };
+    sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR SHARE")
+        .bind(first_lock)
+        .fetch_optional(&mut *tx)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR SHARE")
+        .bind(second_lock)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let from_status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(req.from_account)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("source account {}", req.from_account)))?;
+    if from_status != "open" {
+        return Err(Error::refused(format!(
+            "source account is {from_status}; transfers require open accounts"
+        )));
+    }
+    let to_status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(req.to_account)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("destination account {}", req.to_account)))?;
+    if to_status != "open" {
+        return Err(Error::refused(format!(
+            "destination account is {to_status}; transfers require open accounts"
+        )));
     }
 
     // WS 2.3 / FR-505: the availability check above is a fast path — it is
@@ -395,7 +473,7 @@ pub(crate) async fn transfer_inner(
     // commit together or not at all. FR-503: internal finality is immediate;
     // both legs are cleared at submission, no scheme in the path.
     let (debit_seq, debit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         debit_id,
         req.from_account,
         req.money.currency.code(),
@@ -427,7 +505,7 @@ pub(crate) async fn transfer_inner(
     .await?;
 
     let (credit_seq, credit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         credit_id,
         req.to_account,
         req.money.currency.code(),
@@ -487,6 +565,8 @@ pub(crate) async fn transfer_inner(
         serde_json::json!({
             "debit_movement_id": debit_id.to_string(),
             "credit_movement_id": credit_id.to_string(),
+            "from_account": req.from_account.to_string(),
+            "request_hash": request_hash,
         }),
     )
     .await?;
@@ -666,7 +746,7 @@ pub async fn reverse_transfer(
 
     // The mirror of the original: debit the destination, credit the source.
     let (rev_debit_seq, rev_debit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         rev_debit,
         dest_account,
         currency.code(),
@@ -698,7 +778,7 @@ pub async fn reverse_transfer(
     .await?;
 
     let (rev_credit_seq, rev_credit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         rev_credit,
         source_account,
         currency.code(),

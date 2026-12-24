@@ -1,4 +1,4 @@
-.PHONY: up down ps logs psql build run test fmt clippy check migrate emu-start emu-stop
+.PHONY: up down ps logs psql build run test fmt clippy check migrate db-security-verify emu-start emu-stop
 
 COMPOSE := docker compose -f dev/docker-compose.yml --env-file dev/.env
 
@@ -42,6 +42,9 @@ check: fmt clippy ## run fmt check and clippy
 
 migrate: ## run sqlx migrations against DATABASE_URL
 	cargo sqlx migrate run --source backend/migrations
+
+db-security-verify: ## bootstrap DB roles and verify immutability + RLS in cb-postgres
+	./backend/scripts/bootstrap_db_security.sh --docker cb-postgres --db corebank_sec_verify --apply-schema --dev
 
 test:
 	cargo test --manifest-path backend/Cargo.toml

@@ -1,6 +1,6 @@
 # Core Banking — Database Schema Documentation
 
-The ledger database runs on **PostgreSQL 16** and comprises **58 tables** managed by versioned `sqlx` migrations in [backend/migrations/](file:///home/eddie/work/core-banking/backend/migrations/0001_initial_schema.sql) (`0001` through `0008`). [backend/schema.sql](file:///home/eddie/work/core-banking/backend/schema.sql) is kept in lockstep and verified by [schema_source_of_truth.rs](file:///home/eddie/work/core-banking/backend/tests/schema_source_of_truth.rs).
+The ledger database runs on **PostgreSQL 16** and comprises **58 tables** managed by versioned `sqlx` migrations in [backend/migrations/](file:///home/eddie/work/core-banking/backend/migrations/0001_initial_schema.sql) (`0001` through `0010`). [backend/schema.sql](file:///home/eddie/work/core-banking/backend/schema.sql) is kept in lockstep and verified by [schema_source_of_truth.rs](file:///home/eddie/work/core-banking/backend/tests/schema_source_of_truth.rs).
 
 ---
 
@@ -51,7 +51,7 @@ erDiagram
 | `accounts` | `id` | Customer accounts (`product_id`, `identifier`, `status`, `operating_instructions`, `dormancy_status`, `closed_on`). |
 | `ownership_relationships` | `id` | Versioned, time-bounded ownership/related-party evidence between `from_account` and `to_account`. |
 | `account_owners` | `(account_id, party_id)` | Legal and beneficial owners per account (`role`). |
-| `balances` | `(account_id, currency)` | Per-account, per-currency balance buckets (`origin`, `created_on`, `market_marker`, `last_seq` for transactional movement chaining). |
+| `balances` | `(account_id, currency)` | Per-account, per-currency balance buckets (`origin`, `created_on`, `market_marker`, `last_seq` and `tip_mac` for hash-chained movement signing). |
 | `movements` | `id` | Append-only ledger movements (`account_id`, `currency`, `amount`, `direction`, `status`, `value_date`, `booking_date`, `channel`, `counterpart_movement_id`, `ownership_class`, `initiated_by`, `approved_by`, `chain_seq`, `row_mac`). |
 | `operations` | `(tenant_key, idempotency_key)` | Tenant-scoped command idempotency store (`result` JSONB, `created_at`). |
 | `suspense` | `id` | Unapplied/suspense items (`account_id`, `currency`, `amount`, `reason`, `status`). |
@@ -140,10 +140,12 @@ erDiagram
 
 ## 4. Database-Enforced Invariants & Triggers
 
-* **Append-Only Enforcement (`reject_mutation()`):** Installed on **16 tables** (`movements`, `audit_log`, `interest_terms`, `customer_limits`, `screening_overrides`, `dispute_events`, `fee_policies`, `migration_history`, `migration_documents`, `migration_exceptions`, `tenant_disclosures`, `tenant_change_approvals`, `interest_accruals`, `interest_postings`, `interest_adjustments`, and `event_outbox` / `event_outbox_p*`).
-  * `DELETE` is unconditionally rejected on all 16 tables.
-  * `movements` `UPDATE` is restricted to `status`/`reason` with an explicit transition allowlist (`received -> cleared|held|failed|cancelled`, `held -> cleared|failed|cancelled`, `cleared -> reversed`). `chain_seq` and `row_mac` are frozen at insertion (`0008_ledger_integrity_hmac.sql`).
+* **Append-Only Enforcement (`reject_mutation()` & `reject_truncate()`):** Installed on **16 tables** (`movements`, `audit_log`, `interest_terms`, `customer_limits`, `screening_overrides`, `dispute_events`, `fee_policies`, `migration_history`, `migration_documents`, `migration_exceptions`, `tenant_disclosures`, `tenant_change_approvals`, `interest_accruals`, `interest_postings`, `interest_adjustments`, and `event_outbox` / `event_outbox_p*`).
+  * `DELETE` and `TRUNCATE` (`0009_security_hardening.sql`) are unconditionally rejected on all 16 tables.
+  * `movements` `UPDATE` is restricted to `status`/`reason` with an explicit transition allowlist (`received -> cleared|held|failed|cancelled`, `held -> cleared|failed|cancelled`, `cleared -> reversed`, `cleared credit -> held`). `chain_seq` and `row_mac` are frozen at insertion (`0008_ledger_integrity_hmac.sql`).
   * `event_outbox` (including `event_outbox_p0`..`p15`) `UPDATE` is restricted strictly to setting `published_at` from `NULL` to non-`NULL`.
-* **Tamper-Evident Ledger Signing (`0008_ledger_integrity_hmac.sql`):** Each movement allocates a contiguous per-`(account_id, currency)` `chain_seq` from `balances.last_seq` inside the same ACID transaction and stores a 32-byte `HMAC-SHA256` `row_mac` keyed by `LEDGER_HMAC_SECRET`, indexed by `movements_account_currency_chain_seq_idx` to detect field tampering, middle deletions, and tail deletions.
+* **Hash-Chained Tamper-Evident Ledger Signing (`0008`/`0010`):** Each movement allocates a contiguous per-`(account_id, currency)` `chain_seq` from `balances.last_seq` inside the same ACID transaction, chains its `HMAC-SHA256` `row_mac` from the previous movement's `balances.tip_mac` using `LEDGER_HMAC_SECRET`, and updates `balances.tip_mac`. Verification uses constant-time `verify_slice` and detects field tampering, middle deletions, reordering, and tail deletions.
+* **Fee Uniqueness & Reimbursement SoD (`0009_security_hardening.sql`):** Partial unique index `movements_fee_unique_idx` enforces unique `(account_id, reference)` where `channel = 'fee'`; check constraint `reimbursement_claims_sod_chk` prevents `decided_by` from matching `raised_by`.
+* **Row-Level Security & Role Separation (`0010_ledger_prev_mac_and_rls.sql`, `backend/scripts/setup_db_roles.sql`):** RLS policies isolate **17 tenant-scoped tables** whenever `app.tenant_key` is set via `SET LOCAL app.tenant_key`. `setup_db_roles.sql` separates `corebank_migrator` (DDL owner) from least-privilege `corebank_app` (no `DELETE`, `TRUNCATE`, `TRIGGER`, or `REFERENCES`), verified automatically by `backend/scripts/bootstrap_db_security.sh` (`make db-security-verify` and CI).
 * **Audit Backfill Trigger (`audit_log_backfill_columns`):** Automatically populates `audit_log.account_id` and `audit_log.tenant_key` on `INSERT` when omitted (`0006_audit_backfill_trigger.sql`).
 * **Hot-Path Indexes:** Secondary indexes cover `event_outbox (seq) WHERE published_at IS NULL`, `event_outbox (tenant_key, account_id, seq)`, `event_outbox (movement_id)`, `audit_log (account_id, occurred_at, id)`, `audit_log (tenant_key, occurred_at, id)`, `payments (status, expected_by)`, `payment_schedules (status, next_run_date)`, `fee_policies`, and `customer_limits`.

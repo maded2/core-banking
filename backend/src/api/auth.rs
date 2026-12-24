@@ -1,8 +1,12 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
+use axum::response::IntoResponse as _;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -12,15 +16,114 @@ use crate::service::tenancy;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Minimum length in bytes for `AUTH_HMAC_SECRET` in non-dev deployments (C-1).
+pub const MIN_AUTH_SECRET_LEN: usize = 32;
+
+/// Maximum accepted clock skew in seconds for `x-auth-timestamp` (C-1).
+pub const MAX_AUTH_CLOCK_SKEW_SECS: i64 = 60;
+
+/// Maximum number of nonces retained in the in-memory replay cache.
+const MAX_REPLAY_CACHE_ENTRIES: usize = 100_000;
+
+/// Bounded in-memory replay cache keyed by `(nonce)` -> expiry unix timestamp.
+#[derive(Debug, Default, Clone)]
+pub struct ReplayCache {
+    seen: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+impl ReplayCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `nonce` until `expires_at`. Returns `false` if already seen and
+    /// unexpired (replay), or if the cache is saturated.
+    pub fn check_and_insert(&self, nonce: &str, now: i64, ttl_secs: i64) -> bool {
+        let Ok(mut map) = self.seen.lock() else {
+            return false;
+        };
+        if map.len() >= MAX_REPLAY_CACHE_ENTRIES {
+            map.retain(|_, exp| *exp >= now);
+            if map.len() >= MAX_REPLAY_CACHE_ENTRIES {
+                return false;
+            }
+        }
+        if let Some(&exp) = map.get(nonce)
+            && exp >= now
+        {
+            return false;
+        }
+        map.insert(nonce.to_string(), now + ttl_secs);
+        true
+    }
+}
+
+/// Reject identity header values containing delimiters or ASCII control characters.
+fn validate_identity_header(name: &str, raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::unauthorized(format!(
+            "missing or empty {name} header"
+        )));
+    }
+    if trimmed.contains('|') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ApiError::unauthorized(format!(
+            "invalid characters in {name} header"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// C-2: caller role extracted from signed `x-role` header.
+/// Defaults to `Customer` (least privilege) when omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Customer,
+    OpsAgent,
+    OpsApprover,
+    SchemeWebhook,
+    MigrationAdmin,
+    PlatformAdmin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Customer => "customer",
+            Role::OpsAgent => "ops_agent",
+            Role::OpsApprover => "ops_approver",
+            Role::SchemeWebhook => "scheme_webhook",
+            Role::MigrationAdmin => "migration_admin",
+            Role::PlatformAdmin => "platform_admin",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, ApiError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "customer" => Ok(Role::Customer),
+            "ops_agent" => Ok(Role::OpsAgent),
+            "ops_approver" => Ok(Role::OpsApprover),
+            "scheme_webhook" => Ok(Role::SchemeWebhook),
+            "migration_admin" => Ok(Role::MigrationAdmin),
+            "platform_admin" => Ok(Role::PlatformAdmin),
+            other => Err(ApiError::unauthorized(format!(
+                "invalid x-role header '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Authenticated caller context extracted from request headers.
 ///
-/// When `AUTH_HMAC_SECRET` is configured in `AppState`, `x-auth-timestamp` and
-/// `x-auth-signature` (hex HMAC-SHA256 over `principal|tenant_key|step_up|ts`)
-/// are verified to prevent header spoofing.
+/// When `AUTH_HMAC_SECRET` is configured in `AppState`, `x-auth-timestamp`,
+/// `x-auth-nonce`, and `x-auth-signature` (length-prefixed HMAC-SHA256 over
+/// principal, tenant, role, step_up, ts, nonce, method, path_and_query,
+/// idempotency_key, sha256(body)) are verified to prevent spoofing and replay.
 #[derive(Debug, Clone)]
 pub struct AuthContext {
     pub principal: String,
     pub tenant_key: String,
+    pub role: Role,
     pub step_up: bool,
 }
 
@@ -31,23 +134,24 @@ impl FromRequestParts<AppState> for AuthContext {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let principal = parts
+        let principal_raw = parts
             .headers
             .get("x-principal")
             .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiError::unauthorized("missing or empty x-principal header"))?
-            .to_string();
+            .ok_or_else(|| ApiError::unauthorized("missing or empty x-principal header"))?;
+        let principal = validate_identity_header("x-principal", principal_raw)?;
 
-        let tenant_key = parts
+        let tenant_raw = parts
             .headers
             .get("x-tenant-key")
             .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiError::unauthorized("missing or empty x-tenant-key header"))?
-            .to_string();
+            .ok_or_else(|| ApiError::unauthorized("missing or empty x-tenant-key header"))?;
+        let tenant_key = validate_identity_header("x-tenant-key", tenant_raw)?;
+
+        let role = match parts.headers.get("x-role").and_then(|v| v.to_str().ok()) {
+            Some(v) => Role::parse(v)?,
+            None => Role::Customer,
+        };
 
         let step_up = parts
             .headers
@@ -61,14 +165,14 @@ impl FromRequestParts<AppState> for AuthContext {
             })
             .unwrap_or(false);
 
-        // R5: signature verification is request-bound and runs in the
+        // R5 / C-1: signature verification is request-bound and runs in the
         // middleware `verify_signed_request` (it needs the body). Here we
-        // only extract the authenticated context. When no secret is
-        // configured the middleware refuses non-loopback deployments.
+        // only extract the authenticated context.
         let _ = state;
         Ok(Self {
             principal,
             tenant_key,
+            role,
             step_up,
         })
     }
@@ -83,32 +187,96 @@ impl AuthContext {
         }
         Ok(())
     }
+
+    pub fn require_role(&self, allowed: &[Role], action: &str) -> Result<(), ApiError> {
+        if !allowed.contains(&self.role) {
+            return Err(ApiError::forbidden(format!(
+                "role '{}' is not permitted for {action}",
+                self.role.as_str()
+            )));
+        }
+        Ok(())
+    }
 }
 
-/// R5: request-bound signature — binds the signed payload to the HTTP method,
-/// path and a SHA-256 of the body, so a captured signature cannot be replayed
-/// against another endpoint or with a doctored body.
+fn append_length_prefixed(out: &mut Vec<u8>, field: &str) {
+    out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    out.extend_from_slice(field.as_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonical_auth_payload(
+    principal: &str,
+    tenant_key: &str,
+    role: &str,
+    step_up: bool,
+    timestamp: i64,
+    nonce: &str,
+    method: &str,
+    path_and_query: &str,
+    idempotency_key: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let body_hash = sha256_hex(body);
+    let step_up_str = if step_up { "true" } else { "false" };
+    let ts_str = timestamp.to_string();
+    let mut payload = Vec::with_capacity(
+        principal.len()
+            + tenant_key.len()
+            + role.len()
+            + nonce.len()
+            + method.len()
+            + path_and_query.len()
+            + idempotency_key.len()
+            + body_hash.len()
+            + 104,
+    );
+    append_length_prefixed(&mut payload, principal);
+    append_length_prefixed(&mut payload, tenant_key);
+    append_length_prefixed(&mut payload, role);
+    append_length_prefixed(&mut payload, step_up_str);
+    append_length_prefixed(&mut payload, &ts_str);
+    append_length_prefixed(&mut payload, nonce);
+    append_length_prefixed(&mut payload, method);
+    append_length_prefixed(&mut payload, path_and_query);
+    append_length_prefixed(&mut payload, idempotency_key);
+    append_length_prefixed(&mut payload, &body_hash);
+    payload
+}
+
+/// R5 / C-1 / C-2: request-bound signature — length-prefixed HMAC-SHA256
+/// binding principal, tenant, role, step-up, timestamp, nonce, HTTP method,
+/// path+query, `Idempotency-Key`, and SHA-256 of the body.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_auth_signature_for(
     secret: &[u8],
     principal: &str,
     tenant_key: &str,
+    role: &str,
     step_up: bool,
     timestamp: i64,
+    nonce: &str,
     method: &str,
-    path: &str,
+    path_and_query: &str,
+    idempotency_key: &str,
     body: &[u8],
 ) -> String {
-    let body_hash = sha256_hex(body);
-    hmac_hex(
-        secret,
-        format!("{principal}|{tenant_key}|{step_up}|{timestamp}|{method}|{path}|{body_hash}")
-            .as_bytes(),
-    )
+    let payload = canonical_auth_payload(
+        principal,
+        tenant_key,
+        role,
+        step_up,
+        timestamp,
+        nonce,
+        method,
+        path_and_query,
+        idempotency_key,
+        body,
+    );
+    hmac_hex(secret, &payload)
 }
 
 fn hmac_hex(secret: &[u8], payload: &[u8]) -> String {
-    use sha2::Digest;
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key size");
     mac.update(payload);
     let bytes = mac.finalize().into_bytes();
@@ -117,12 +285,10 @@ fn hmac_hex(secret: &[u8], payload: &[u8]) -> String {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
-    let _ = <Sha256 as Digest>::digest(b"");
     out
 }
 
 fn sha256_hex(body: &[u8]) -> String {
-    use sha2::Digest;
     let d = Sha256::digest(body);
     let mut out = String::with_capacity(d.len() * 2);
     for b in d {
@@ -159,20 +325,54 @@ pub async fn verify_account_tenant(
     Ok(())
 }
 
-/// R5: request-bound HMAC verification middleware.
+/// C-2: verify tenant isolation AND (for `Role::Customer`) that
+/// `auth.principal` is either an owner or holds an active mandate on
+/// `account_id`. Internal ops/admin/webhook roles are scoped by tenant.
+pub async fn verify_account_access(
+    pool: &PgPool,
+    auth: &AuthContext,
+    account_id: Uuid,
+) -> Result<(), ApiError> {
+    verify_account_tenant(pool, auth, account_id).await?;
+    if auth.role != Role::Customer {
+        return Ok(());
+    }
+    let has_access: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM account_owners \
+           WHERE account_id = $1 AND party_id::text = $2 \
+         ) OR EXISTS ( \
+           SELECT 1 FROM account_mandates \
+           WHERE account_id = $1 AND principal = $2 \
+             AND (revoked_on IS NULL OR revoked_on > current_date) \
+         )",
+    )
+    .bind(account_id)
+    .bind(&auth.principal)
+    .fetch_one(pool)
+    .await
+    .map_err(crate::error::Error::from)?;
+    if !has_access {
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "account {account_id}"
+        ))));
+    }
+    Ok(())
+}
+
+/// R5 / C-1: request-bound HMAC verification middleware.
 ///
-/// Runs after routing so `req.uri().path()` is the matched path. Reads the
-/// body, verifies `x-auth-signature` over
-/// `principal|tenant|step_up|ts|METHOD|path|sha256(body)` when a secret is
-/// configured, and re-injects the body unchanged for the handler.
+/// Runs after routing. Reads the body, verifies `x-auth-signature` over the
+/// unambiguous length-prefixed canonical payload (including `Idempotency-Key`,
+/// `path_and_query`, and single-use `x-auth-nonce`), rejects replays via
+/// `state.replay_cache`, and re-injects the body unchanged for the handler.
 pub async fn verify_signed_request(
     State(state): State<crate::api::routes::AppState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    // Observability and health endpoints are unauthenticated: they are
-    // served on the internal listener and must stay scrapeable without
-    // credentials. Every /v1 route is authenticated.
+    // Observability and health endpoints stay unauthenticated for internal
+    // scraping. Every /v1 route is authenticated.
     if !request.uri().path().starts_with("/v1") {
         return next.run(request).await;
     }
@@ -185,7 +385,10 @@ pub async fn verify_signed_request(
         .get("x-principal")
         .and_then(|v| v.to_str().ok())
     {
-        Some(v) => v.trim().to_string(),
+        Some(v) => match validate_identity_header("x-principal", v) {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        },
         None => {
             return ApiError::unauthorized("missing or empty x-principal header").into_response();
         }
@@ -195,10 +398,20 @@ pub async fn verify_signed_request(
         .get("x-tenant-key")
         .and_then(|v| v.to_str().ok())
     {
-        Some(v) => v.trim().to_string(),
+        Some(v) => match validate_identity_header("x-tenant-key", v) {
+            Ok(t) => t,
+            Err(e) => return e.into_response(),
+        },
         None => {
             return ApiError::unauthorized("missing or empty x-tenant-key header").into_response();
         }
+    };
+    let role = match parts.headers.get("x-role").and_then(|v| v.to_str().ok()) {
+        Some(v) => match Role::parse(v) {
+            Ok(r) => r,
+            Err(e) => return e.into_response(),
+        },
+        None => Role::Customer,
     };
     let step_up = parts
         .headers
@@ -225,9 +438,26 @@ pub async fn verify_signed_request(
         Err(_) => return ApiError::unauthorized("invalid x-auth-timestamp").into_response(),
     };
     let now = Utc::now().timestamp();
-    if (now - ts).abs() > 300 {
+    if (now - ts).abs() > MAX_AUTH_CLOCK_SKEW_SECS {
         return ApiError::unauthorized("expired x-auth-timestamp").into_response();
     }
+    let nonce = match parts
+        .headers
+        .get("x-auth-nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(v) => v.to_string(),
+        None => return ApiError::unauthorized("missing x-auth-nonce header").into_response(),
+    };
+    let idempotency_key = parts
+        .headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     let sig_hex = match parts
         .headers
         .get("x-auth-signature")
@@ -247,42 +477,77 @@ pub async fn verify_signed_request(
         Ok(b) => b,
         Err(_) => return ApiError::unauthorized("unreadable request body").into_response(),
     };
-    let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key size");
-    mac.update(
-        format!(
-            "{principal}|{tenant_key}|{step_up}|{ts}|{}|{}|{}",
-            parts.method.as_str(),
-            parts.uri.path(),
-            sha256_hex(&body_bytes)
-        )
-        .as_bytes(),
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| parts.uri.path());
+    let payload = canonical_auth_payload(
+        &principal,
+        &tenant_key,
+        role.as_str(),
+        step_up,
+        ts,
+        &nonce,
+        parts.method.as_str(),
+        path_and_query,
+        &idempotency_key,
+        &body_bytes,
     );
+    let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key size");
+    mac.update(&payload);
     if mac.verify_slice(&sig_bytes).is_err() {
         return ApiError::unauthorized("invalid x-auth-signature").into_response();
+    }
+    let replay_key = format!("{tenant_key}\u{1f}{principal}\u{1f}{nonce}");
+    if !state
+        .replay_cache
+        .check_and_insert(&replay_key, now, MAX_AUTH_CLOCK_SKEW_SECS * 2)
+    {
+        return ApiError::unauthorized("replayed x-auth-nonce").into_response();
     }
     let rebuilt = axum::http::Request::from_parts(parts, axum::body::Body::from(body_bytes));
     next.run(rebuilt).await
 }
 
-// keep unused imports honest
-use axum::response::IntoResponse as _;
-
-/// R5: fail-closed startup guard. Returns an error when the API would listen
-/// on a non-loopback address without an HMAC secret — spoofing any principal
-/// and tenant would otherwise be one header away.
+/// R5 / C-1: fail-closed startup guard.
+///
+/// Refuses to start without a strong `AUTH_HMAC_SECRET` (`>= 32` bytes) on any
+/// listener unless `ALLOW_INSECURE_DEV_AUTH=true` is explicitly set on a
+/// loopback address.
 pub fn require_secure_listen_or_secret(
     listen_addr: std::net::SocketAddr,
     auth_secret: Option<&[u8]>,
 ) -> Result<(), String> {
+    let allow_insecure_dev = std::env::var("ALLOW_INSECURE_DEV_AUTH")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    require_secure_listen_or_secret_with_flag(listen_addr, auth_secret, allow_insecure_dev)
+}
+
+/// Explicit flag variant of [`require_secure_listen_or_secret`] for testing.
+pub fn require_secure_listen_or_secret_with_flag(
+    listen_addr: std::net::SocketAddr,
+    auth_secret: Option<&[u8]>,
+    allow_insecure_dev: bool,
+) -> Result<(), String> {
     let is_loopback = listen_addr.ip().is_loopback();
-    if !is_loopback && auth_secret.map(|s| s.is_empty()).unwrap_or(true) {
-        return Err(format!(
-            "refusing to listen on {listen_addr} without AUTH_HMAC_SECRET: \
+    match auth_secret.filter(|s| !s.is_empty()) {
+        Some(secret) => {
+            if secret.len() < MIN_AUTH_SECRET_LEN {
+                return Err(format!(
+                    "AUTH_HMAC_SECRET is too short ({} bytes); minimum required is {MIN_AUTH_SECRET_LEN} bytes",
+                    secret.len()
+                ));
+            }
+            Ok(())
+        }
+        None if is_loopback && allow_insecure_dev => Ok(()),
+        None => Err(format!(
+            "refusing to listen on {listen_addr} without AUTH_HMAC_SECRET (minimum {MIN_AUTH_SECRET_LEN} bytes): \
              any caller could spoof x-principal/x-tenant-key. Set AUTH_HMAC_SECRET, \
-             or bind to a loopback address for local development."
-        ));
+             or set ALLOW_INSECURE_DEV_AUTH=true on a loopback address for local development only."
+        )),
     }
-    Ok(())
 }
 
 /// R11: client-supplied idempotency key from the `Idempotency-Key` header.

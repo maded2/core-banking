@@ -356,7 +356,7 @@ pub async fn issue_provisional_credit(
         )));
     }
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         movement_id,
         account_id,
         &currency,

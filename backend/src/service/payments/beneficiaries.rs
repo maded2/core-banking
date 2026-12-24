@@ -2,6 +2,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::money::Currency;
 
 // ---------------------------------------------------------------------------
 
@@ -38,6 +39,29 @@ pub(crate) async fn add_beneficiary_as(
     exec: &mut sqlx::postgres::PgConnection,
     req: AddBeneficiaryRequest,
 ) -> Result<BeneficiaryView> {
+    // L-2: validate currency code and ensure the account belongs to an active
+    // tenant and is open before registering a beneficiary.
+    Currency::parse(&req.currency)?;
+    crate::service::tenancy::require_active_account_tenant(&mut *exec, req.account_id).await?;
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(req.account_id)
+        .fetch_optional(&mut *exec)
+        .await?;
+    match status.as_deref() {
+        Some("open") => {}
+        Some(other) => {
+            return Err(crate::error::Error::refused(format!(
+                "account is {other}; beneficiaries can only be added to open accounts"
+            )));
+        }
+        None => {
+            return Err(crate::error::Error::NotFound(format!(
+                "account {}",
+                req.account_id
+            )));
+        }
+    }
+
     // First-time vs previously used is decided by the database's own
     // uniqueness: (account, name, currency).
     let existing: Option<Uuid> = sqlx::query_scalar(

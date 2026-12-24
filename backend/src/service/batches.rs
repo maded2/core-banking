@@ -457,6 +457,23 @@ async fn resume_batch(
     req: &SubmitBatchRequest,
     fee: Decimal,
 ) -> Result<BatchResult> {
+    // H-4: lock the batch row FOR UPDATE and verify ownership so concurrent
+    // resume attempts serialize and another account cannot hijack the batch.
+    let mut lock_tx = pool.begin().await?;
+    let batch_owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT account_id FROM payment_batches WHERE id = $1 FOR UPDATE")
+            .bind(batch_id)
+            .fetch_optional(&mut *lock_tx)
+            .await?;
+    match batch_owner {
+        Some(owner) if owner == req.account_id => {}
+        _ => {
+            return Err(Error::refused(
+                "this idempotency key belongs to a different account's batch (TR-14)",
+            ));
+        }
+    }
+    lock_tx.commit().await?;
     payments::require_account_open(pool, req.account_id).await?;
     let rows = sqlx::query(
         "SELECT seq, beneficiary_id, amount, reference, outcome, rejection_reason, payment_id \

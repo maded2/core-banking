@@ -328,7 +328,7 @@ pub struct DecideClaimRequest {
 pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT tenant_key, market, currency, amount_claimed, status \
+        "SELECT tenant_key, market, currency, amount_claimed, raised_by, status \
          FROM reimbursement_claims WHERE id = $1 FOR UPDATE",
     )
     .bind(req.claim_id)
@@ -339,12 +339,19 @@ pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> 
     let market: String = row.try_get("market")?;
     let currency: String = row.try_get("currency")?;
     let amount: Decimal = row.try_get("amount_claimed")?;
+    let raised_by: String = row.try_get("raised_by")?;
     let status: String = row.try_get("status")?;
     // S-13: immutable evidence — a decision is made once.
     if status != "filed" {
         return Err(Error::refused(format!(
             "the claim is already {status} — decisions are immutable evidence (S-13)"
         )));
+    }
+    // C-2 / FR-802: segregation of duties — the claimant cannot decide their own claim.
+    if req.actor.trim() == raised_by.trim() {
+        return Err(Error::refused(
+            "the claimant cannot decide their own reimbursement claim — segregation of duties (FR-802)",
+        ));
     }
     let basis = req
         .decision_basis
@@ -528,7 +535,7 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     }
 
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         movement_id,
         account_id,
         &currency,

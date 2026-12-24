@@ -91,7 +91,8 @@ async fn api_enforces_auth_tenant_isolation_step_up_and_rfc9457_errors() {
                     .uri("/v1/tenants")
                     .header("content-type", "application/json")
                     .header("x-principal", "ops-admin")
-                    .header("x-tenant-key", t)
+                    .header("x-tenant-key", "platform")
+                    .header("x-role", "platform_admin")
                     .body(Body::from(
                         json!({ "tenant_key": t, "name": t }).to_string(),
                     ))
@@ -105,6 +106,8 @@ async fn api_enforces_auth_tenant_isolation_step_up_and_rfc9457_errors() {
         .await;
 
     // 2. Open account in tenant-a
+    let owner_a = Uuid::now_v7();
+    let owner_a_str = owner_a.to_string();
     let open_res = app
         .clone()
         .oneshot(
@@ -117,7 +120,7 @@ async fn api_enforces_auth_tenant_isolation_step_up_and_rfc9457_errors() {
                 .body(Body::from(
                     json!({
                         "product_code": "CURRENT",
-                        "legal_owner": Uuid::now_v7(),
+                        "legal_owner": owner_a,
                         "opened_on": "2026-01-01"
                     })
                     .to_string(),
@@ -158,7 +161,7 @@ async fn api_enforces_auth_tenant_isolation_step_up_and_rfc9457_errors() {
                 .method("POST")
                 .uri(format!("/v1/accounts/{acct_id}/beneficiaries"))
                 .header("content-type", "application/json")
-                .header("x-principal", "cust-a")
+                .header("x-principal", &owner_a_str)
                 .header("x-tenant-key", "tenant-a")
                 .body(Body::from(
                     json!({ "name": "Vendor", "currency": "GBP" }).to_string(),
@@ -176,7 +179,7 @@ async fn api_enforces_auth_tenant_isolation_step_up_and_rfc9457_errors() {
                 .method("POST")
                 .uri(format!("/v1/accounts/{acct_id}/beneficiaries"))
                 .header("content-type", "application/json")
-                .header("x-principal", "cust-a")
+                .header("x-principal", &owner_a_str)
                 .header("x-tenant-key", "tenant-a")
                 .header("x-step-up", "verified")
                 .body(Body::from(
@@ -198,6 +201,7 @@ async fn api_enforces_auth_tenant_isolation_step_up_and_rfc9457_errors() {
                 .header("content-type", "application/json")
                 .header("x-principal", "teller")
                 .header("x-tenant-key", "tenant-a")
+                .header("x-role", "ops_agent")
                 .body(Body::from(
                     json!({
                         "amount": "-10.00",
@@ -311,17 +315,20 @@ async fn hmac_auth_metrics_expanded_routes_and_outbox_movement_id_work() {
         .unwrap();
     assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Signed request (R5: request-bound signature over method+path+body) -> 201
+    // 2. Signed request (R5 / C-1 / C-2: request-bound signature over method+path+query+role+idem+nonce+body) -> 201
     let ts = chrono::Utc::now().timestamp();
     let body_text = json!({ "tenant_key": "hmac-t", "name": "HMAC Bank" }).to_string();
     let sig = compute_auth_signature_for(
         &secret,
         "ops",
         "platform",
+        "platform_admin",
         false,
         ts,
+        "p4-nonce-1",
         "POST",
         "/v1/tenants",
+        "",
         body_text.as_bytes(),
     );
     let signed = app
@@ -333,7 +340,9 @@ async fn hmac_auth_metrics_expanded_routes_and_outbox_movement_id_work() {
                 .header("content-type", "application/json")
                 .header("x-principal", "ops")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "platform_admin")
                 .header("x-auth-timestamp", ts.to_string())
+                .header("x-auth-nonce", "p4-nonce-1")
                 .header("x-auth-signature", sig)
                 .body(Body::from(body_text))
                 .unwrap(),
@@ -384,10 +393,13 @@ async fn hmac_auth_metrics_expanded_routes_and_outbox_movement_id_work() {
         &secret,
         "compliance",
         "platform",
+        "ops_agent",
         false,
         ts,
+        "p4-nonce-2",
         "POST",
         &freeze_uri,
+        "",
         freeze_body.as_bytes(),
     );
     let freeze_res = app
@@ -398,7 +410,9 @@ async fn hmac_auth_metrics_expanded_routes_and_outbox_movement_id_work() {
                 .header("content-type", "application/json")
                 .header("x-principal", "compliance")
                 .header("x-tenant-key", "platform")
+                .header("x-role", "ops_agent")
                 .header("x-auth-timestamp", ts.to_string())
+                .header("x-auth-nonce", "p4-nonce-2")
                 .header("x-auth-signature", freeze_sig)
                 .body(Body::from(freeze_body))
                 .unwrap(),

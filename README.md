@@ -72,14 +72,23 @@ currencies, invalid ownership evidence, unwired funding, and unmapped scheme sta
 error is a small closed set (`Db` / `Validation` / `NotFound` / `Refused{reason}`), and
 every refusal carries a message a customer or operator can act on.
 
-### Append-only ledger enforced by the database
-The schema (58 tables) uses PostgreSQL triggers on 16 tables to reject edits to posted
-history, paired with transactional per-`(account_id, currency)` `chain_seq` counters and
-in-process `HMAC-SHA256` `row_mac` signatures (`LEDGER_HMAC_SECRET`, migration `0008`) to
-detect field tampering, middle deletions, and tail deletions. Corrections are new linked movements, never updates: deposit/transfer reversals,
-fee waivers and interest reversals are guarded by partial unique indexes and row locks so
-they can happen once. Attribution (`initiated_by`, `approved_by`) is frozen at the
-database level, and illegal backward movement-state transitions are rejected by trigger.
+### Append-only ledger and defense-in-depth security
+The schema (58 tables) uses PostgreSQL triggers on 16 tables to reject edits and
+`TRUNCATE` (`0009_security_hardening.sql`) on posted history, paired with
+transactional per-`(account_id, currency)` `chain_seq` counters, `balances.tip_mac`
+hash-chaining, and constant-time `HMAC-SHA256` `row_mac` signatures
+(`LEDGER_HMAC_SECRET`, migrations `0008`/`0010`) to detect field tampering, middle
+deletions, reordering, and tail deletions. PostgreSQL Row-Level Security (RLS) isolates
+17 tenant-scoped tables when `app.tenant_key` is set (`0010_ledger_prev_mac_and_rls.sql`),
+and `backend/scripts/setup_db_roles.sql` separates `corebank_migrator` from
+least-privilege `corebank_app` (automated & verified by
+`backend/scripts/bootstrap_db_security.sh`). Corrections are new linked movements, never
+updates: deposit/transfer reversals, fee waivers, and interest reversals are guarded by
+partial unique indexes and row locks so they can happen once. Fee charges are uniquely
+indexed per `(account_id, reference)`, and reimbursement claims enforce segregation of
+duties at both service and database levels. Attribution (`initiated_by`, `approved_by`)
+is frozen at the database level, and illegal backward movement-state transitions are
+rejected by trigger.
 
 ### Concurrency safety and universal idempotency
 Money paths open their transaction before checking lifecycle, balances or limits, acquire
@@ -121,10 +130,10 @@ outboxing.
 
 | Metric | Value |
 |---|---|
-| Tests | **413** (across **78 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
+| Tests | **420** (across **80 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
-| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0008`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only triggers on 16 tables |
+| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0010`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; RLS on 17 tenant-scoped tables |
 
 ---
 
@@ -152,12 +161,13 @@ Prerequisites: Rust toolchain and Docker (postgres:16 + Pulsar via `make up`). `
 (k3d EKS + emulated RDS) is optional and used only for the cloud-emulation path.
 
 ```bash
-make up          # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
-make test        # cargo test against PostgreSQL (413 tests)
-make check       # cargo fmt --check + cargo clippy -- -D warnings
-make build       # cargo build
-make run         # start the HTTP server + periodic scheduler (+ optional outbox relay)
-make psql        # open psql into local PostgreSQL
+make up                  # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
+make test                # cargo test against PostgreSQL (420 tests)
+make db-security-verify  # bootstrap DB roles and verify immutability + RLS controls
+make check               # cargo fmt --check + cargo clippy -- -D warnings
+make build               # cargo build
+make run                 # start the HTTP server + periodic scheduler (+ optional outbox relay)
+make psql                # open psql into local PostgreSQL
 ```
 
 **API surface (R11):** `/v1` covers account opening, balances, audit trail,
@@ -205,14 +215,18 @@ dedicated, single-instance job before rolling new binaries. Local dev can set
 ## Status & what's next
 
 **Delivered today:** the customer sub-ledger domain core, versioned `/v1` HTTP API
-(`axum` with tenant isolation, optional `AUTH_HMAC_SECRET` signature verification,
-step-up enforcement, `/metrics`, and RFC 9457 Problem Details),
+(`axum` with tenant isolation, signed `x-role` RBAC + customer owner/mandate checks,
+length-prefixed `AUTH_HMAC_SECRET` signatures with `Idempotency-Key`/`path_and_query`/nonce
+replay protection, step-up enforcement, optional `INTERNAL_LISTEN_ADDR` ops listener,
+`/metrics`, security headers, and RFC 9457 Problem Details),
 multi-cluster tenant sharding (`ShardRouter` via `SHARD_URLS`/`TENANT_SHARDS`),
 native `HASH (account_id)` partitioning on `event_outbox` (`0007_shard_partitioning.sql`),
-per-shard Pulsar command bus (`ENABLE_COMMAND_BUS=true` with `{prefix}-{shard_id}` topics),
+secured per-shard Pulsar command bus (`wss://`, `PULSAR_JWT_TOKEN`, `COMMAND_BUS_HMAC_SECRET`),
 per-shard Pulsar WebSocket outbox relay + advisory-locked periodic workers,
-tamper-evident movement signing (`LEDGER_HMAC_SECRET` with per-balance `chain_seq` + `HMAC-SHA256`), `sqlx::migrate!`
-migrations, and full test coverage against real PostgreSQL.
+hash-chained tamper-evident movement signing (`LEDGER_HMAC_SECRET` with per-balance
+`chain_seq` + `tip_mac` + constant-time `HMAC-SHA256`), `BEFORE TRUNCATE` triggers,
+tenant RLS policies, automated DB role verification (`make db-security-verify`),
+`sqlx::migrate!` migrations (`0001..0010`), and full test coverage against real PostgreSQL.
 See [API & Pulsar Messaging](docs/api-and-pulsar-messaging.md) and [Database Schema](docs/database-schema.md).
 All blocking questions are closed; 26 non-blocking questions remain documented with the
 choice made — policy-gated regimes (reimbursement, jurisdiction composition, legal PSP)

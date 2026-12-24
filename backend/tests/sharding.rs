@@ -94,6 +94,7 @@ async fn multi_shard_api_routes_tenants_independently_and_aggregates_ops() {
                     .header("content-type", "application/json")
                     .header("x-principal", "platform-admin")
                     .header("x-tenant-key", "platform")
+                    .header("x-role", "platform_admin")
                     .body(Body::from(
                         json!({ "tenant_key": tenant, "name": name }).to_string(),
                     ))
@@ -174,6 +175,7 @@ async fn multi_shard_api_routes_tenants_independently_and_aggregates_ops() {
                     .header("content-type", "application/json")
                     .header("x-principal", "teller-1")
                     .header("x-tenant-key", tenant)
+                    .header("x-role", "ops_agent")
                     .header("idempotency-key", format!("dep-{tenant}-1"))
                     .body(Body::from(
                         json!({
@@ -338,6 +340,7 @@ async fn http_edge_routes_commands_to_per_shard_topics_and_executes_asynchronous
                     .header("content-type", "application/json")
                     .header("x-principal", "platform-admin")
                     .header("x-tenant-key", "platform")
+                    .header("x-role", "platform_admin")
                     .body(Body::from(
                         json!({ "tenant_key": tenant, "name": name }).to_string(),
                     ))
@@ -398,6 +401,7 @@ async fn http_edge_routes_commands_to_per_shard_topics_and_executes_asynchronous
                     .header("content-type", "application/json")
                     .header("x-principal", "teller-1")
                     .header("x-tenant-key", tenant)
+                    .header("x-role", "ops_agent")
                     .header("idempotency-key", format!("async-dep-{tenant}"))
                     .body(Body::from(
                         json!({
@@ -426,6 +430,7 @@ async fn http_edge_routes_commands_to_per_shard_topics_and_executes_asynchronous
                     .uri(format!("/v1/accounts/{acct_id}/balances/USD"))
                     .header("x-principal", "reader-1")
                     .header("x-tenant-key", tenant)
+                    .header("x-role", "ops_agent")
                     .body(Body::empty())
                     .unwrap(),
             )

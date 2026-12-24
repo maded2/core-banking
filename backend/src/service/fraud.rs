@@ -312,15 +312,49 @@ pub async fn insert_hold(pool: &PgPool, hold: &NewHold<'_>) -> Result<Uuid> {
 /// can no longer be released, and (by its disclosed expiry) it no longer
 /// blocks (Q-12).
 pub async fn release_hold(pool: &PgPool, hold_id: Uuid, actor: &str) -> Result<()> {
+    release_hold_inner(pool, None, hold_id, actor).await
+}
+
+/// C-4: release a hold scoped to `account_id`, preventing cross-account /
+/// cross-tenant IDOR release when callers supply an arbitrary `hold_id`.
+pub async fn release_hold_for_account(
+    pool: &PgPool,
+    account_id: Uuid,
+    hold_id: Uuid,
+    actor: &str,
+) -> Result<()> {
+    release_hold_inner(pool, Some(account_id), hold_id, actor).await
+}
+
+async fn release_hold_inner(
+    pool: &PgPool,
+    expected_account_id: Option<Uuid>,
+    hold_id: Uuid,
+    actor: &str,
+) -> Result<()> {
     let mut tx = pool.begin().await?;
 
-    let row = sqlx::query(
-        "SELECT kind, status, expires_at, payment_id, movement_id FROM hold_details \
-         WHERE id = $1 FOR UPDATE",
-    )
-    .bind(hold_id)
-    .fetch_optional(&mut *tx)
-    .await?
+    let row = match expected_account_id {
+        Some(acct_id) => {
+            sqlx::query(
+                "SELECT kind, status, expires_at, payment_id, movement_id FROM hold_details \
+                 WHERE id = $1 AND account_id = $2 FOR UPDATE",
+            )
+            .bind(hold_id)
+            .bind(acct_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "SELECT kind, status, expires_at, payment_id, movement_id FROM hold_details \
+                 WHERE id = $1 FOR UPDATE",
+            )
+            .bind(hold_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+    }
     .ok_or_else(|| Error::NotFound(format!("hold {hold_id}")))?;
     let kind: String = row.try_get("kind")?;
     let status: String = row.try_get("status")?;

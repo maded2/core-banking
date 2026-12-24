@@ -706,7 +706,7 @@ async fn post_accrued_tx(
     // Paid into the balance as principal (FR-608).
     if let Some(mid) = movement_id {
         let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-            &mut **tx,
+            tx,
             mid,
             account_id,
             currency.code(),
@@ -1038,7 +1038,7 @@ pub async fn reverse_posting(pool: &PgPool, req: ReversePostingRequest) -> Resul
 
     // Pay back exactly what was paid in: a new debit movement.
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         movement_id,
         account_id,
         currency.code(),

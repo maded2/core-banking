@@ -18,6 +18,21 @@ use crate::error::{Error, Result};
 /// recompiled (e.g. `touch src/db.rs`). Clean/CI builds are unaffected.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
+/// H-2: bind the current PostgreSQL transaction to `tenant_key` using
+/// transaction-local `app.tenant_key` so Row-Level Security (RLS) policies
+/// enforce tenant isolation at the database layer.
+///
+/// Uses parameterized `set_config(..., true)` (equivalent to `SET LOCAL`)
+/// to avoid string interpolation and ensure the setting resets automatically
+/// when the transaction commits or rolls back.
+pub async fn set_tenant_context(conn: &mut PgConnection, tenant_key: &str) -> Result<()> {
+    sqlx::query("SELECT set_config('app.tenant_key', $1, true)")
+        .bind(tenant_key)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Runtime pool and TLS configuration for the ledger database (WS 4.1).
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
@@ -74,14 +89,20 @@ impl DatabaseConfig {
 }
 
 /// Redact userinfo credentials from a PostgreSQL or Pulsar URL before logging.
+/// Uses `rsplit_once('@')` on the authority component so passwords containing `@`
+/// are never leaked (M-5).
 pub fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let Some((_userinfo, host_part)) = rest.split_once('@') else {
+    let (authority, path_part) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let Some((_userinfo, host_part)) = authority.rsplit_once('@') else {
         return url.to_string();
     };
-    format!("{scheme}://***:***@{host_part}")
+    format!("{scheme}://***:***@{host_part}{path_part}")
 }
 
 /// R9: migrations are opt-in at server start. Production deployments run
@@ -100,10 +121,7 @@ pub async fn connect(database_url: &str) -> Result<PgPool> {
 
 /// Connect to the ledger database with explicit pool and SSL configuration.
 pub async fn connect_with_config(database_url: &str, cfg: DatabaseConfig) -> Result<PgPool> {
-    let mut opts = PgConnectOptions::from_str(database_url)?;
-    if env::var("DB_SSL_MODE").is_ok() {
-        opts = opts.ssl_mode(cfg.ssl_mode);
-    }
+    let opts = PgConnectOptions::from_str(database_url)?.ssl_mode(cfg.ssl_mode);
     let mut builder = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
         .min_connections(cfg.min_connections)
@@ -274,9 +292,24 @@ impl ShardRouter {
         self.shards.len()
     }
 
-    /// Record an `account_id -> shard_id` mapping in the in-memory cache.
+    /// Maximum number of entries cached in `account_cache` (M-4).
+    const MAX_ACCOUNT_CACHE_ENTRIES: usize = 50_000;
+
+    /// Record an `account_id -> shard_id` mapping in the bounded in-memory cache.
     pub fn cache_account_shard(&self, account_id: Uuid, shard_id: impl Into<String>) {
         if let Ok(mut guard) = self.account_cache.write() {
+            if guard.len() >= Self::MAX_ACCOUNT_CACHE_ENTRIES && !guard.contains_key(&account_id) {
+                // Evict half the map to bound memory deterministically without
+                // introducing an external LRU dependency.
+                let to_drop: Vec<Uuid> = guard
+                    .keys()
+                    .take(Self::MAX_ACCOUNT_CACHE_ENTRIES / 2)
+                    .copied()
+                    .collect();
+                for key in to_drop {
+                    guard.remove(&key);
+                }
+            }
             guard.insert(account_id, shard_id.into());
         }
     }

@@ -425,7 +425,7 @@ pub async fn resolve_suspense(
         .await?;
         let mid = Uuid::now_v7();
         let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-            &mut *tx,
+            &mut tx,
             mid,
             account_id,
             &currency,

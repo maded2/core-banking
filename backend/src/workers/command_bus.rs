@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Sha256;
 use sqlx::PgPool;
 use tokio::sync::{Mutex, watch};
 use tokio_tungstenite::connect_async;
@@ -25,10 +27,84 @@ use crate::service::{
     tenancy,
     transfers::{self, TransferRequest},
 };
-use crate::workers::outbox_relay::{admin_to_ws_base, decode_base64, encode_base64};
+use crate::workers::outbox_relay::{
+    admin_to_ws_base, build_pulsar_ws_request, decode_base64, encode_base64,
+};
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// Default Pulsar topic prefix for per-shard command topics (`DR-21`, `TR-19`).
 pub const DEFAULT_COMMAND_TOPIC_PREFIX: &str = "public/default/ledger-commands";
+
+/// Minimum length in bytes for `COMMAND_BUS_HMAC_SECRET` (C-5).
+pub const MIN_COMMAND_BUS_SECRET_LEN: usize = 32;
+
+/// C-5: compute hex HMAC-SHA256 signature over serialized `CommandEnvelope` bytes.
+pub fn sign_command_bytes(secret: &[u8], payload: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(payload);
+    let bytes = mac.finalize().into_bytes();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// C-5: verify hex HMAC-SHA256 signature over serialized `CommandEnvelope` bytes.
+pub fn verify_command_bytes(secret: &[u8], payload: &[u8], sig_hex: &str) -> bool {
+    if !sig_hex.len().is_multiple_of(2) {
+        return false;
+    }
+    let Some(sig_bytes) = (0..sig_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()
+    else {
+        return false;
+    };
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(payload);
+    mac.verify_slice(&sig_bytes).is_ok()
+}
+
+/// C-5 / H-3: require a strong `COMMAND_BUS_HMAC_SECRET` (>= 32 bytes) when the
+/// command bus is enabled unless `ALLOW_INSECURE_DEV_AUTH=true`.
+pub fn require_command_bus_secret_or_dev(secret: Option<&[u8]>) -> std::result::Result<(), String> {
+    let allow_dev = std::env::var("ALLOW_INSECURE_DEV_AUTH")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    if let Some(s) = secret {
+        if s.len() >= MIN_COMMAND_BUS_SECRET_LEN {
+            return Ok(());
+        }
+        return Err(format!(
+            "COMMAND_BUS_HMAC_SECRET must be at least {MIN_COMMAND_BUS_SECRET_LEN} bytes (got {})",
+            s.len()
+        ));
+    }
+    if allow_dev {
+        return Ok(());
+    }
+    Err(format!(
+        "COMMAND_BUS_HMAC_SECRET must be set (>= {MIN_COMMAND_BUS_SECRET_LEN} bytes) when ENABLE_COMMAND_BUS=true \
+         (or set ALLOW_INSECURE_DEV_AUTH=true for local development only)"
+    ))
+}
+
+/// C-5: require `wss://` (https) for Pulsar URLs unless `ALLOW_INSECURE_DEV_AUTH=true`.
+pub fn require_secure_pulsar_url_or_dev(admin_url: &str) -> std::result::Result<(), String> {
+    let allow_dev = std::env::var("ALLOW_INSECURE_DEV_AUTH")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let lower = admin_url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("wss://") || allow_dev {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing insecure Pulsar URL '{admin_url}': use https:// or wss:// \
+         (or set ALLOW_INSECURE_DEV_AUTH=true for local development only)"
+    ))
+}
 
 /// Build the per-shard Pulsar command topic name: `{prefix}-{shard_id}`.
 pub fn shard_command_topic(prefix: &str, shard_id: &str) -> String {
@@ -114,6 +190,7 @@ pub enum LedgerCommand {
         duration_hours: i64,
     },
     ReleaseHold {
+        account_id: Uuid,
         hold_id: Uuid,
     },
 }
@@ -135,13 +212,15 @@ type WsStream =
 /// Pulsar WebSocket producer publishing commands to per-shard topics.
 pub struct PulsarCommandPublisher {
     ws_base: String,
+    hmac_secret: Option<Vec<u8>>,
     streams: Mutex<HashMap<String, WsStream>>,
 }
 
 impl PulsarCommandPublisher {
-    pub fn from_admin_url(admin_url: &str) -> Self {
+    pub fn from_admin_url(admin_url: &str, hmac_secret: Option<Vec<u8>>) -> Self {
         Self {
             ws_base: admin_to_ws_base(admin_url),
+            hmac_secret,
             streams: Mutex::new(HashMap::new()),
         }
     }
@@ -157,21 +236,28 @@ impl AsyncCommandPublisher for PulsarCommandPublisher {
         Box::pin(async move {
             let payload_bytes = serde_json::to_vec(envelope)
                 .map_err(|e| Error::validation(format!("command serialize failed: {e}")))?;
+            let mut properties = json!({
+                "command_id": envelope.command_id.to_string(),
+                "tenant_key": envelope.tenant_key,
+                "idempotency_key": envelope.idempotency_key,
+            });
+            if let Some(secret) = self.hmac_secret.as_deref()
+                && !secret.is_empty()
+            {
+                properties["signature"] = json!(sign_command_bytes(secret, &payload_bytes));
+            }
             let frame = json!({
                 "payload": encode_base64(&payload_bytes),
                 "key": partition_key,
-                "properties": {
-                    "command_id": envelope.command_id.to_string(),
-                    "tenant_key": envelope.tenant_key,
-                    "idempotency_key": envelope.idempotency_key,
-                }
+                "properties": properties
             })
             .to_string();
 
             let mut streams = self.streams.lock().await;
             if !streams.contains_key(topic) {
                 let ws_url = format!("{}/ws/v2/producer/persistent/{topic}", self.ws_base);
-                let (ws, _) = connect_async(&ws_url).await.map_err(|e| {
+                let req = build_pulsar_ws_request(&ws_url)?;
+                let (ws, _) = connect_async(req).await.map_err(|e| {
                     Error::refused(format!("pulsar command producer connect failed: {e}"))
                 })?;
                 streams.insert(topic.to_string(), ws);
@@ -257,13 +343,31 @@ impl AsyncCommandPublisher for InMemoryCommandBus {
     }
 }
 
+async fn verify_envelope_account_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    account_id: Uuid,
+) -> Result<()> {
+    let owner = tenancy::tenant_of_account(pool, account_id).await?;
+    if owner != tenant_key {
+        return Err(Error::NotFound(format!("account {account_id}")));
+    }
+    Ok(())
+}
+
 /// Execute one [`CommandEnvelope`] against the owning shard's `PgPool`.
 ///
 /// Every money-moving command carries `(tenant_key, idempotency_key)` so
 /// at-least-once Pulsar redelivery is absorbed without double effect (`TR-21`).
+/// C-5: re-verifies tenant ownership on every account-scoped command.
 pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<serde_json::Value> {
     match &env.command {
         LedgerCommand::RegisterTenant { tenant_key, name } => {
+            if tenant_key != &env.tenant_key {
+                return Err(Error::refused(
+                    "command envelope tenant_key does not match RegisterTenant target",
+                ));
+            }
             tenancy::register_tenant(pool, tenant_key, name, &env.actor).await?;
             Ok(json!({ "tenant_key": tenant_key, "status": "active" }))
         }
@@ -307,6 +411,7 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             booking_date,
             source_of_funds,
         } => {
+            verify_envelope_account_tenant(pool, &env.tenant_key, *account_id).await?;
             let money = Money::new(*amount, Currency::parse(currency)?)?;
             let mv = deposits::deposit(
                 pool,
@@ -333,6 +438,8 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             reference,
             value_date,
         } => {
+            verify_envelope_account_tenant(pool, &env.tenant_key, *from_account).await?;
+            verify_envelope_account_tenant(pool, &env.tenant_key, *to_account).await?;
             let money = Money::new(*amount, Currency::parse(currency)?)?;
             let res = transfers::transfer(
                 pool,
@@ -362,6 +469,7 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             instant_requested,
             accept_post_funding,
         } => {
+            verify_envelope_account_tenant(pool, &env.tenant_key, *account_id).await?;
             let res = payments::submit_payment(
                 pool,
                 SubmitPaymentRequest {
@@ -388,6 +496,10 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             residual_account,
             on_date,
         } => {
+            verify_envelope_account_tenant(pool, &env.tenant_key, *account_id).await?;
+            if let Some(residual) = residual_account {
+                verify_envelope_account_tenant(pool, &env.tenant_key, *residual).await?;
+            }
             let res = lifecycle::close_account(
                 pool,
                 CloseAccountRequest {
@@ -411,6 +523,7 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             scope,
             duration_hours,
         } => {
+            verify_envelope_account_tenant(pool, &env.tenant_key, *account_id).await?;
             let id = fraud::freeze_account(
                 pool,
                 FreezeRequest {
@@ -424,8 +537,12 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             .await?;
             Ok(json!({ "freeze_id": id }))
         }
-        LedgerCommand::ReleaseHold { hold_id } => {
-            fraud::release_hold(pool, *hold_id, &env.actor).await?;
+        LedgerCommand::ReleaseHold {
+            account_id,
+            hold_id,
+        } => {
+            verify_envelope_account_tenant(pool, &env.tenant_key, *account_id).await?;
+            fraud::release_hold_for_account(pool, *account_id, *hold_id, &env.actor).await?;
             Ok(json!({ "hold_id": hold_id, "released": true }))
         }
     }
@@ -440,6 +557,7 @@ pub async fn run_command_consumer(
     admin_url: String,
     topic: String,
     subscription: String,
+    hmac_secret: Option<Vec<u8>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let ws_base = admin_to_ws_base(&admin_url);
@@ -451,15 +569,32 @@ pub async fn run_command_consumer(
         if *shutdown.borrow() {
             break;
         }
-        match connect_async(&ws_url).await {
+        let req = match build_pulsar_ws_request(&ws_url) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(topic = %topic, error = %e, "invalid pulsar consumer request");
+                return;
+            }
+        };
+        match connect_async(req).await {
             Ok((mut ws, _)) => {
                 tracing::info!(topic = %topic, subscription = %subscription, "connected shard command consumer");
+                let dlq_topic = format!("{topic}-dlq");
                 loop {
                     tokio::select! {
                         msg = ws.next() => {
                             match msg {
                                 Some(Ok(Message::Text(txt))) => {
-                                    if let Err(e) = handle_pulsar_message(&pool, &mut ws, &txt).await {
+                                    if let Err(e) = handle_pulsar_message(
+                                        &pool,
+                                        &mut ws,
+                                        &txt,
+                                        &ws_base,
+                                        &dlq_topic,
+                                        hmac_secret.as_deref(),
+                                    )
+                                    .await
+                                    {
                                         tracing::warn!(topic = %topic, error = %e, "command consumer message error");
                                     }
                                 }
@@ -494,7 +629,76 @@ pub async fn run_command_consumer(
     }
 }
 
-async fn handle_pulsar_message(pool: &PgPool, ws: &mut WsStream, raw: &str) -> Result<()> {
+fn verify_frame_signature(
+    frame: &serde_json::Value,
+    payload_bytes: &[u8],
+    hmac_secret: Option<&[u8]>,
+) -> Result<()> {
+    if let Some(secret) = hmac_secret
+        && !secret.is_empty()
+    {
+        let sig = frame
+            .get("properties")
+            .and_then(|p| p.get("signature"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::refused("pulsar command frame missing HMAC signature"))?;
+        if !verify_command_bytes(secret, payload_bytes, sig) {
+            return Err(Error::refused("invalid pulsar command HMAC signature"));
+        }
+    }
+    Ok(())
+}
+
+async fn publish_to_dlq(
+    ws_base: &str,
+    dlq_topic: &str,
+    payload_b64: &str,
+    env: &CommandEnvelope,
+    err: &Error,
+) {
+    let ws_url = format!("{ws_base}/ws/v2/producer/persistent/{dlq_topic}");
+    let req = match build_pulsar_ws_request(&ws_url) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(dlq_topic = %dlq_topic, error = %e, "failed to build DLQ producer request");
+            return;
+        }
+    };
+    let Ok((mut dlq_ws, _)) = connect_async(req).await else {
+        tracing::error!(
+            dlq_topic = %dlq_topic,
+            command_id = %env.command_id,
+            "failed to connect to pulsar DLQ topic"
+        );
+        return;
+    };
+    let frame = json!({
+        "payload": payload_b64,
+        "key": env.partition_key(),
+        "properties": {
+            "command_id": env.command_id.to_string(),
+            "tenant_key": env.tenant_key,
+            "idempotency_key": env.idempotency_key,
+            "error": err.to_string(),
+        }
+    })
+    .to_string();
+    if let Err(e) = dlq_ws.send(Message::Text(frame.into())).await {
+        tracing::error!(dlq_topic = %dlq_topic, command_id = %env.command_id, error = %e, "DLQ send failed");
+        return;
+    }
+    let _ = dlq_ws.next().await;
+    let _ = dlq_ws.close(None).await;
+}
+
+async fn handle_pulsar_message(
+    pool: &PgPool,
+    ws: &mut WsStream,
+    raw: &str,
+    ws_base: &str,
+    dlq_topic: &str,
+    hmac_secret: Option<&[u8]>,
+) -> Result<()> {
     let frame: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| Error::validation(format!("invalid pulsar consumer frame: {e}")))?;
     let msg_id = frame
@@ -507,6 +711,12 @@ async fn handle_pulsar_message(pool: &PgPool, ws: &mut WsStream, raw: &str) -> R
         .ok_or_else(|| Error::validation("pulsar frame missing payload"))?;
 
     let bytes = decode_base64(payload_b64)?;
+    if let Err(e) = verify_frame_signature(&frame, &bytes, hmac_secret) {
+        tracing::error!(error = %e, "rejected unsigned or tampered pulsar command frame");
+        let ack = json!({ "messageId": msg_id }).to_string();
+        let _ = ws.send(Message::Text(ack.into())).await;
+        return Err(e);
+    }
     let env: CommandEnvelope = serde_json::from_slice(&bytes)
         .map_err(|e| Error::validation(format!("invalid command envelope: {e}")))?;
 
@@ -518,9 +728,26 @@ async fn handle_pulsar_message(pool: &PgPool, ws: &mut WsStream, raw: &str) -> R
                 .map_err(|e| Error::refused(format!("pulsar ack failed: {e}")))?;
             Ok(())
         }
-        Err(e) => {
+        Err(e @ (Error::Db(_) | Error::Migration(_))) => {
+            // Transient infrastructure error: NACK for redelivery.
             let nack = json!({ "type": "negativeAcknowledge", "messageId": msg_id }).to_string();
             let _ = ws.send(Message::Text(nack.into())).await;
+            Err(e)
+        }
+        Err(e) => {
+            // C-5 / L-4: permanent domain error — forward to DLQ, log, and ACK
+            // to avoid poison-pill infinite redelivery loops stalling Key_Shared
+            // account partitions while preserving the failed command for triage.
+            tracing::error!(
+                command_id = %env.command_id,
+                tenant_key = %env.tenant_key,
+                dlq_topic = %dlq_topic,
+                error = %e,
+                "permanent command failure; forwarding to DLQ and acknowledging"
+            );
+            publish_to_dlq(ws_base, dlq_topic, payload_b64, &env, &e).await;
+            let ack = json!({ "messageId": msg_id }).to_string();
+            let _ = ws.send(Message::Text(ack.into())).await;
             Err(e)
         }
     }

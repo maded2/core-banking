@@ -30,15 +30,20 @@ This document describes the HTTP `/v1` edge API, per-tenant database sharding, a
 
 | Variable | Default | Description |
 |---|---|---|
-| `LISTEN_ADDR` | `127.0.0.1:3000` | HTTP bind address. Non-loopback requires `AUTH_HMAC_SECRET`. |
-| `AUTH_HMAC_SECRET` | *(unset)* | HMAC-SHA256 secret for verifying `x-auth-signature`. |
-| `LEDGER_HMAC_SECRET` | *(dev fallback)* | HMAC-SHA256 secret for sealing and verifying `movements.row_mac` (`0008_ledger_integrity_hmac.sql`). |
-| `DATABASE_URL` | `postgres://corebank:corebank_dev@localhost:5432/corebank` | Fallback single-shard PostgreSQL URL (`"default"`). |
+| `LISTEN_ADDR` | `127.0.0.1:3000` | HTTP bind address. Always requires `AUTH_HMAC_SECRET` (`>= 32` bytes) unless `ALLOW_INSECURE_DEV_AUTH=true` on loopback. |
+| `INTERNAL_LISTEN_ADDR` | *(unset)* | Optional separate bind address for `/healthz`, `/readyz`, and `/metrics` only (`api::internal_router`). |
+| `ALLOW_INSECURE_DEV_AUTH` | `false` | Local development opt-in allowing loopback startup without `AUTH_HMAC_SECRET`, `LEDGER_HMAC_SECRET`, `DATABASE_URL`, or `wss://` Pulsar URLs. |
+| `AUTH_HMAC_SECRET` | *(required)* | HMAC-SHA256 secret (`>= 32` bytes) for verifying `x-auth-signature`. |
+| `LEDGER_HMAC_SECRET` | *(required)* | HMAC-SHA256 secret (`>= 32` bytes) for sealing and verifying `movements.row_mac` and `balances.tip_mac` (`0008`/`0010`). |
+| `DATABASE_URL` | *(required)* | Fallback single-shard PostgreSQL URL (`"default"`). |
+| `DB_SSL_MODE` | `prefer` | PostgreSQL TLS mode (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`). Always applied when connecting. |
 | `SHARD_URLS` | *(unset)* | JSON map `{"shard_id": "postgres://..."}` for multi-cluster shards. |
 | `TENANT_SHARDS` | *(unset)* | JSON map `{"tenant_key": "shard_id"}` pinning tenants to shards (unmapped tenants use FNV-1a consistent hashing). |
 | `RUN_MIGRATIONS` | `false` | Set `true` on bootstrap to run `sqlx` migrations across all shards. |
 | `ENABLE_COMMAND_BUS` | `false` | When `true`, command-routed write endpoints publish to per-shard Pulsar topics and return `202 Accepted`. |
-| `PULSAR_ADMIN_URL` | `http://localhost:8080` | Pulsar HTTP/WebSocket admin base URL (`http(s)` → `ws(s)`). |
+| `PULSAR_ADMIN_URL` | `http://localhost:8080` | Pulsar HTTP/WebSocket admin base URL (`https://`/`wss://` required unless `ALLOW_INSECURE_DEV_AUTH=true`). |
+| `PULSAR_JWT_TOKEN` | *(unset)* | Optional Pulsar JWT token sent as `Authorization: Bearer <token>` on WebSocket handshakes. |
+| `COMMAND_BUS_HMAC_SECRET` | *(unset)* | Optional HMAC-SHA256 secret for signing/verifying `CommandEnvelope` payloads inside Pulsar frames. |
 | `PULSAR_COMMAND_TOPIC_PREFIX` | `public/default/ledger-commands` | Prefix for per-shard command topics (`{prefix}-{shard_id}`). |
 | `PULSAR_COMMAND_SUBSCRIPTION` | `corebank-shard-worker` | Pulsar `Key_Shared` subscription name for shard consumers. |
 | `ENABLE_OUTBOX_RELAY` | `false` | When `true`, spawns one outbox relay task per shard. |
@@ -48,18 +53,26 @@ This document describes the HTTP `/v1` edge API, per-tenant database sharding, a
 
 ## 2. RESTful HTTP API
 
-### 2.1 Authentication & Request Headers
+### 2.1 Authentication, RBAC & Request Headers
 
 All `/v1/**` endpoints require:
 
 | Header | Required | Description |
 |---|---|---|
-| `x-principal` | Yes | Authenticated caller / actor identifier. |
-| `x-tenant-key` | Yes | Tenant identifier used for authorization and shard routing. |
-| `x-step-up` | Conditional | Set to `true`, `verified`, or `1` for step-up actions (e.g. `release_hold`). |
-| `idempotency-key` | Conditional | Required on idempotent money-moving endpoints (`deposits`, `transfers`, `payments`, `batches`, `conversions/execute`) unless provided in body. |
-| `x-auth-timestamp` | When `AUTH_HMAC_SECRET` is set | Unix epoch seconds (must be within replay window). |
-| `x-auth-signature` | When `AUTH_HMAC_SECRET` is set | Hex HMAC-SHA256 over `{principal}\|{tenant_key}\|{step_up}\|{timestamp}\|{method}\|{path}\|{sha256_hex(body)}`. |
+| `x-principal` | Yes | Authenticated caller / actor identifier (rejects `\|` and ASCII control chars). |
+| `x-tenant-key` | Yes | Tenant identifier used for authorization and shard routing (rejects `\|` and ASCII control chars). |
+| `x-role` | No (defaults to `customer`) | Caller role: `customer`, `ops_agent`, `ops_approver`, `scheme_webhook`, `migration_admin`, or `platform_admin`. Signed by HMAC. |
+| `x-step-up` | Conditional | Set to `true`, `verified`, or `1` for step-up actions (e.g. `beneficiary creation`, `release_hold`, `set_limit`, `set_fee_policy`, `approve_change_request`, `decide_reimbursement_claim`, `commit_migration_book`). |
+| `idempotency-key` | Conditional | Required on idempotent money-moving endpoints (`deposits`, `transfers`, `payments`, `batches`, `conversions/execute`) unless provided in body. Signed by HMAC when present. |
+| `x-auth-timestamp` | When `AUTH_HMAC_SECRET` is set | Unix epoch seconds (must be within `±60s`). |
+| `x-auth-nonce` | When `AUTH_HMAC_SECRET` is set | Single-use nonce checked against the bounded replay cache (max 100,000 entries). |
+| `x-auth-signature` | When `AUTH_HMAC_SECRET` is set | Hex HMAC-SHA256 over **length-prefixed** `(principal, tenant_key, role, step_up, timestamp, nonce, method, path_and_query, idempotency_key, sha256_hex(body))`. |
+
+**Authorization & Hardening Controls:**
+* **Customer BOLA protection:** On customer-facing account routes, `Role::Customer` callers must match `account_owners.party_id` or hold an active `account_mandates` row on the target account (returns `404 NotFound` on mismatch).
+* **Uniform `404` tenant isolation:** Cross-tenant access to accounts, change requests, reimbursement claims, and migration batches returns `404 NotFound`.
+* **Server-clock dates:** `POST /v1/transfers` derives `value_date` from the server clock; `POST /v1/disputes` and `POST /v1/reimbursement/claims` override `on_date` with the server clock for `Role::Customer`.
+* **Request & response bounds:** `1 MiB` body limit, `30s` request timeout, `MAX_BATCH_ITEMS = 100`, `366`-day statement range cap, text length bounds (`512` / `4096` bytes), JSON depth `<= 8` / size `<= 64 KiB`, and security headers (`Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`).
 
 ### 2.2 Error Format (RFC 9457)
 
@@ -204,12 +217,16 @@ HTTP/1.1 202 Accepted
 | `submit_payment` | `account_id: uuid`, `beneficiary_id: uuid`, `currency: string`, `amount: decimal`, `reference?: string`, `instant_requested: bool`, `accept_post_funding: bool` |
 | `close_account` | `account_id: uuid`, `residual_account?: uuid`, `on_date: date` |
 | `freeze_account` | `account_id: uuid`, `reason: string`, `scope: string`, `duration_hours: i64` |
-| `release_hold` | `hold_id: uuid` |
+| `release_hold` | `account_id: uuid`, `hold_id: uuid` |
 
-#### Consumer Ack / Nack & Idempotency
+#### Consumer Auth, Ack / Nack & Idempotency
 
+* When `PULSAR_JWT_TOKEN` is set, WebSocket handshakes include `Authorization: Bearer <token>`.
+* When `COMMAND_BUS_HMAC_SECRET` is set, producer frames attach `properties.signature` (hex HMAC-SHA256 over decoded payload bytes) and consumers reject unsigned/tampered frames before execution.
+* On execution, `execute_command` re-verifies tenant ownership on every account-scoped command (and `release_hold` verifies `hold_id` belongs to `account_id`).
 * On commit, the shard consumer sends `{"messageId": "<msg_id>"}`.
-* On failure, the shard consumer sends `{"type": "negativeAcknowledge", "messageId": "<msg_id>"}`.
+* On transient `Db`/`Migration` errors, the shard consumer sends `{"type": "negativeAcknowledge", "messageId": "<msg_id>"}`.
+* On permanent domain errors (`Validation`/`NotFound`/`Refused`), the consumer logs the error and ACKs to prevent poison-pill loops stalling `Key_Shared` partitions.
 * Duplicate redeliveries are absorbed by `(tenant_key, idempotency_key)` locks in `operations` (`TR-21`).
 
 ---

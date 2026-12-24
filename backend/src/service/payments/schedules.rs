@@ -326,6 +326,18 @@ pub async fn skip_next_occurrence(
         )));
     }
 
+    // H-3: verify authority and account lifecycle before skipping.
+    super::submission::require_account_open(pool, view.account_id).await?;
+    authority::require_initiate(
+        pool,
+        view.account_id,
+        actor,
+        &view.currency,
+        view.amount,
+        Utc::now().date_naive(),
+    )
+    .await?;
+
     sqlx::query(
         "INSERT INTO schedule_runs (schedule_id, run_date, outcome) \
          VALUES ($1, $2, 'skipped_by_customer')",
@@ -397,29 +409,51 @@ pub async fn amend_schedule_at(
     }
     require_window_open(&view, clock)?;
 
+    let effective_amount = req.amount.unwrap_or(view.amount);
+    // H-3: validate amount precision and enforce the amender's own mandate
+    // authority and account lifecycle; update `created_by` so `run_due_schedules`
+    // never executes the amended schedule under a prior creator's authority.
+    super::submission::require_account_open(pool, view.account_id).await?;
+    let ccy = Currency::parse(&view.currency)?;
+    Money::new(effective_amount.normalize(), ccy)?;
+    authority::require_initiate(
+        pool,
+        view.account_id,
+        &req.actor,
+        &view.currency,
+        effective_amount,
+        clock.today(),
+    )
+    .await?;
+
     if let Some(amount) = req.amount {
         if amount <= Decimal::ZERO {
             return Err(Error::validation("schedule amount must be positive"));
         }
-        sqlx::query("UPDATE payment_schedules SET amount = $1 WHERE id = $2")
+        sqlx::query("UPDATE payment_schedules SET amount = $1, created_by = $3 WHERE id = $2")
             .bind(amount)
             .bind(req.schedule_id)
+            .bind(&req.actor)
             .execute(pool)
             .await?;
     }
     if let Some(reference) = &req.reference {
-        sqlx::query("UPDATE payment_schedules SET reference = $1 WHERE id = $2")
+        sqlx::query("UPDATE payment_schedules SET reference = $1, created_by = $3 WHERE id = $2")
             .bind(reference)
             .bind(req.schedule_id)
+            .bind(&req.actor)
             .execute(pool)
             .await?;
     }
     if let Some(next_run_date) = req.next_run_date {
-        sqlx::query("UPDATE payment_schedules SET next_run_date = $1 WHERE id = $2")
-            .bind(next_run_date)
-            .bind(req.schedule_id)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE payment_schedules SET next_run_date = $1, created_by = $3 WHERE id = $2",
+        )
+        .bind(next_run_date)
+        .bind(req.schedule_id)
+        .bind(&req.actor)
+        .execute(pool)
+        .await?;
     }
 
     let amount_str: Option<String> = req.amount.map(|a| a.to_string());
@@ -452,6 +486,17 @@ pub async fn cancel_schedule(
         return Err(Error::refused("schedule is already cancelled"));
     }
     require_window_open(&view, &crate::clock::SystemClock)?;
+
+    super::submission::require_account_open(pool, view.account_id).await?;
+    authority::require_initiate(
+        pool,
+        view.account_id,
+        actor,
+        &view.currency,
+        view.amount,
+        Utc::now().date_naive(),
+    )
+    .await?;
 
     sqlx::query("UPDATE payment_schedules SET status = 'cancelled' WHERE id = $1")
         .bind(schedule_id)
@@ -538,6 +583,18 @@ pub async fn create_transfer_schedule(
     }
     super::submission::require_account_open(pool, req.account_id).await?;
     super::submission::require_account_open(pool, req.to_account).await?;
+    let ccy = Currency::parse(&req.currency)?;
+    Money::new(req.amount.normalize(), ccy)?;
+    // H-3: validate the creator's initiate authority at creation time.
+    authority::require_initiate(
+        pool,
+        req.account_id,
+        &req.actor,
+        &req.currency,
+        req.amount,
+        Utc::now().date_naive(),
+    )
+    .await?;
     if req.account_id == req.to_account {
         return Err(Error::validation(
             "the source and destination accounts must differ",

@@ -48,6 +48,14 @@ jobs:
           DATABASE_URL: postgres://corebank:corebank_dev@localhost:5432/corebank
         run: cargo test --manifest-path backend/Cargo.toml --no-fail-fast
 
+      - name: DB role separation & RLS verification
+        env:
+          DATABASE_URL: postgres://corebank:corebank_dev@localhost:5432/corebank_sec_verify
+        run: |
+          psql "postgres://corebank:corebank_dev@localhost:5432/corebank" \
+            -v ON_ERROR_STOP=1 -c "CREATE DATABASE corebank_sec_verify;"
+          ./backend/scripts/bootstrap_db_security.sh --apply-schema --dev
+
   audit:
     runs-on: ubuntu-latest
     steps:

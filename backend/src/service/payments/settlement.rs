@@ -377,7 +377,7 @@ pub async fn record_payment_return(
     // FR-402a: a NEW credit movement linked to the payment — the payment's
     // own status is never silently reversed.
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         credit_id,
         account_id,
         &currency,

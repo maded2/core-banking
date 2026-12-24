@@ -18,16 +18,27 @@ use corebank_backend::workers::scheduler;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
-    let database_url = env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://corebank:corebank_dev@localhost:5432/corebank".into());
+    let allow_insecure_dev = env::var("ALLOW_INSECURE_DEV_AUTH")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let database_url = match env::var("DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        Some(url) => url,
+        None if allow_insecure_dev => {
+            "postgres://corebank:corebank_dev@localhost:5432/corebank".into()
+        }
+        None => {
+            return Err(
+                "DATABASE_URL must be set (or set ALLOW_INSECURE_DEV_AUTH=true for local development)".into(),
+            );
+        }
+    };
     let pulsar_admin =
         env::var("PULSAR_ADMIN_URL").unwrap_or_else(|_| "http://localhost:8080".into());
     let listen_addr: SocketAddr = env::var("LISTEN_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:3000".into())
         .parse()?;
 
-    // R5: fail closed — a non-loopback listener without a signing secret
-    // would accept spoofed principals and tenants.
+    // R5 / C-1: fail closed — require a strong AUTH_HMAC_SECRET (>= 32 bytes)
+    // unless ALLOW_INSECURE_DEV_AUTH=true on loopback.
     let auth_secret = env::var("AUTH_HMAC_SECRET")
         .ok()
         .filter(|s| !s.is_empty())
@@ -36,6 +47,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listen_addr,
         auth_secret.as_deref(),
     ) {
+        return Err(msg.into());
+    }
+    // H-1: fail closed — require a strong LEDGER_HMAC_SECRET (>= 32 bytes)
+    // unless ALLOW_INSECURE_DEV_AUTH=true.
+    if let Err(msg) = corebank_backend::service::integrity::require_ledger_signing_key_or_dev() {
         return Err(msg.into());
     }
 
@@ -59,6 +75,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let topic =
         env::var("PULSAR_OUTBOX_TOPIC").unwrap_or_else(|_| "public/default/ledger-events".into());
     let enable_command_bus = env::var("ENABLE_COMMAND_BUS").as_deref() == Ok("true");
+    if (enable_relay || enable_command_bus)
+        && let Err(msg) = command_bus::require_secure_pulsar_url_or_dev(&pulsar_admin)
+    {
+        return Err(msg.into());
+    }
+    let command_bus_secret = env::var("COMMAND_BUS_HMAC_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.into_bytes());
+    if enable_command_bus
+        && let Err(msg) =
+            command_bus::require_command_bus_secret_or_dev(command_bus_secret.as_deref())
+    {
+        return Err(msg.into());
+    }
     let cmd_topic_prefix = env::var("PULSAR_COMMAND_TOPIC_PREFIX")
         .unwrap_or_else(|_| DEFAULT_COMMAND_TOPIC_PREFIX.to_string());
     let cmd_subscription = env::var("PULSAR_COMMAND_SUBSCRIPTION")
@@ -91,9 +122,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pulsar_admin.clone(),
                 cmd_topic,
                 cmd_subscription.clone(),
+                command_bus_secret.clone(),
                 shutdown_rx.clone(),
             )));
         }
+    }
+
+    // M-4 / L-2: optional dedicated internal listener for /healthz, /readyz, /metrics.
+    let mut has_internal_listener = false;
+    if let Ok(internal_addr_str) = env::var("INTERNAL_LISTEN_ADDR")
+        && !internal_addr_str.trim().is_empty()
+    {
+        let internal_addr: SocketAddr = internal_addr_str.trim().parse()?;
+        let internal_listener = tokio::net::TcpListener::bind(internal_addr).await?;
+        let internal_app = api::internal_router(shards.clone());
+        let mut internal_shutdown = shutdown_rx.clone();
+        has_internal_listener = true;
+        tracing::info!(listen = %internal_addr, "starting internal ops listener");
+        worker_handles.push(tokio::spawn(async move {
+            let _ = axum::serve(internal_listener, internal_app)
+                .with_graceful_shutdown(async move {
+                    let _ = internal_shutdown.changed().await;
+                })
+                .await;
+        }));
     }
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
@@ -102,8 +154,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth_hmac_secret: auth_secret,
     };
     let app = if enable_command_bus {
-        let cmd_publisher = Arc::new(PulsarCommandPublisher::from_admin_url(&pulsar_admin));
-        api::router_with_shards_and_commands(shards, api_cfg, cmd_publisher, cmd_topic_prefix)
+        let cmd_publisher = Arc::new(PulsarCommandPublisher::from_admin_url(
+            &pulsar_admin,
+            command_bus_secret.clone(),
+        ));
+        if has_internal_listener {
+            api::public_router_with_shards(shards, api_cfg, Some(cmd_publisher), cmd_topic_prefix)
+        } else {
+            api::router_with_shards_and_commands(shards, api_cfg, cmd_publisher, cmd_topic_prefix)
+        }
+    } else if has_internal_listener {
+        api::public_router_with_shards(shards, api_cfg, None, cmd_topic_prefix)
     } else {
         api::router_with_shards(shards, api_cfg)
     };

@@ -603,7 +603,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             .await?;
             let debit_id = Uuid::now_v7();
             let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-                &mut *tx,
+                &mut tx,
                 debit_id,
                 req.account_id,
                 &code,
@@ -679,7 +679,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
             (credit_id, receiving, "credit", debit_id),
         ] {
             let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-                &mut *tx,
+                &mut tx,
                 id,
                 account,
                 &code,

@@ -305,12 +305,24 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
         ));
     }
     validate_mandate_limits(&req.limits)?;
-    require_lifecycle(pool, req.account_id, Operation::Admin, "account").await?;
+
+    // M-1: lock the account row inside a transaction so concurrent mandate
+    // activation requests (`existing == 0`) serialize cleanly.
+    let mut tx = pool.begin().await?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(req.account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match status {
+        None => return Err(Error::NotFound(format!("account {}", req.account_id))),
+        Some(s) => check_lifecycle(&s, Operation::Admin, "account")?,
+    }
 
     let existing: i64 =
         sqlx::query_scalar("SELECT count(*) FROM account_mandates WHERE account_id = $1")
             .bind(req.account_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
     if existing == 0 && req.role == MandateRole::View {
         return Err(Error::refused(
@@ -318,12 +330,25 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
              — that would permanently lock out administration and outflows (FR-104)",
         ));
     }
-    if existing > 0 && !holds_administer(pool, &req.account_id, granted_by, req.granted_on).await? {
-        return Err(Error::refused(format!(
-            "{granted_by} does not hold an active administer mandate on this account as of {}; \
-             only an administer mandate holder can grant mandates (FR-104)",
-            req.granted_on
-        )));
+    if existing > 0 {
+        let is_admin: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM account_mandates \
+             WHERE account_id = $1 AND principal = $2 AND role = 'administer' \
+               AND granted_on <= $3 \
+               AND (revoked_on IS NULL OR revoked_on > $3)",
+        )
+        .bind(req.account_id)
+        .bind(granted_by)
+        .bind(req.granted_on)
+        .fetch_one(&mut *tx)
+        .await?;
+        if is_admin == 0 {
+            return Err(Error::refused(format!(
+                "{granted_by} does not hold an active administer mandate on this account as of {}; \
+                 only an administer mandate holder can grant mandates (FR-104)",
+                req.granted_on
+            )));
+        }
     }
 
     let active: i64 = sqlx::query_scalar(
@@ -334,7 +359,7 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
     .bind(req.account_id)
     .bind(principal)
     .bind(req.granted_on)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if active > 0 {
         return Err(Error::refused(format!(
@@ -354,24 +379,27 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
     .bind(&req.limits)
     .bind(req.granted_on)
     .bind(granted_by)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    audit(
-        pool,
-        granted_by,
-        "mandate_granted",
-        "account",
-        &req.account_id.to_string(),
-        serde_json::json!({
-            "principal": principal,
-            "role": req.role.as_str(),
-            "limits": req.limits,
-            "granted_on": req.granted_on.to_string(),
-            "activation": existing == 0,
-        }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
+    .bind(granted_by)
+    .bind("mandate_granted")
+    .bind("account")
+    .bind(req.account_id.to_string())
+    .bind(serde_json::json!({
+        "principal": principal,
+        "role": req.role.as_str(),
+        "limits": req.limits,
+        "granted_on": req.granted_on.to_string(),
+        "activation": existing == 0,
+    }))
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -642,12 +670,15 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
         return Err(Error::validation("approver must not be empty (FR-802)"));
     }
 
+    // M-1: serialize concurrent decisions on this approval request so
+    // approve-vs-approve and approve-vs-reject races cannot interleave.
+    let mut tx = pool.begin().await?;
     let row = sqlx::query(
         "SELECT account_id, payload, initiated_by, status \
-         FROM approval_requests WHERE id = $1",
+         FROM approval_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(req.request_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("approval request {}", req.request_id)))?;
     let status: String = row.try_get("status")?;
@@ -667,12 +698,20 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
         ));
     }
 
-    require_lifecycle(pool, account_id, Operation::Outbound, "account").await?;
+    let acct_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1 FOR SHARE")
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match acct_status {
+        None => return Err(Error::NotFound(format!("account {account_id}"))),
+        Some(s) => check_lifecycle(&s, Operation::Outbound, "account")?,
+    }
 
     let controlled: i64 =
         sqlx::query_scalar("SELECT count(*) FROM account_mandates WHERE account_id = $1")
             .bind(account_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
     if controlled > 0 {
         let approver_row = sqlx::query(
@@ -683,7 +722,7 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
         .bind(account_id)
         .bind(decided_by)
         .bind(req.on_date)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(arow) = approver_row else {
             return Err(Error::refused(format!(
@@ -722,7 +761,7 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
         .bind(account_id)
         .bind(initiated_by.trim())
         .bind(req.on_date)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
         if initiator_active == 0 {
             sqlx::query(
@@ -736,17 +775,20 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
             .bind(
                 "the initiator's authority was revoked before the point of irrevocability (FR-105)",
             )
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            audit(
-                pool,
-                &req.decided_by,
-                "approval_cancelled",
-                "approval_request",
-                &req.request_id.to_string(),
-                serde_json::json!({ "initiated_by": initiated_by }),
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, $2, $3, $4, $5)",
             )
+            .bind(&req.decided_by)
+            .bind("approval_cancelled")
+            .bind("approval_request")
+            .bind(req.request_id.to_string())
+            .bind(serde_json::json!({ "initiated_by": initiated_by }))
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             return Err(Error::refused(
                 "the initiator's authority was revoked before the point of \
                  irrevocability — the request is void (FR-105)",
@@ -756,7 +798,6 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
 
     match req.decision {
         Decision::Approved => {
-            let payload: serde_json::Value = row.try_get("payload")?;
             let field = |name: &str| -> Result<String> {
                 payload[name].as_str().map(str::to_owned).ok_or_else(|| {
                     Error::validation(format!("stored approval payload is malformed: {name}"))
@@ -789,22 +830,25 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
             .bind(req.request_id)
             .bind(&req.decided_by)
             .bind(req.reason.as_deref())
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            audit(
-                pool,
-                &req.decided_by,
-                "approval_decided",
-                "approval_request",
-                &req.request_id.to_string(),
-                serde_json::json!({
-                    "decision": "approved",
-                    "initiated_by": initiated_by,
-                    "debit_movement_id": res.debit_movement_id.to_string(),
-                    "credit_movement_id": res.credit_movement_id.to_string(),
-                }),
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, $2, $3, $4, $5)",
             )
+            .bind(&req.decided_by)
+            .bind("approval_decided")
+            .bind("approval_request")
+            .bind(req.request_id.to_string())
+            .bind(serde_json::json!({
+                "decision": "approved",
+                "initiated_by": initiated_by,
+                "debit_movement_id": res.debit_movement_id.to_string(),
+                "credit_movement_id": res.credit_movement_id.to_string(),
+            }))
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(DecidedApproval {
                 status: "approved".into(),
                 debit_movement_id: Some(res.debit_movement_id),
@@ -820,17 +864,20 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
             .bind(req.request_id)
             .bind(&req.decided_by)
             .bind(req.reason.as_deref())
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            audit(
-                pool,
-                &req.decided_by,
-                "approval_decided",
-                "approval_request",
-                &req.request_id.to_string(),
-                serde_json::json!({ "decision": "rejected", "initiated_by": initiated_by }),
+            sqlx::query(
+                "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
+                 VALUES ($1, $2, $3, $4, $5)",
             )
+            .bind(&req.decided_by)
+            .bind("approval_decided")
+            .bind("approval_request")
+            .bind(req.request_id.to_string())
+            .bind(serde_json::json!({ "decision": "rejected", "initiated_by": initiated_by }))
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(DecidedApproval {
                 status: "rejected".into(),
                 debit_movement_id: None,

@@ -22,6 +22,37 @@ type HmacSha256 = Hmac<Sha256>;
 
 const DEFAULT_DEV_HMAC_KEY: &[u8] = b"corebank-dev-ledger-integrity-key";
 
+/// Minimum length in bytes for `LEDGER_HMAC_SECRET` in non-dev deployments (H-1).
+pub const MIN_LEDGER_HMAC_SECRET_LEN: usize = 32;
+
+/// H-1: fail-closed startup guard for ledger integrity signing.
+///
+/// Refuses to start when `LEDGER_HMAC_SECRET` is missing or shorter than 32 bytes
+/// unless `ALLOW_INSECURE_DEV_AUTH=true` is explicitly set.
+pub fn require_ledger_signing_key_or_dev() -> std::result::Result<(), String> {
+    let allow_insecure_dev = env::var("ALLOW_INSECURE_DEV_AUTH")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    match env::var("LEDGER_HMAC_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        Some(secret) => {
+            if secret.len() < MIN_LEDGER_HMAC_SECRET_LEN {
+                return Err(format!(
+                    "LEDGER_HMAC_SECRET is too short ({} bytes); minimum required is {MIN_LEDGER_HMAC_SECRET_LEN} bytes",
+                    secret.len()
+                ));
+            }
+            Ok(())
+        }
+        None if allow_insecure_dev => Ok(()),
+        None => Err(format!(
+            "refusing to start without LEDGER_HMAC_SECRET (minimum {MIN_LEDGER_HMAC_SECRET_LEN} bytes): \
+             set LEDGER_HMAC_SECRET, or set ALLOW_INSECURE_DEV_AUTH=true for local development only."
+        )),
+    }
+}
+
 /// Resolve the ledger signing key from `LEDGER_HMAC_SECRET` (or dev fallback).
 pub fn signing_key_from_env() -> Vec<u8> {
     env::var("LEDGER_HMAC_SECRET")
@@ -33,6 +64,7 @@ pub fn signing_key_from_env() -> Vec<u8> {
 
 /// Canonical immutable fields covered by `movements.row_mac`.
 pub struct MovementMacInput<'a> {
+    pub prev_mac: Option<&'a [u8]>,
     pub id: Uuid,
     pub account_id: Uuid,
     pub currency: &'a str,
@@ -43,11 +75,23 @@ pub struct MovementMacInput<'a> {
     pub booking_date: NaiveDate,
 }
 
-/// Compute the 32-byte `HMAC-SHA256` tag for a movement row.
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Compute the 32-byte `HMAC-SHA256` tag for a movement row, chained to
+/// `prev_mac` (`""` for `chain_seq = 1`).
 pub fn compute_movement_mac(key: &[u8], input: &MovementMacInput<'_>) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    let prev_hex = input.prev_mac.map(hex_encode).unwrap_or_default();
     let canonical = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        prev_hex,
         input.id,
         input.account_id,
         input.currency,
@@ -61,11 +105,32 @@ pub fn compute_movement_mac(key: &[u8], input: &MovementMacInput<'_>) -> Vec<u8>
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Constant-time verification of a movement's `row_mac` chained to `prev_mac`.
+pub fn verify_movement_mac(key: &[u8], input: &MovementMacInput<'_>, stored_mac: &[u8]) -> bool {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    let prev_hex = input.prev_mac.map(hex_encode).unwrap_or_default();
+    let canonical = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        prev_hex,
+        input.id,
+        input.account_id,
+        input.currency,
+        input.chain_seq,
+        input.amount.normalize(),
+        input.direction,
+        input.value_date,
+        input.booking_date,
+    );
+    mac.update(canonical.as_bytes());
+    mac.verify_slice(stored_mac).is_ok()
+}
+
 /// Allocate the next contiguous `chain_seq` on `(account_id, currency)` inside
-/// the caller's transaction and sign the movement fields with `LEDGER_HMAC_SECRET`.
+/// the caller's transaction, chain from `balances.tip_mac`, sign the movement
+/// fields with `LEDGER_HMAC_SECRET`, and persist the new `tip_mac`.
 #[allow(clippy::too_many_arguments)]
-pub async fn allocate_and_sign<'e, E>(
-    exec: E,
+pub async fn allocate_and_sign(
+    tx: &mut sqlx::PgConnection,
     id: Uuid,
     account_id: Uuid,
     currency: &str,
@@ -73,25 +138,23 @@ pub async fn allocate_and_sign<'e, E>(
     direction: &str,
     value_date: NaiveDate,
     booking_date: NaiveDate,
-) -> Result<(i64, Vec<u8>)>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
-    let chain_seq: i64 = sqlx::query_scalar(
-        "UPDATE balances SET last_seq = last_seq + 1 \
-         WHERE account_id = $1 AND currency = $2 \
-         RETURNING last_seq",
+) -> Result<(i64, Vec<u8>)> {
+    let (prev_seq, prev_mac): (i64, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT last_seq, tip_mac FROM balances \
+         WHERE account_id = $1 AND currency = $2 FOR UPDATE",
     )
     .bind(account_id)
     .bind(currency)
-    .fetch_optional(exec)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotFound(format!("balance ({account_id}, {currency})")))?;
 
+    let chain_seq = prev_seq + 1;
     let key = signing_key_from_env();
     let row_mac = compute_movement_mac(
         &key,
         &MovementMacInput {
+            prev_mac: prev_mac.as_deref(),
             id,
             account_id,
             currency,
@@ -102,6 +165,18 @@ where
             booking_date,
         },
     );
+
+    sqlx::query(
+        "UPDATE balances SET last_seq = $3, tip_mac = $4 \
+         WHERE account_id = $1 AND currency = $2",
+    )
+    .bind(account_id)
+    .bind(currency)
+    .bind(chain_seq)
+    .bind(&row_mac)
+    .execute(&mut *tx)
+    .await?;
+
     Ok((chain_seq, row_mac))
 }
 
@@ -145,13 +220,14 @@ pub async fn verify_account_chain(
     currency: &str,
     key: &[u8],
 ) -> Result<ChainVerificationReport> {
-    let last_seq: i64 =
-        sqlx::query_scalar("SELECT last_seq FROM balances WHERE account_id = $1 AND currency = $2")
-            .bind(account_id)
-            .bind(currency)
-            .fetch_optional(pool)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("balance ({account_id}, {currency})")))?;
+    let (last_seq, tip_mac): (i64, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT last_seq, tip_mac FROM balances WHERE account_id = $1 AND currency = $2",
+    )
+    .bind(account_id)
+    .bind(currency)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("balance ({account_id}, {currency})")))?;
 
     let rows = sqlx::query(
         "SELECT id, amount, direction, value_date, booking_date, chain_seq, row_mac \
@@ -167,6 +243,7 @@ pub async fn verify_account_chain(
     let mut violations = Vec::new();
     let mut expected_seq: i64 = 1;
     let mut max_seq: i64 = 0;
+    let mut prev_mac: Option<Vec<u8>> = None;
 
     for row in &rows {
         let id: Uuid = row.try_get("id")?;
@@ -197,20 +274,21 @@ pub async fn verify_account_chain(
         expected_seq = seq + 1;
         max_seq = max_seq.max(seq);
 
-        let mut verifier = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-        let canonical = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
-            id,
-            account_id,
-            currency,
-            seq,
-            amount.normalize(),
-            direction,
-            value_date,
-            booking_date,
-        );
-        verifier.update(canonical.as_bytes());
-        if verifier.verify_slice(&stored_mac).is_err() {
+        if !verify_movement_mac(
+            key,
+            &MovementMacInput {
+                prev_mac: prev_mac.as_deref(),
+                id,
+                account_id,
+                currency,
+                chain_seq: seq,
+                amount,
+                direction: &direction,
+                value_date,
+                booking_date,
+            },
+            &stored_mac,
+        ) {
             violations.push(TamperViolation {
                 account_id,
                 currency: currency.to_string(),
@@ -220,10 +298,11 @@ pub async fn verify_account_chain(
                 },
             });
         }
+        prev_mac = Some(stored_mac);
     }
 
     let observed_count = rows.len() as i64;
-    if last_seq != max_seq || last_seq != observed_count {
+    if last_seq != max_seq || last_seq != observed_count || prev_mac != tip_mac {
         violations.push(TamperViolation {
             account_id,
             currency: currency.to_string(),

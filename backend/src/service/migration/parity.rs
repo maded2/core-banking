@@ -139,10 +139,11 @@ pub async fn set_reconciliation_tolerance(
     Ok(())
 }
 
-async fn get_tolerance(pool: &PgPool, kind: &str) -> Result<Decimal> {
+async fn get_tolerance(pool: &PgPool, tenant: &str, kind: &str) -> Result<Decimal> {
     let value: Option<Decimal> = sqlx::query_scalar(
-        "SELECT amount FROM migration_tolerance_settings WHERE tenant_key = 'platform' AND kind = $1",
+        "SELECT amount FROM migration_tolerance_settings WHERE tenant_key = $1 AND kind = $2",
     )
+    .bind(tenant)
     .bind(kind)
     .fetch_optional(pool)
     .await?;
@@ -266,8 +267,8 @@ pub(crate) async fn run_reconciliation(pool: &PgPool, batch_id: Uuid) -> Result<
     let mapping_version: String = batch.try_get("mapping_version")?;
     let cutover: NaiveDate = batch.try_get("cutover_date")?;
 
-    let bal_tol = get_tolerance(pool, "balance").await?;
-    let acc_tol = get_tolerance(pool, "accrual").await?;
+    let bal_tol = get_tolerance(pool, &tenant, "balance").await?;
+    let acc_tol = get_tolerance(pool, &tenant, "accrual").await?;
 
     let total_rows_raw = sqlx::query(
         "SELECT scope, source_account_id, currency, amount FROM migration_control_totals \

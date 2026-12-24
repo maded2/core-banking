@@ -46,7 +46,8 @@ impl PulsarEventPublisher {
 
     async fn ensure_connected(&mut self) -> Result<()> {
         if self.stream.is_none() {
-            let (ws, _) = connect_async(&self.ws_url)
+            let req = build_pulsar_ws_request(&self.ws_url)?;
+            let (ws, _) = connect_async(req)
                 .await
                 .map_err(|e| Error::refused(format!("pulsar websocket connect failed: {e}")))?;
             self.stream = Some(ws);
@@ -230,6 +231,26 @@ pub async fn run_outbox_relay<P: AsyncEventPublisher>(
             }
         }
     }
+}
+
+/// C-5: build a Pulsar WebSocket handshake request, attaching
+/// `Authorization: Bearer <PULSAR_JWT_TOKEN>` when configured.
+pub(crate) fn build_pulsar_ws_request(
+    ws_url: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| Error::validation(format!("invalid pulsar websocket url: {e}")))?;
+    if let Ok(token) = std::env::var("PULSAR_JWT_TOKEN")
+        && !token.trim().is_empty()
+    {
+        let value = format!("Bearer {}", token.trim())
+            .parse()
+            .map_err(|e| Error::validation(format!("invalid PULSAR_JWT_TOKEN header: {e}")))?;
+        req.headers_mut().insert("authorization", value);
+    }
+    Ok(req)
 }
 
 pub(crate) fn admin_to_ws_base(admin_url: &str) -> String {

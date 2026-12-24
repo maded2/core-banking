@@ -183,7 +183,7 @@ pub(crate) async fn deposit_with_reference(
     .await?;
 
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         movement_id,
         req.account_id,
         req.money.currency.code(),
@@ -335,7 +335,19 @@ pub async fn hold_deposit(
     reason: &str,
     actor: &str,
 ) -> Result<()> {
-    let expiry_hours = fraud::hold_expiry_hours(pool).await?;
+    let tenant: Option<String> = sqlx::query_scalar(
+        "SELECT p.tenant_key FROM movements m \
+         JOIN accounts a ON a.id = m.account_id \
+         JOIN products p ON p.id = a.product_id \
+         WHERE m.id = $1",
+    )
+    .bind(movement_id)
+    .fetch_optional(pool)
+    .await?;
+    let expiry_hours = match tenant.as_deref() {
+        Some(t) => fraud::hold_expiry_hours_in_tenant(pool, t).await?,
+        None => fraud::hold_expiry_hours(pool).await?,
+    };
     transition(
         pool,
         movement_id,
@@ -556,7 +568,7 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     }
 
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         reversal_id,
         original.account_id,
         original.currency.code(),

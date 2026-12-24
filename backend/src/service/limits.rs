@@ -171,11 +171,8 @@ pub(crate) async fn set_limit_validated(
     .fetch_one(&mut *tx)
     .await?;
     if !owns_accounts_here && owns_accounts_elsewhere {
-        return Err(Error::refused(format!(
-            "customer {} belongs to another tenant — a limit cannot be set \
-             across tenants (FR-1008)",
-            req.customer_id
-        )));
+        // M-2: do not disclose that a customer ID belongs to another tenant.
+        return Err(Error::NotFound(format!("customer {}", req.customer_id)));
     }
     insert_limit_tx(&mut *tx, req).await
 }

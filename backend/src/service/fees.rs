@@ -296,10 +296,16 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
         disclosure,
         reference_key,
     } = *fee;
-    let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM movements WHERE reference = $1")
-        .bind(reference_key)
-        .fetch_one(pool)
-        .await?;
+    // H-2: scope fee deduplication to this account and channel='fee' so
+    // user-controlled references on transfers/payments cannot suppress fees.
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM movements \
+         WHERE account_id = $1 AND channel = 'fee' AND reference = $2",
+    )
+    .bind(account_id)
+    .bind(reference_key)
+    .fetch_one(pool)
+    .await?;
     if exists > 0 {
         return Ok(ChargeOutcome::AlreadyCharged);
     }
@@ -385,7 +391,7 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
 
     let movement_id = Uuid::now_v7();
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         movement_id,
         account_id,
         debit_ccy.code(),
@@ -735,7 +741,7 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
     let currency: String = locked.try_get("currency")?;
     let amount: Decimal = locked.try_get("amount")?;
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         waiver_id,
         account_id,
         &currency,

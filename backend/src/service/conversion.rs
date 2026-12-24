@@ -295,10 +295,24 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
     let status: String = row.try_get("status")?;
 
-    // FR-411 / TR-14: a replayed execution returns the original outcome —
-    // the quote is executed once; the replay never re-claims it.
+    // H-4: validate account_id and request_hash on conversion replay.
+    let request_hash = format!("conversion|{}|{}", req.quote_id, account_id);
     let tenant = tenancy::require_active_account_tenant(pool, account_id).await?;
     if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await? {
+        if let Some(acct) = stored["account_id"].as_str()
+            && acct != account_id.to_string()
+        {
+            return Err(Error::refused(
+                "this idempotency key was used for a different account (TR-14)",
+            ));
+        }
+        if let Some(h) = stored["request_hash"].as_str()
+            && h != request_hash
+        {
+            return Err(Error::refused(
+                "this idempotency key was used for a different conversion quote (TR-14)",
+            ));
+        }
         return parse_stored_conversion(&stored);
     }
 
@@ -395,21 +409,33 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     tenancy::lock_idempotency_key(&mut *tx, &tenant, &req.idempotency_key).await?;
     if let Some(stored) = tenancy::operation_result(&mut *tx, &tenant, &req.idempotency_key).await?
     {
-        let parsed = parse_stored_conversion(&stored);
         tx.rollback().await?;
-        return parsed;
+        if let Some(acct) = stored["account_id"].as_str()
+            && acct != account_id.to_string()
+        {
+            return Err(Error::refused(
+                "this idempotency key was used for a different account (TR-14)",
+            ));
+        }
+        if let Some(h) = stored["request_hash"].as_str()
+            && h != request_hash
+        {
+            return Err(Error::refused(
+                "this idempotency key was used for a different conversion quote (TR-14)",
+            ));
+        }
+        return parse_stored_conversion(&stored);
     }
 
-    // WS 2.3: atomic quote claim — only one executor can flip 'open' to
-    // 'executed'; a concurrent loser sees zero rows and is refused without
-    // money moving. The claim is the serialisation point: the quote row is
-    // locked first, then the balance row — consistently ordered across both
-    // conversion paths, so deadlocks stay impossible.
-    let claimed =
-        sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'")
-            .bind(req.quote_id)
-            .execute(&mut *tx)
-            .await?;
+    // WS 2.3 / H-5: atomic quote claim including expiry check — only one
+    // executor can flip an unexpired 'open' quote to 'executed'.
+    let claimed = sqlx::query(
+        "UPDATE fx_quotes SET status = 'executed' \
+         WHERE id = $1 AND status = 'open' AND expires_at >= now()",
+    )
+    .bind(req.quote_id)
+    .execute(&mut *tx)
+    .await?;
     if claimed.rows_affected() == 0 {
         let current: String = sqlx::query_scalar("SELECT status FROM fx_quotes WHERE id = $1")
             .bind(req.quote_id)
@@ -428,6 +454,24 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
             .bind(req.quote_id)
             .fetch_one(&mut *tx)
             .await?;
+
+    // WS 2.3 / M-1: lock account FOR SHARE and re-verify lifecycle and
+    // operating instructions inside the transaction.
+    let acct_row =
+        sqlx::query("SELECT status, operating_instructions FROM accounts WHERE id = $1 FOR SHARE")
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("account {account_id}")))?;
+    let acct_status: String = acct_row.try_get("status")?;
+    authority::check_lifecycle(&acct_status, authority::Operation::Outbound, "account")?;
+    let acct_instr: String = acct_row.try_get("operating_instructions")?;
+    if acct_instr == "all" {
+        return Err(Error::refused(
+            "joint-account operating instructions 'all' require a second holder's \
+             approval — a conversion cannot move directly (FR-106)",
+        ));
+    }
 
     // WS 2.3: the funds re-check is authoritative under the row lock — the
     // balance may have moved since the pool-level check above.
@@ -479,7 +523,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     // One atomic conversion: debit and credit move together, exactly the
     // amounts disclosed in the quote (FR-205).
     let (debit_seq, debit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         debit_id,
         account_id,
         from_currency.code(),
@@ -509,7 +553,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     .await?;
 
     let (credit_seq, credit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         credit_id,
         account_id,
         to_currency.code(),
@@ -596,6 +640,8 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
             "credit_movement_id": credit_id.to_string(),
             "amount_from": amount_from.to_string(),
             "amount_to": amount_to.to_string(),
+            "account_id": account_id.to_string(),
+            "request_hash": request_hash,
         }),
     )
     .await?;
@@ -660,6 +706,7 @@ pub async fn quote_cross_currency_transfer(
         return Err(Error::validation("conversion spread cannot be negative"));
     }
     let from_tenant = tenancy::require_active_account_tenant(pool, req.from_account).await?;
+    enforce_fx_policy(pool, &from_tenant, req.spread, req.ttl_seconds).await?;
     let to_tenant = tenancy::require_active_account_tenant(pool, req.to_account).await?;
     if from_tenant != to_tenant {
         return Err(Error::refused(
@@ -905,15 +952,14 @@ pub async fn execute_cross_currency_transfer(
 
     let mut tx = pool.begin().await?;
 
-    // WS 2.3: atomic quote claim — only one executor can flip 'open' to
-    // 'executed'; a concurrent loser sees zero rows and is refused without
-    // money moving (same serialisation point as the plain conversion path:
-    // quote row first, then balance row).
-    let claimed =
-        sqlx::query("UPDATE fx_quotes SET status = 'executed' WHERE id = $1 AND status = 'open'")
-            .bind(quote_id)
-            .execute(&mut *tx)
-            .await?;
+    // WS 2.3 / H-5: atomic quote claim including expiry check.
+    let claimed = sqlx::query(
+        "UPDATE fx_quotes SET status = 'executed' \
+         WHERE id = $1 AND status = 'open' AND expires_at >= now()",
+    )
+    .bind(quote_id)
+    .execute(&mut *tx)
+    .await?;
     if claimed.rows_affected() == 0 {
         let current: String = sqlx::query_scalar("SELECT status FROM fx_quotes WHERE id = $1")
             .bind(quote_id)
@@ -931,6 +977,24 @@ pub async fn execute_cross_currency_transfer(
             .bind(quote_id)
             .fetch_one(&mut *tx)
             .await?;
+
+    // WS 2.3 / M-1: lock source account FOR SHARE and re-verify lifecycle and
+    // operating instructions inside the transaction.
+    let acct_row =
+        sqlx::query("SELECT status, operating_instructions FROM accounts WHERE id = $1 FOR SHARE")
+            .bind(from_account)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("account {from_account}")))?;
+    let acct_status: String = acct_row.try_get("status")?;
+    authority::check_lifecycle(&acct_status, authority::Operation::Outbound, "account")?;
+    let acct_instr: String = acct_row.try_get("operating_instructions")?;
+    if acct_instr == "all" {
+        return Err(Error::refused(
+            "joint-account operating instructions 'all' require a second holder's \
+             approval — a cross-currency transfer cannot move directly (FR-106)",
+        ));
+    }
 
     // WS 2.3: the funds re-check is authoritative under the row lock — the
     // balance may have moved since the pool-level check above.
@@ -983,7 +1047,7 @@ pub async fn execute_cross_currency_transfer(
     // FR-504 / FR-505: one atomic movement pair across the two accounts,
     // exactly the amounts disclosed in the quote (FR-205).
     let (debit_seq, debit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         debit_id,
         from_account,
         from_currency.code(),
@@ -1013,7 +1077,7 @@ pub async fn execute_cross_currency_transfer(
     .await?;
 
     let (credit_seq, credit_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         credit_id,
         to_account,
         to_currency.code(),

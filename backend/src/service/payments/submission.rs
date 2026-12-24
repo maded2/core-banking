@@ -215,8 +215,31 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     // FR-411 / TR-14: a replayed submission returns the original outcome —
     // the reservation is made once, never twice, and the replay never
     // re-asks authority, limits or screening.
+    // H-4: validate kind/account_id/request_hash on payment replay.
+    let request_hash = format!(
+        "payment|{}|{}|{}|{}|{}",
+        req.account_id,
+        req.beneficiary_id,
+        req.currency,
+        req.amount.normalize(),
+        req.reference.as_deref().unwrap_or("")
+    );
     let tenant = tenancy::require_active_account_tenant(pool, req.account_id).await?;
     if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await? {
+        if let Some(acct) = stored["account_id"].as_str()
+            && acct != req.account_id.to_string()
+        {
+            return Err(Error::refused(
+                "this idempotency key was used for a different account (TR-14)",
+            ));
+        }
+        if let Some(h) = stored["request_hash"].as_str()
+            && h != request_hash
+        {
+            return Err(Error::refused(
+                "this idempotency key was used with a different payment payload (TR-14)",
+            ));
+        }
         return parse_submission(&stored);
     }
     require_account_open(pool, req.account_id).await?;
@@ -343,7 +366,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
 
     let payment_id = Uuid::now_v7();
     let reservation_id = Uuid::now_v7();
-    let expiry_hours = fraud::hold_expiry_hours(pool).await?;
+    let expiry_hours = fraud::hold_expiry_hours_in_tenant(pool, &tenant).await?;
 
     let mut tx = pool.begin().await?;
 
@@ -355,6 +378,20 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     if let Some(stored) = tenancy::operation_result(&mut *tx, &tenant, &req.idempotency_key).await?
     {
         tx.rollback().await?;
+        if let Some(acct) = stored["account_id"].as_str()
+            && acct != req.account_id.to_string()
+        {
+            return Err(Error::refused(
+                "this idempotency key was used for a different account (TR-14)",
+            ));
+        }
+        if let Some(h) = stored["request_hash"].as_str()
+            && h != request_hash
+        {
+            return Err(Error::refused(
+                "this idempotency key was used with a different payment payload (TR-14)",
+            ));
+        }
         return parse_submission(&stored);
     }
 
@@ -452,7 +489,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     // TR-22: capacity reserved at acceptance — a held debit for the full
     // cost (amount + fee), visible in the availability it reduces.
     let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-        &mut *tx,
+        &mut tx,
         reservation_id,
         req.account_id,
         &req.currency,
@@ -579,6 +616,8 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
         "payment",
         serde_json::json!({
             "payment_id": payment_id.to_string(),
+            "account_id": req.account_id.to_string(),
+            "request_hash": request_hash,
             "status": "pending",
             "fee_total": fees.to_string(),
             "effective_cut_off": cut_off.to_rfc3339(),

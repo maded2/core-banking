@@ -19,7 +19,8 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::api::auth::{
-    AuthContext, IdempotencyKey, resolve_idempotency_key, verify_account_tenant,
+    AuthContext, IdempotencyKey, Role, resolve_idempotency_key, verify_account_access,
+    verify_account_tenant,
 };
 use crate::api::error::ApiError;
 use crate::db::ShardRouter;
@@ -75,6 +76,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub shards: ShardRouter,
     pub auth_hmac_secret: Option<Vec<u8>>,
+    pub replay_cache: crate::api::auth::ReplayCache,
     pub command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
     pub command_topic_prefix: String,
     pub metrics: Arc<ApiMetrics>,
@@ -122,6 +124,26 @@ impl AppState {
     }
 }
 
+/// M-4: dedicated internal ops router (`/healthz`, `/readyz`, `/metrics`)
+/// for binding on `INTERNAL_LISTEN_ADDR` separate from public `/v1/**` traffic.
+pub fn internal_router(shards: ShardRouter) -> Router {
+    let pool = shards.default_pool().clone();
+    let state = AppState {
+        pool,
+        shards,
+        auth_hmac_secret: None,
+        replay_cache: crate::api::auth::ReplayCache::new(),
+        command_bus: None,
+        command_topic_prefix: DEFAULT_COMMAND_TOPIC_PREFIX.to_string(),
+        metrics: Arc::new(ApiMetrics::default()),
+    };
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
 /// Build the versioned HTTP router with default configuration.
 pub fn router(pool: PgPool) -> Router {
     router_with_config(pool, ApiConfig::default())
@@ -136,7 +158,13 @@ pub fn router_with_config(pool: PgPool, cfg: ApiConfig) -> Router {
 /// Build the versioned HTTP router (`/healthz`, `/readyz`, `/metrics`, `/v1/**`)
 /// backed by a multi-shard [`ShardRouter`].
 pub fn router_with_shards(shards: ShardRouter, cfg: ApiConfig) -> Router {
-    build_router(shards, cfg, None, DEFAULT_COMMAND_TOPIC_PREFIX.to_string())
+    build_router(
+        shards,
+        cfg,
+        None,
+        DEFAULT_COMMAND_TOPIC_PREFIX.to_string(),
+        true,
+    )
 }
 
 /// Build the versioned HTTP router backed by a multi-shard [`ShardRouter`] and
@@ -147,7 +175,18 @@ pub fn router_with_shards_and_commands(
     command_bus: Arc<dyn AsyncCommandPublisher>,
     command_topic_prefix: String,
 ) -> Router {
-    build_router(shards, cfg, Some(command_bus), command_topic_prefix)
+    build_router(shards, cfg, Some(command_bus), command_topic_prefix, true)
+}
+
+/// L-2: Build the public `/v1/**` router without `/healthz`, `/readyz`, or
+/// `/metrics` when those routes are served on a dedicated `INTERNAL_LISTEN_ADDR`.
+pub fn public_router_with_shards(
+    shards: ShardRouter,
+    cfg: ApiConfig,
+    command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
+    command_topic_prefix: String,
+) -> Router {
+    build_router(shards, cfg, command_bus, command_topic_prefix, false)
 }
 
 fn build_router(
@@ -155,20 +194,27 @@ fn build_router(
     cfg: ApiConfig,
     command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
     command_topic_prefix: String,
+    include_ops: bool,
 ) -> Router {
     let pool = shards.default_pool().clone();
     let state = AppState {
         pool,
         shards,
         auth_hmac_secret: cfg.auth_hmac_secret,
+        replay_cache: crate::api::auth::ReplayCache::new(),
         command_bus,
         command_topic_prefix,
         metrics: Arc::new(ApiMetrics::default()),
     };
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics))
+    let router = if include_ops {
+        Router::new()
+            .route("/healthz", get(healthz))
+            .route("/readyz", get(readyz))
+            .route("/metrics", get(metrics))
+    } else {
+        Router::new()
+    };
+    router
         .route("/v1/tenants", post(register_tenant))
         .route("/v1/accounts", post(open_account))
         .route("/v1/accounts/{id}/balances/{currency}", get(get_balance))
@@ -237,6 +283,7 @@ fn build_router(
             "/v1/migration/batches/{id}/exceptions",
             post(declare_migration_exception),
         )
+        .layer(middleware::from_fn(set_security_headers))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::verify_signed_request,
@@ -251,6 +298,24 @@ fn build_router(
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn set_security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    res
 }
 
 async fn track_metrics(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -341,17 +406,45 @@ struct RegisterTenantPayload {
     name: String,
 }
 
+/// L-3: bound free-text payload fields to prevent oversized DB rows / log floods.
+const MAX_SHORT_TEXT_LEN: usize = 512;
+const MAX_LONG_TEXT_LEN: usize = 4096;
+
+fn check_max_len(field: &str, value: &str, max: usize) -> Result<(), ApiError> {
+    if value.len() > max {
+        return Err(ApiError::bad_request(format!(
+            "{field} exceeds maximum length of {max} bytes"
+        )));
+    }
+    Ok(())
+}
+
 async fn register_tenant(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Json(body): Json<RegisterTenantPayload>,
 ) -> Result<Response, ApiError> {
+    auth.require_role(&[Role::PlatformAdmin], "tenant registration")?;
+    // M-3: only platform-tenant PlatformAdmin callers may register new tenants.
+    if auth.tenant_key != "platform" {
+        return Err(ApiError::forbidden(
+            "tenant registration requires x-tenant-key: platform",
+        ));
+    }
+    check_max_len("tenant_key", &body.tenant_key, MAX_SHORT_TEXT_LEN)?;
+    check_max_len("name", &body.name, MAX_SHORT_TEXT_LEN)?;
     if let Some(bus) = &state.command_bus {
+        let idem = if header_key.0.is_empty() {
+            Uuid::now_v7().to_string()
+        } else {
+            header_key.0
+        };
         return state
             .publish_command(
                 bus.as_ref(),
                 &body.tenant_key,
-                Uuid::now_v7().to_string(),
+                idem,
                 auth.principal,
                 None,
                 LedgerCommand::RegisterTenant {
@@ -400,8 +493,16 @@ struct OpenAccountResponse {
 async fn open_account(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Json(body): Json<OpenAccountPayload>,
 ) -> Result<Response, ApiError> {
+    // H-1: only privileged ops/admin roles may supply initial funding at opening.
+    if body.initial_funding.is_some() {
+        auth.require_role(
+            &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+            "initial funding on account opening",
+        )?;
+    }
     let initial_funding = match body.initial_funding {
         Some(m) => {
             let ccy = Currency::parse(&m.currency)?;
@@ -414,11 +515,16 @@ async fn open_account(
             Some(m) => (Some(m.amount), Some(m.currency.code().to_string())),
             None => (None, None),
         };
+        let idem = if header_key.0.is_empty() {
+            Uuid::now_v7().to_string()
+        } else {
+            header_key.0
+        };
         return state
             .publish_command(
                 bus.as_ref(),
                 &auth.tenant_key,
-                Uuid::now_v7().to_string(),
+                idem,
                 auth.principal,
                 None,
                 LedgerCommand::OpenAccount {
@@ -470,7 +576,7 @@ async fn get_balance(
     auth: AuthContext,
     Path((account_id, currency)): Path<(Uuid, String)>,
 ) -> Result<Json<BalanceResponse>, ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let ccy = Currency::parse(&currency)?;
     let view = deposits::balance_view(state.pool_for(&auth.tenant_key), account_id, ccy).await?;
     Ok(Json(BalanceResponse {
@@ -505,7 +611,7 @@ async fn get_audit_trail(
     Path(account_id): Path<Uuid>,
     Query(q): Query<DateRangeQuery>,
 ) -> Result<Json<Vec<AuditEntryResponse>>, ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let entries = audit::trail(
         state.pool_for(&auth.tenant_key),
         TrailRequest {
@@ -551,13 +657,44 @@ struct StatementResponse {
     line_count: usize,
 }
 
+fn check_json_limits(field: &str, value: &serde_json::Value) -> Result<(), ApiError> {
+    const MAX_JSON_BYTES: usize = 64 * 1024;
+    const MAX_JSON_DEPTH: usize = 8;
+    fn depth(v: &serde_json::Value) -> usize {
+        match v {
+            serde_json::Value::Array(a) => 1 + a.iter().map(depth).max().unwrap_or(0),
+            serde_json::Value::Object(m) => 1 + m.values().map(depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    if depth(value) > MAX_JSON_DEPTH {
+        return Err(ApiError::bad_request(format!(
+            "{field} exceeds maximum nesting depth of {MAX_JSON_DEPTH}"
+        )));
+    }
+    let size = serde_json::to_vec(value)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if size > MAX_JSON_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "{field} exceeds maximum size of {MAX_JSON_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 async fn get_statement(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(account_id): Path<Uuid>,
     Query(q): Query<StatementQuery>,
 ) -> Result<Json<StatementResponse>, ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    if (q.to - q.from).num_days() > 366 {
+        return Err(ApiError::bad_request(
+            "statement date range must not exceed 366 days",
+        ));
+    }
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let ccy = Currency::parse(&q.currency)?;
     let st = statements::statement(
         state.pool_for(&auth.tenant_key),
@@ -602,6 +739,16 @@ async fn record_deposit(
     Path(account_id): Path<Uuid>,
     Json(body): Json<DepositPayload>,
 ) -> Result<Response, ApiError> {
+    auth.require_role(
+        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        "deposit recording",
+    )?;
+    if let Some(ref cp) = body.counterparty {
+        check_max_len("counterparty", cp, MAX_SHORT_TEXT_LEN)?;
+    }
+    if let Some(ref sof) = body.source_of_funds {
+        check_max_len("source_of_funds", sof, MAX_SHORT_TEXT_LEN)?;
+    }
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let ccy = Currency::parse(&body.currency)?;
@@ -669,8 +816,10 @@ async fn add_beneficiary(
     Path(account_id): Path<Uuid>,
     Json(body): Json<AddBeneficiaryPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    check_max_len("name", &body.name, MAX_SHORT_TEXT_LEN)?;
+    check_json_limits("scheme_details", &body.scheme_details)?;
     auth.require_step_up("beneficiary creation")?;
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let benef = payments::add_beneficiary(
         state.pool_for(&auth.tenant_key),
         AddBeneficiaryRequest {
@@ -709,7 +858,10 @@ async fn submit_payment(
     Path(account_id): Path<Uuid>,
     Json(body): Json<SubmitPaymentPayload>,
 ) -> Result<Response, ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    if let Some(ref r) = body.reference {
+        check_max_len("reference", r, MAX_SHORT_TEXT_LEN)?;
+    }
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     if let Some(bus) = &state.command_bus {
         return state
@@ -773,6 +925,9 @@ struct SubmitBatchPayload {
     items: Vec<BatchItemPayload>,
 }
 
+/// Maximum number of items accepted in a single synchronous batch submission (M-4).
+const MAX_BATCH_ITEMS: usize = 100;
+
 async fn submit_batch(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -780,7 +935,12 @@ async fn submit_batch(
     Path(account_id): Path<Uuid>,
     Json(body): Json<SubmitBatchPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    if body.items.len() > MAX_BATCH_ITEMS {
+        return Err(ApiError::bad_request(format!(
+            "batch exceeds maximum synchronous size of {MAX_BATCH_ITEMS} items"
+        )));
+    }
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let res = batches::submit_batch(
         state.pool_for(&auth.tenant_key),
@@ -829,7 +989,10 @@ async fn create_schedule(
     Path(account_id): Path<Uuid>,
     Json(body): Json<CreateSchedulePayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    if let Some(ref r) = body.reference {
+        check_max_len("reference", r, MAX_SHORT_TEXT_LEN)?;
+    }
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let sched = payments::create_schedule(
         state.pool_for(&auth.tenant_key),
         CreateScheduleRequest {
@@ -860,16 +1023,26 @@ struct FreezePayload {
 async fn freeze_account(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Path(account_id): Path<Uuid>,
     Json(body): Json<FreezePayload>,
 ) -> Result<Response, ApiError> {
+    auth.require_role(
+        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        "account freeze",
+    )?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     if let Some(bus) = &state.command_bus {
+        let idem = if header_key.0.is_empty() {
+            Uuid::now_v7().to_string()
+        } else {
+            header_key.0
+        };
         return state
             .publish_command(
                 bus.as_ref(),
                 &auth.tenant_key,
-                Uuid::now_v7().to_string(),
+                idem,
                 auth.principal,
                 Some(account_id),
                 LedgerCommand::FreezeAccount {
@@ -898,23 +1071,42 @@ async fn freeze_account(
 async fn release_hold(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Path((account_id, hold_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
+    auth.require_role(
+        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        "fraud hold release",
+    )?;
     auth.require_step_up("fraud hold release")?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     if let Some(bus) = &state.command_bus {
+        let idem = if header_key.0.is_empty() {
+            Uuid::now_v7().to_string()
+        } else {
+            header_key.0
+        };
         return state
             .publish_command(
                 bus.as_ref(),
                 &auth.tenant_key,
-                Uuid::now_v7().to_string(),
+                idem,
                 auth.principal,
                 Some(account_id),
-                LedgerCommand::ReleaseHold { hold_id },
+                LedgerCommand::ReleaseHold {
+                    account_id,
+                    hold_id,
+                },
             )
             .await;
     }
-    fraud::release_hold(state.pool_for(&auth.tenant_key), hold_id, &auth.principal).await?;
+    fraud::release_hold_for_account(
+        state.pool_for(&auth.tenant_key),
+        account_id,
+        hold_id,
+        &auth.principal,
+    )
+    .await?;
     Ok(Json(serde_json::json!({
         "hold_id": hold_id,
         "released": true,
@@ -934,6 +1126,10 @@ async fn accrue_interest(
     Path(account_id): Path<Uuid>,
     Json(body): Json<AccrueInterestPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        "interest accrual",
+    )?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let currency = Currency::parse(&body.currency)?;
     let acc = interest::accrue_day(
@@ -964,6 +1160,10 @@ async fn capitalise_interest(
     Path(account_id): Path<Uuid>,
     Json(body): Json<CapitaliseInterestPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        "interest capitalisation",
+    )?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let currency = Currency::parse(&body.currency)?;
     let posting = interest::capitalise_month(
@@ -995,19 +1195,29 @@ struct CloseAccountPayload {
 async fn close_account(
     State(state): State<AppState>,
     auth: AuthContext,
+    header_key: IdempotencyKey,
     Path(account_id): Path<Uuid>,
     Json(body): Json<CloseAccountPayload>,
 ) -> Result<Response, ApiError> {
+    auth.require_role(
+        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        "account closure",
+    )?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     if let Some(residual) = body.residual_account {
         verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, residual).await?;
     }
     if let Some(bus) = &state.command_bus {
+        let idem = if header_key.0.is_empty() {
+            Uuid::now_v7().to_string()
+        } else {
+            header_key.0
+        };
         return state
             .publish_command(
                 bus.as_ref(),
                 &auth.tenant_key,
-                Uuid::now_v7().to_string(),
+                idem,
                 auth.principal,
                 Some(account_id),
                 LedgerCommand::CloseAccount {
@@ -1053,7 +1263,7 @@ async fn quote_conversion(
     Path(account_id): Path<Uuid>,
     Json(body): Json<QuoteConversionPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let from_currency = Currency::parse(&body.from_currency)?;
     let to_currency = Currency::parse(&body.to_currency)?;
     let quote = conversion::quote_conversion(
@@ -1102,7 +1312,7 @@ async fn execute_conversion(
             .await
             .map_err(crate::error::Error::from)?;
     if let Some(acct_id) = quote_account {
-        verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, acct_id).await?;
+        verify_account_access(state.pool_for(&auth.tenant_key), &auth, acct_id).await?;
     }
     let res = conversion::execute_conversion(
         state.pool_for(&auth.tenant_key),
@@ -1140,11 +1350,19 @@ async fn execute_transfer(
     header_key: IdempotencyKey,
     Json(body): Json<TransferPayload>,
 ) -> Result<Response, ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.from_account).await?;
+    if let Some(ref r) = body.reference {
+        check_max_len("reference", r, MAX_SHORT_TEXT_LEN)?;
+    }
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, body.from_account).await?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.to_account).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let ccy = Currency::parse(&body.currency)?;
     let money = Money::new(body.amount, ccy)?;
+    // C-3: derive effective value_date from the authoritative server clock on
+    // the public HTTP edge so clients cannot bypass mandate revocations or
+    // daily/per-transaction limits by backdating or forward-dating requests.
+    let _ = body.value_date;
+    let value_date = Utc::now().date_naive();
     if let Some(bus) = &state.command_bus {
         return state
             .publish_command(
@@ -1159,7 +1377,7 @@ async fn execute_transfer(
                     amount: money.amount,
                     currency: money.currency.code().to_string(),
                     reference: body.reference,
-                    value_date: body.value_date,
+                    value_date,
                 },
             )
             .await;
@@ -1172,7 +1390,7 @@ async fn execute_transfer(
             money,
             reference: body.reference,
             idempotency_key,
-            value_date: body.value_date,
+            value_date,
             actor: auth.principal,
         },
     )
@@ -1203,6 +1421,7 @@ async fn set_limit(
     auth: AuthContext,
     Json(body): Json<SetLimitPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    auth.require_role(&[Role::OpsApprover, Role::PlatformAdmin], "limit change")?;
     auth.require_step_up("limit change")?;
     let scope = match body.scope.as_str() {
         "per_transaction" => LimitScope::PerTransaction,
@@ -1253,6 +1472,11 @@ async fn set_fee_policy(
     auth: AuthContext,
     Json(body): Json<SetFeePolicyPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    auth.require_role(
+        &[Role::OpsApprover, Role::PlatformAdmin],
+        "fee policy change",
+    )?;
+    check_max_len("disclosure_text", &body.disclosure_text, MAX_LONG_TEXT_LEN)?;
     auth.require_step_up("fee policy change")?;
     let kind = match body.kind.as_str() {
         "periodic" => FeeKind::Periodic,
@@ -1300,6 +1524,13 @@ async fn submit_change_request(
     auth: AuthContext,
     Json(body): Json<SubmitChangePayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    // H-1: customers must not submit governance change requests.
+    auth.require_role(
+        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        "governance change submission",
+    )?;
+    check_max_len("why", &body.why, MAX_LONG_TEXT_LEN)?;
+    check_json_limits("payload", &body.payload)?;
     let id = change_authority::submit_change(
         state.pool_for(&auth.tenant_key),
         &SubmitChangeRequest {
@@ -1322,6 +1553,10 @@ async fn approve_change_request(
     auth: AuthContext,
     Path(request_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::OpsApprover, Role::PlatformAdmin],
+        "governance approval",
+    )?;
     auth.require_step_up("governance approval")?;
     let req_tenant: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM tenant_change_requests WHERE id = $1")
@@ -1332,10 +1567,10 @@ async fn approve_change_request(
     if let Some(t) = req_tenant
         && t != auth.tenant_key
     {
-        return Err(ApiError::forbidden(format!(
-            "change request {request_id} does not belong to tenant '{}'",
-            auth.tenant_key
-        )));
+        // M-2: return 404 to avoid disclosing cross-tenant resource existence.
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "change request {request_id}"
+        ))));
     }
     change_authority::approve_change(
         state.pool_for(&auth.tenant_key),
@@ -1361,7 +1596,14 @@ async fn raise_dispute(
     auth: AuthContext,
     Json(body): Json<RaiseDisputePayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
+    check_max_len("reason", &body.reason, MAX_LONG_TEXT_LEN)?;
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
+    // C-3: customer callers cannot backdate/forward-date dispute SLA clocks.
+    let on_date = if auth.role == Role::Customer {
+        Utc::now().date_naive()
+    } else {
+        body.on_date
+    };
     let dispute_id = disputes::raise_dispute(
         state.pool_for(&auth.tenant_key),
         RaiseDisputeRequest {
@@ -1369,7 +1611,7 @@ async fn raise_dispute(
             movement_id: body.movement_id,
             raised_by: auth.principal,
             reason: body.reason,
-            on_date: body.on_date,
+            on_date,
         },
     )
     .await?;
@@ -1395,7 +1637,13 @@ async fn file_reimbursement_claim(
     auth: AuthContext,
     Json(body): Json<FileClaimPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
+    // C-3: customer callers cannot backdate/forward-date claim deadline clocks.
+    let on_date = if auth.role == Role::Customer {
+        Utc::now().date_naive()
+    } else {
+        body.on_date
+    };
     let id = reimbursement::file_claim(
         state.pool_for(&auth.tenant_key),
         FileClaimRequest {
@@ -1405,7 +1653,7 @@ async fn file_reimbursement_claim(
             amount_claimed: body.amount_claimed,
             vulnerability_indicators: body.vulnerability_indicators,
             raised_by: auth.principal,
-            on_date: body.on_date,
+            on_date,
         },
     )
     .await?;
@@ -1427,6 +1675,10 @@ async fn decide_reimbursement_claim(
     Path(claim_id): Path<Uuid>,
     Json(body): Json<DecideClaimPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::OpsApprover, Role::PlatformAdmin],
+        "reimbursement decision",
+    )?;
     auth.require_step_up("reimbursement decision")?;
     let claim_tenant: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM reimbursement_claims WHERE id = $1")
@@ -1437,10 +1689,10 @@ async fn decide_reimbursement_claim(
     if let Some(t) = claim_tenant
         && t != auth.tenant_key
     {
-        return Err(ApiError::forbidden(format!(
-            "claim {claim_id} does not belong to tenant '{}'",
-            auth.tenant_key
-        )));
+        // M-2: return 404 to avoid disclosing cross-tenant resource existence.
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "claim {claim_id}"
+        ))));
     }
     let outcome = match body.outcome.as_str() {
         "upheld" => Decision::Upheld,
@@ -1477,6 +1729,10 @@ async fn receive_migration_book(
     auth: AuthContext,
     Json(body): Json<ReceiveBookPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    auth.require_role(
+        &[Role::MigrationAdmin, Role::PlatformAdmin],
+        "migration book receipt",
+    )?;
     let batch_id = migration::receive_book(
         state.pool_for(&auth.tenant_key),
         ReceiveBookRequest {
@@ -1508,10 +1764,10 @@ async fn verify_batch_tenant(
     if let Some(t) = batch_tenant
         && t != auth.tenant_key
     {
-        return Err(ApiError::forbidden(format!(
-            "migration batch {batch_id} does not belong to tenant '{}'",
-            auth.tenant_key
-        )));
+        // M-2: return 404 to avoid disclosing cross-tenant resource existence.
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "migration batch {batch_id}"
+        ))));
     }
     Ok(())
 }
@@ -1521,6 +1777,10 @@ async fn dry_run_migration_book(
     auth: AuthContext,
     Path(batch_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::MigrationAdmin, Role::PlatformAdmin],
+        "migration dry run",
+    )?;
     verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     let report = migration::dry_run(state.pool_for(&auth.tenant_key), batch_id).await?;
     Ok(Json(serde_json::json!({
@@ -1537,6 +1797,10 @@ async fn commit_migration_book(
     auth: AuthContext,
     Path(batch_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::MigrationAdmin, Role::PlatformAdmin],
+        "migration commit",
+    )?;
     auth.require_step_up("migration commit")?;
     verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     let res = migration::commit_batch(state.pool_for(&auth.tenant_key), batch_id, &auth.principal)
@@ -1585,6 +1849,10 @@ async fn record_scheme_status(
     Path(payment_id): Path<Uuid>,
     Json(body): Json<SchemeStatusPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::SchemeWebhook, Role::PlatformAdmin],
+        "scheme status recording",
+    )?;
     verify_payment_tenant(state.pool_for(&auth.tenant_key), &auth, payment_id).await?;
     let view = payments::record_scheme_status(
         state.pool_for(&auth.tenant_key),
@@ -1612,7 +1880,21 @@ async fn get_payment_status(
     auth: AuthContext,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    verify_payment_tenant(state.pool_for(&auth.tenant_key), &auth, payment_id).await?;
+    // H-1: enforce customer account ownership/mandate access on payment reads.
+    let account_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT account_id FROM payments WHERE id = $1")
+            .bind(payment_id)
+            .fetch_optional(state.pool_for(&auth.tenant_key))
+            .await
+            .map_err(crate::error::Error::from)?;
+    match account_id {
+        Some(acct) => verify_account_access(state.pool_for(&auth.tenant_key), &auth, acct).await?,
+        None => {
+            return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+                "payment {payment_id}"
+            ))));
+        }
+    }
     let view = payments::payment_status(state.pool_for(&auth.tenant_key), payment_id).await?;
     Ok(Json(serde_json::json!({
         "payment_id": view.payment_id,
@@ -1636,6 +1918,11 @@ async fn record_payment_return(
     Path(payment_id): Path<Uuid>,
     Json(body): Json<PaymentReturnPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::SchemeWebhook, Role::PlatformAdmin],
+        "payment return recording",
+    )?;
+    check_max_len("reason", &body.reason, MAX_LONG_TEXT_LEN)?;
     verify_payment_tenant(state.pool_for(&auth.tenant_key), &auth, payment_id).await?;
     let res = payments::record_payment_return(
         state.pool_for(&auth.tenant_key),
@@ -1659,7 +1946,7 @@ async fn list_beneficiaries(
     auth: AuthContext,
     Path(account_id): Path<Uuid>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
+    verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let list = payments::list_beneficiaries(state.pool_for(&auth.tenant_key), account_id).await?;
     Ok(Json(
         list.into_iter()
@@ -1692,6 +1979,13 @@ async fn stage_migration_opening(
     Path(batch_id): Path<Uuid>,
     Json(body): Json<StageOpeningPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::MigrationAdmin, Role::PlatformAdmin],
+        "migration opening staging",
+    )?;
+    if let Some(ref disc) = body.accrued_disclosure {
+        check_max_len("accrued_disclosure", disc, MAX_LONG_TEXT_LEN)?;
+    }
     verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     migration::stage_account_opening(
         state.pool_for(&auth.tenant_key),
@@ -1726,6 +2020,10 @@ async fn stage_migration_control_total(
     Path(batch_id): Path<Uuid>,
     Json(body): Json<StageControlTotalPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::MigrationAdmin, Role::PlatformAdmin],
+        "migration control total staging",
+    )?;
     verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     let scope = match body.scope.as_str() {
         "account" => ControlTotalScope::Account,
@@ -1767,6 +2065,10 @@ async fn declare_migration_exception(
     Path(batch_id): Path<Uuid>,
     Json(body): Json<DeclareExceptionPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::MigrationAdmin, Role::PlatformAdmin],
+        "migration exception declaration",
+    )?;
     auth.require_step_up("migration exception declaration")?;
     verify_batch_tenant(state.pool_for(&auth.tenant_key), &auth, batch_id).await?;
     migration::declare_migration_exception(

@@ -202,7 +202,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 };
                 let movement_id = Uuid::now_v7();
                 let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-                    &mut *tx,
+                    &mut tx,
                     movement_id,
                     account_id,
                     &row.currency,
@@ -404,7 +404,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
                 }
                 let movement_id = Uuid::now_v7();
                 let (chain_seq, row_mac) = crate::service::integrity::allocate_and_sign(
-                    &mut *tx,
+                    &mut tx,
                     movement_id,
                     account_id,
                     ccy.code(),
