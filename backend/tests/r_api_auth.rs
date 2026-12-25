@@ -228,10 +228,62 @@ fn startup_refuses_non_loopback_listen_without_auth_secret() {
     assert!(require_secure_listen_or_secret_with_flag(local, None, true).is_ok());
 }
 
-#[tokio::test]
-async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
+#[allow(clippy::too_many_arguments)]
+async fn send_signed(
+    router: axum::Router,
+    secret: &[u8],
+    principal: &str,
+    tenant: &str,
+    role: &str,
+    nonce: &str,
+    method: &str,
+    uri: &str,
+    body: String,
+) -> axum::response::Response {
+    let ts = chrono::Utc::now().timestamp();
+    let sig = compute_auth_signature_for(
+        secret,
+        principal,
+        tenant,
+        role,
+        false,
+        ts,
+        nonce,
+        method,
+        uri,
+        "",
+        body.as_bytes(),
+    );
+    router
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-principal", principal)
+                .header("x-tenant-key", tenant)
+                .header("x-role", role)
+                .header("x-auth-timestamp", ts.to_string())
+                .header("x-auth-nonce", nonce)
+                .header("x-auth-signature", sig)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+struct P2Fixture {
+    _db: common::TestDb,
+    secret: Vec<u8>,
+    app: axum::Router,
+    owner_a: uuid::Uuid,
+    owner_b: uuid::Uuid,
+    payment_id: uuid::Uuid,
+}
+
+async fn seed_p2_fixture() -> P2Fixture {
     use chrono::NaiveDate;
-    use corebank_backend::db::ShardRouter;
     use corebank_backend::money::{Currency, Money};
     use corebank_backend::service::accounts::{self, OpenAccountRequest};
     use corebank_backend::service::payments::{self, AddBeneficiaryRequest, SubmitPaymentRequest};
@@ -248,59 +300,6 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
             auth_hmac_secret: Some(secret.clone()),
         },
     );
-
-    // Helper to send a signed request.
-    let send = |router: axum::Router,
-                principal: &str,
-                tenant: &str,
-                role: &str,
-                nonce: &str,
-                method: &str,
-                uri: &str,
-                body: String| {
-        let secret = secret.clone();
-        let principal = principal.to_string();
-        let tenant = tenant.to_string();
-        let role = role.to_string();
-        let nonce = nonce.to_string();
-        let method = method.to_string();
-        let uri = uri.to_string();
-        async move {
-            let ts = chrono::Utc::now().timestamp();
-            let sig = compute_auth_signature_for(
-                &secret,
-                &principal,
-                &tenant,
-                &role,
-                false,
-                ts,
-                &nonce,
-                &method,
-                &uri,
-                "",
-                body.as_bytes(),
-            );
-            router
-                .oneshot(
-                    Request::builder()
-                        .method(method.as_str())
-                        .uri(uri.as_str())
-                        .header("content-type", "application/json")
-                        .header("x-principal", principal)
-                        .header("x-tenant-key", tenant)
-                        .header("x-role", role)
-                        .header("x-auth-timestamp", ts.to_string())
-                        .header("x-auth-nonce", nonce)
-                        .header("x-auth-signature", sig)
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        }
-    };
-
-    // Seed tenants, product, payment config, two customers, an account and a payment.
     tenancy::register_tenant(&db.pool, "p2-a", "P2 Bank A", "ops")
         .await
         .unwrap();
@@ -370,16 +369,27 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
     )
     .await
     .unwrap();
+    P2Fixture {
+        _db: db,
+        secret,
+        app,
+        owner_a,
+        owner_b,
+        payment_id: pay.payment_id,
+    }
+}
 
-    // H-1: Customer denied (403) on all 5 privileged routes.
-    let batch_id = Uuid::now_v7();
+#[tokio::test]
+async fn customer_is_denied_on_privileged_routes() {
+    let fx = seed_p2_fixture().await;
+    let batch_id = uuid::Uuid::now_v7();
     let cases = [
         (
             "POST",
             "/v1/accounts".to_string(),
             json!({
                 "product_code": "CHK",
-                "legal_owner": owner_a,
+                "legal_owner": fx.owner_a,
                 "initial_funding": { "amount": "100.00", "currency": "GBP" },
                 "opened_on": "2026-01-02"
             })
@@ -389,12 +399,7 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
         (
             "POST",
             "/v1/change-authority/requests".to_string(),
-            json!({
-                "change_class": "fee_policy",
-                "payload": {},
-                "why": "sneaky"
-            })
-            .to_string(),
+            json!({ "change_class": "fee_policy", "payload": {}, "why": "sneaky" }).to_string(),
             "submit_change_request",
         ),
         (
@@ -409,7 +414,7 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
             json!({
                 "source_account_id": "legacy-1",
                 "product_code": "CHK",
-                "legal_owner": owner_a,
+                "legal_owner": fx.owner_a,
                 "currency": "GBP",
                 "opening_balance": "10.00"
             })
@@ -419,19 +424,15 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
         (
             "POST",
             format!("/v1/migration/batches/{batch_id}/control-totals"),
-            json!({
-                "scope": "currency",
-                "currency": "GBP",
-                "amount": "10.00"
-            })
-            .to_string(),
+            json!({ "scope": "currency", "currency": "GBP", "amount": "10.00" }).to_string(),
             "stage_migration_control_total",
         ),
     ];
     for (i, (method, uri, body, label)) in cases.iter().enumerate() {
-        let resp = send(
-            app.clone(),
-            &owner_a.to_string(),
+        let resp = send_signed(
+            fx.app.clone(),
+            &fx.secret,
+            &fx.owner_a.to_string(),
             "p2-a",
             "customer",
             &format!("cust-deny-{i}"),
@@ -446,12 +447,16 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
             "customer must be denied on {label}"
         );
     }
+}
 
-    // H-1: Customer B gets 404 reading Customer A's payment; Customer A gets 200.
-    let pay_uri = format!("/v1/payments/{}", pay.payment_id);
-    let other_read = send(
-        app.clone(),
-        &owner_b.to_string(),
+#[tokio::test]
+async fn customer_cannot_read_other_customers_payment_status() {
+    let fx = seed_p2_fixture().await;
+    let pay_uri = format!("/v1/payments/{}", fx.payment_id);
+    let other_read = send_signed(
+        fx.app.clone(),
+        &fx.secret,
+        &fx.owner_b.to_string(),
         "p2-a",
         "customer",
         "bola-pay-other",
@@ -462,9 +467,10 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
     .await;
     assert_eq!(other_read.status(), StatusCode::NOT_FOUND);
 
-    let owner_read = send(
-        app.clone(),
-        &owner_a.to_string(),
+    let owner_read = send_signed(
+        fx.app,
+        &fx.secret,
+        &fx.owner_a.to_string(),
         "p2-a",
         "customer",
         "bola-pay-owner",
@@ -474,10 +480,14 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
     )
     .await;
     assert_eq!(owner_read.status(), StatusCode::OK);
+}
 
-    // M-3: PlatformAdmin from non-platform tenant denied on POST /v1/tenants.
-    let wrong_tenant_reg = send(
-        app.clone(),
+#[tokio::test]
+async fn platform_tenant_is_pinned_and_nonces_are_tenant_scoped() {
+    let fx = seed_p2_fixture().await;
+    let wrong_tenant_reg = send_signed(
+        fx.app.clone(),
+        &fx.secret,
         "admin",
         "p2-a",
         "platform_admin",
@@ -489,10 +499,11 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
     .await;
     assert_eq!(wrong_tenant_reg.status(), StatusCode::FORBIDDEN);
 
-    // M-2: Nonce cache is scoped by (tenant_key, principal, nonce).
+    let pay_uri = format!("/v1/payments/{}", fx.payment_id);
     let shared_nonce = "same-nonce-across-tenants";
-    let r1 = send(
-        app.clone(),
+    let r1 = send_signed(
+        fx.app.clone(),
+        &fx.secret,
         "reader",
         "p2-a",
         "ops_agent",
@@ -503,8 +514,9 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
     )
     .await;
     assert_eq!(r1.status(), StatusCode::OK);
-    let r2 = send(
-        app.clone(),
+    let r2 = send_signed(
+        fx.app,
+        &fx.secret,
         "reader",
         "p2-b",
         "ops_agent",
@@ -514,10 +526,14 @@ async fn phase2_rbac_bola_nonce_scoping_and_public_router() {
         String::new(),
     )
     .await;
-    // Different tenant with same nonce must pass auth (and return 404 for cross-tenant payment).
     assert_eq!(r2.status(), StatusCode::NOT_FOUND);
+}
 
-    // L-2: public_router_with_shards omits /healthz, /readyz, /metrics.
+#[tokio::test]
+async fn public_router_omits_internal_ops_routes() {
+    use corebank_backend::db::ShardRouter;
+    let db = common::TestDb::new().await;
+    let secret = b"super-secret-gateway-key-0123456789".to_vec();
     let public_app = api::public_router_with_shards(
         ShardRouter::single(db.pool.clone()),
         ApiConfig {
