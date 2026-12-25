@@ -480,7 +480,7 @@ pub async fn submit_change(pool: &PgPool, req: &SubmitChangeRequest) -> Result<U
     let (mode, _) = load_authority(pool, &req.tenant_key).await?;
 
     let id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &req.tenant_key).await?;
     sqlx::query(
         "INSERT INTO tenant_change_requests (id, tenant_key, change_class, payload, maker, why) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -582,6 +582,7 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
     .await?
     .ok_or_else(|| Error::NotFound(format!("change request {}", req.request_id)))?;
     let tenant_key: String = row.try_get("tenant_key")?;
+    crate::db::set_tenant_context(&mut tx, &tenant_key).await?;
     let change_class: String = row.try_get("change_class")?;
     let payload: serde_json::Value = row.try_get("payload")?;
     let maker: String = row.try_get("maker")?;
@@ -716,6 +717,7 @@ pub async fn reject_change(
     .await?
     .ok_or_else(|| Error::NotFound(format!("change request {request_id}")))?;
     let tenant_key: String = row.try_get("tenant_key")?;
+    crate::db::set_tenant_context(&mut tx, &tenant_key).await?;
     let maker: String = row.try_get("maker")?;
     let why: String = row.try_get("why")?;
     let status: String = row.try_get("status")?;
@@ -810,7 +812,7 @@ pub async fn set_tenant_jurisdiction_scope(
         ));
     }
     // WS 2.3: the scope change and its record commit together.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
     let res = sqlx::query("UPDATE tenants SET jurisdiction_scope = $2 WHERE tenant_key = $1")
         .bind(tenant_key)
         .bind(serde_json::json!(cleaned))
