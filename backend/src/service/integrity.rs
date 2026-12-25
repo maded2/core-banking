@@ -8,6 +8,7 @@
 //!    held outside PostgreSQL (`LEDGER_HMAC_SECRET`).
 
 use std::env;
+use std::sync::OnceLock;
 
 use chrono::NaiveDate;
 use hmac::{Hmac, Mac};
@@ -30,8 +31,7 @@ pub const MIN_LEDGER_HMAC_SECRET_LEN: usize = 32;
 /// Refuses to start when `LEDGER_HMAC_SECRET` is missing or shorter than 32 bytes
 /// unless `ALLOW_INSECURE_DEV_AUTH=true` is explicitly set.
 pub fn require_ledger_signing_key_or_dev() -> std::result::Result<(), String> {
-    let allow_insecure_dev = env::var("ALLOW_INSECURE_DEV_AUTH")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let allow_insecure_dev = crate::db::allow_insecure_dev_auth();
     match env::var("LEDGER_HMAC_SECRET")
         .ok()
         .filter(|s| !s.is_empty())
@@ -53,8 +53,21 @@ pub fn require_ledger_signing_key_or_dev() -> std::result::Result<(), String> {
     }
 }
 
-/// Resolve the ledger signing key from `LEDGER_HMAC_SECRET` (or dev fallback).
+/// Cached signing key initialized once at startup by `init_signing_key` (H-3).
+static CACHED_SIGNING_KEY: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// H-3: cache the validated `LEDGER_HMAC_SECRET` once at startup so hot-path
+/// movement inserts never re-read environment variables.
+pub fn init_signing_key(key: Vec<u8>) {
+    let _ = CACHED_SIGNING_KEY.set(key);
+}
+
+/// Resolve the ledger signing key from the startup cache, or from
+/// `LEDGER_HMAC_SECRET` (dev fallback) when invoked directly in tests.
 pub fn signing_key_from_env() -> Vec<u8> {
+    if let Some(key) = CACHED_SIGNING_KEY.get() {
+        return key.clone();
+    }
     env::var("LEDGER_HMAC_SECRET")
         .ok()
         .filter(|s| !s.is_empty())
@@ -84,44 +97,46 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn append_len_prefixed(out: &mut Vec<u8>, field: &str) {
+    out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    out.extend_from_slice(field.as_bytes());
+}
+
+fn movement_mac_payload(input: &MovementMacInput<'_>) -> Vec<u8> {
+    let prev_hex = input.prev_mac.map(hex_encode).unwrap_or_default();
+    let id_str = input.id.to_string();
+    let acct_str = input.account_id.to_string();
+    let seq_str = input.chain_seq.to_string();
+    let amt_str = input.amount.normalize().to_string();
+    let vd_str = input.value_date.to_string();
+    let bd_str = input.booking_date.to_string();
+    let mut out = Vec::with_capacity(
+        prev_hex.len() + id_str.len() + acct_str.len() + input.currency.len() + 160,
+    );
+    append_len_prefixed(&mut out, &prev_hex);
+    append_len_prefixed(&mut out, &id_str);
+    append_len_prefixed(&mut out, &acct_str);
+    append_len_prefixed(&mut out, input.currency);
+    append_len_prefixed(&mut out, &seq_str);
+    append_len_prefixed(&mut out, &amt_str);
+    append_len_prefixed(&mut out, input.direction);
+    append_len_prefixed(&mut out, &vd_str);
+    append_len_prefixed(&mut out, &bd_str);
+    out
+}
+
 /// Compute the 32-byte `HMAC-SHA256` tag for a movement row, chained to
-/// `prev_mac` (`""` for `chain_seq = 1`).
+/// `prev_mac` (`""` for `chain_seq = 1`) using length-prefixed framing.
 pub fn compute_movement_mac(key: &[u8], input: &MovementMacInput<'_>) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    let prev_hex = input.prev_mac.map(hex_encode).unwrap_or_default();
-    let canonical = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        prev_hex,
-        input.id,
-        input.account_id,
-        input.currency,
-        input.chain_seq,
-        input.amount.normalize(),
-        input.direction,
-        input.value_date,
-        input.booking_date,
-    );
-    mac.update(canonical.as_bytes());
+    mac.update(&movement_mac_payload(input));
     mac.finalize().into_bytes().to_vec()
 }
 
 /// Constant-time verification of a movement's `row_mac` chained to `prev_mac`.
 pub fn verify_movement_mac(key: &[u8], input: &MovementMacInput<'_>, stored_mac: &[u8]) -> bool {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    let prev_hex = input.prev_mac.map(hex_encode).unwrap_or_default();
-    let canonical = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        prev_hex,
-        input.id,
-        input.account_id,
-        input.currency,
-        input.chain_seq,
-        input.amount.normalize(),
-        input.direction,
-        input.value_date,
-        input.booking_date,
-    );
-    mac.update(canonical.as_bytes());
+    mac.update(&movement_mac_payload(input));
     mac.verify_slice(stored_mac).is_ok()
 }
 

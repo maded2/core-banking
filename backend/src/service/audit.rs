@@ -73,11 +73,23 @@ where
 }
 
 pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> {
+    // H-2: resolve the account's owning tenant and constrain audit_log reads
+    // so cross-tenant rows can never leak via `detail->>'account_id'` or
+    // `entity_id` matches.
+    let tenant_key: String = sqlx::query_scalar(
+        "SELECT p.tenant_key FROM accounts a JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(req.account_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| crate::error::Error::NotFound(format!("account {}", req.account_id)))?;
+
     // Period bounds apply to the recording date (when the change happened),
     // not the value date (which business day it affects).
     let base = "SELECT occurred_at, actor, action, entity_type, entity_id, detail, reason \
                 FROM audit_log \
-                WHERE ((entity_type = 'account' AND entity_id = $1) \
+                WHERE (tenant_key IS NULL OR tenant_key = $2) \
+                  AND ((entity_type = 'account' AND entity_id = $1) \
                    OR (account_id = $1::uuid) \
                    OR (entity_type = 'movement' AND entity_id IN \
                        (SELECT id::text FROM movements WHERE account_id = $1::uuid)) \
@@ -87,7 +99,7 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
                        (SELECT id::text FROM disputes WHERE account_id = $1::uuid)) \
                    OR (detail->>'account_id' = $1))";
     let mut sql = base.to_string();
-    let mut next = 2;
+    let mut next = 3;
     if req.from.is_some() {
         sql.push_str(&format!(" AND occurred_at::date >= ${next}"));
         next += 1;
@@ -100,8 +112,10 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
     // unpaginated fetch so a huge period cannot OOM the response.
     sql.push_str(" ORDER BY occurred_at ASC, id ASC LIMIT 1000");
 
-    // Binds are positional: $1 account, then from, then to.
-    let mut q = sqlx::query(&sql).bind(req.account_id.to_string());
+    // Binds are positional: $1 account, $2 tenant_key, then from, then to.
+    let mut q = sqlx::query(&sql)
+        .bind(req.account_id.to_string())
+        .bind(&tenant_key);
     if let Some(from) = req.from {
         q = q.bind(from);
     }

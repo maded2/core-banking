@@ -18,6 +18,13 @@ use crate::error::{Error, Result};
 /// recompiled (e.g. `touch src/db.rs`). Clean/CI builds are unaffected.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
+/// L-2: canonical parser for `ALLOW_INSECURE_DEV_AUTH` so startup and runtime
+/// fail-closed guards share one definition.
+pub fn allow_insecure_dev_auth() -> bool {
+    env::var("ALLOW_INSECURE_DEV_AUTH")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+}
+
 /// H-2: bind the current PostgreSQL transaction to `tenant_key` using
 /// transaction-local `app.tenant_key` so Row-Level Security (RLS) policies
 /// enforce tenant isolation at the database layer.
@@ -31,6 +38,17 @@ pub async fn set_tenant_context(conn: &mut PgConnection, tenant_key: &str) -> Re
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// H-1: open a PostgreSQL transaction and immediately bind `app.tenant_key`
+/// so fail-closed RLS policies apply for the lifetime of the transaction.
+pub async fn begin_tenant_tx<'a>(
+    pool: &'a PgPool,
+    tenant_key: &str,
+) -> Result<sqlx::Transaction<'a, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    set_tenant_context(&mut tx, tenant_key).await?;
+    Ok(tx)
 }
 
 /// Runtime pool and TLS configuration for the ledger database (WS 4.1).

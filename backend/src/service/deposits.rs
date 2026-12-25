@@ -122,14 +122,16 @@ pub(crate) async fn deposit_with_reference(
     // money that has moved never moves twice, and the replay never
     // re-asks the lifecycle (the command is past irrevocability).
     let request_hash = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         req.account_id,
         req.money.currency.code(),
         req.money.amount.normalize(),
         req.channel,
         req.value_date,
         req.booking_date,
-        reference.unwrap_or("")
+        reference.unwrap_or(""),
+        req.counterparty.as_deref().unwrap_or(""),
+        req.source_of_funds.as_deref().unwrap_or("")
     );
     if let Some(stored) = tenancy::operation_result(pool, &tenant, &req.idempotency_key).await? {
         return replay_deposit(pool, &stored, &req, &request_hash).await;
@@ -151,7 +153,7 @@ pub(crate) async fn deposit_with_reference(
     }
 
     let movement_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &tenant).await?;
 
     // TR-14: concurrent duplicates serialise here; the loser replays.
     tenancy::lock_idempotency_key(&mut *tx, &tenant, &req.idempotency_key).await?;

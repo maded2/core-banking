@@ -100,11 +100,16 @@ if [[ "${VERIFY_ONLY}" -eq 0 ]]; then
 
   echo "==> Bootstrapping corebank_migrator and corebank_app roles on ${TARGET_DB}"
   run_admin_sql < "${ROLE_SQL}" > /dev/null
-  # M-1: set passwords via psql variable literal escaping (:'var'), never sed substitution.
-  printf "ALTER ROLE corebank_migrator WITH LOGIN PASSWORD :'migrator_password';\nALTER ROLE corebank_app WITH LOGIN PASSWORD :'app_password';\n" \
-    | run_admin_sql \
-        -v "migrator_password=${MIGRATOR_PASSWORD}" \
-        -v "app_password=${APP_PASSWORD}" > /dev/null
+  # L-1: escape SQL single quotes and stream ALTER ROLE over stdin so passwords
+  # never appear in process command-line arguments (ps / /proc).
+  sql_quote() {
+    local s="$1"
+    printf "'%s'" "${s//\'/\'\'}"
+  }
+  {
+    printf "ALTER ROLE corebank_migrator WITH LOGIN PASSWORD %s;\n" "$(sql_quote "${MIGRATOR_PASSWORD}")"
+    printf "ALTER ROLE corebank_app WITH LOGIN PASSWORD %s;\n" "$(sql_quote "${APP_PASSWORD}")"
+  } | run_admin_sql > /dev/null
 fi
 
 echo "==> Running automated least-privilege & RLS verification checks"
@@ -221,5 +226,30 @@ if [[ "${rls_core_line}" != "2" ]]; then
   exit 1
 fi
 echo "PASS: RLS isolates corebank_app on core accounts and balances tables"
+
+# H-2 (Round 3): Verify RLS isolates corebank_app on audit_log.
+rls_audit="$(
+  run_admin_sql -t -A <<'SQL' 2>/dev/null || run_admin_sql <<'SQL'
+BEGIN;
+INSERT INTO tenants (tenant_key, name, actor) VALUES
+  ('rls-verify-a', 'RLS A', 'verify'),
+  ('rls-verify-b', 'RLS B', 'verify')
+ON CONFLICT (tenant_key) DO NOTHING;
+INSERT INTO audit_log (actor, action, entity_type, entity_id, tenant_key, detail) VALUES
+  ('verify', 'rls_audit_chk', 'tenant', 'rls-verify-a', 'rls-verify-a', '{}'),
+  ('verify', 'rls_audit_chk', 'tenant', 'rls-verify-b', 'rls-verify-b', '{}');
+SET LOCAL ROLE corebank_app;
+SET LOCAL app.tenant_key = 'rls-verify-a';
+SELECT count(*) FROM audit_log WHERE action = 'rls_audit_chk';
+ROLLBACK;
+SQL
+)"
+rls_audit_line="$(printf "%s\n" "${rls_audit}" | grep -E '^[0-9]+$' | tail -n 1 || true)"
+if [[ "${rls_audit_line}" != "1" ]]; then
+  echo "FAIL: audit_log RLS expected 1 visible row for rls-verify-a, got '${rls_audit_line}'" >&2
+  echo "${rls_audit}" >&2
+  exit 1
+fi
+echo "PASS: RLS isolates corebank_app on audit_log"
 
 echo "==> All database security checks passed."

@@ -72,8 +72,7 @@ pub fn verify_command_bytes(secret: &[u8], payload: &[u8], sig_hex: &str) -> boo
 /// C-5 / H-3: require a strong `COMMAND_BUS_HMAC_SECRET` (>= 32 bytes) when the
 /// command bus is enabled unless `ALLOW_INSECURE_DEV_AUTH=true`.
 pub fn require_command_bus_secret_or_dev(secret: Option<&[u8]>) -> std::result::Result<(), String> {
-    let allow_dev = std::env::var("ALLOW_INSECURE_DEV_AUTH")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let allow_dev = crate::db::allow_insecure_dev_auth();
     if let Some(s) = secret {
         if s.len() >= MIN_COMMAND_BUS_SECRET_LEN {
             return Ok(());
@@ -94,8 +93,7 @@ pub fn require_command_bus_secret_or_dev(secret: Option<&[u8]>) -> std::result::
 
 /// C-5: require `wss://` (https) for Pulsar URLs unless `ALLOW_INSECURE_DEV_AUTH=true`.
 pub fn require_secure_pulsar_url_or_dev(admin_url: &str) -> std::result::Result<(), String> {
-    let allow_dev = std::env::var("ALLOW_INSECURE_DEV_AUTH")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let allow_dev = crate::db::allow_insecure_dev_auth();
     let lower = admin_url.to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("wss://") || allow_dev {
         return Ok(());
@@ -213,14 +211,20 @@ type WsStream =
 pub struct PulsarCommandPublisher {
     ws_base: String,
     hmac_secret: Option<Vec<u8>>,
+    jwt_token: Option<String>,
     streams: Mutex<HashMap<String, WsStream>>,
 }
 
 impl PulsarCommandPublisher {
-    pub fn from_admin_url(admin_url: &str, hmac_secret: Option<Vec<u8>>) -> Self {
+    pub fn from_admin_url(
+        admin_url: &str,
+        hmac_secret: Option<Vec<u8>>,
+        jwt_token: Option<String>,
+    ) -> Self {
         Self {
             ws_base: admin_to_ws_base(admin_url),
             hmac_secret,
+            jwt_token,
             streams: Mutex::new(HashMap::new()),
         }
     }
@@ -256,7 +260,7 @@ impl AsyncCommandPublisher for PulsarCommandPublisher {
             let mut streams = self.streams.lock().await;
             if !streams.contains_key(topic) {
                 let ws_url = format!("{}/ws/v2/producer/persistent/{topic}", self.ws_base);
-                let req = build_pulsar_ws_request(&ws_url)?;
+                let req = build_pulsar_ws_request(&ws_url, self.jwt_token.as_deref())?;
                 let (ws, _) = connect_async(req).await.map_err(|e| {
                     Error::refused(format!("pulsar command producer connect failed: {e}"))
                 })?;
@@ -558,6 +562,7 @@ pub async fn run_command_consumer(
     topic: String,
     subscription: String,
     hmac_secret: Option<Vec<u8>>,
+    jwt_token: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let ws_base = admin_to_ws_base(&admin_url);
@@ -569,7 +574,7 @@ pub async fn run_command_consumer(
         if *shutdown.borrow() {
             break;
         }
-        let req = match build_pulsar_ws_request(&ws_url) {
+        let req = match build_pulsar_ws_request(&ws_url, jwt_token.as_deref()) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(topic = %topic, error = %e, "invalid pulsar consumer request");
@@ -580,6 +585,7 @@ pub async fn run_command_consumer(
             Ok((mut ws, _)) => {
                 tracing::info!(topic = %topic, subscription = %subscription, "connected shard command consumer");
                 let dlq_topic = format!("{topic}-dlq");
+                let mut dlq_ws: Option<WsStream> = None;
                 loop {
                     tokio::select! {
                         msg = ws.next() => {
@@ -588,10 +594,12 @@ pub async fn run_command_consumer(
                                     if let Err(e) = handle_pulsar_message(
                                         &pool,
                                         &mut ws,
+                                        &mut dlq_ws,
                                         &txt,
                                         &ws_base,
                                         &dlq_topic,
                                         hmac_secret.as_deref(),
+                                        jwt_token.as_deref(),
                                     )
                                     .await
                                     {
@@ -649,55 +657,78 @@ fn verify_frame_signature(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn publish_to_dlq(
+    dlq_ws_slot: &mut Option<WsStream>,
     ws_base: &str,
     dlq_topic: &str,
     payload_b64: &str,
+    payload_bytes: &[u8],
     env: &CommandEnvelope,
     err: &Error,
-) {
-    let ws_url = format!("{ws_base}/ws/v2/producer/persistent/{dlq_topic}");
-    let req = match build_pulsar_ws_request(&ws_url) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!(dlq_topic = %dlq_topic, error = %e, "failed to build DLQ producer request");
-            return;
-        }
-    };
-    let Ok((mut dlq_ws, _)) = connect_async(req).await else {
-        tracing::error!(
-            dlq_topic = %dlq_topic,
-            command_id = %env.command_id,
-            "failed to connect to pulsar DLQ topic"
-        );
-        return;
-    };
+    hmac_secret: Option<&[u8]>,
+    jwt_token: Option<&str>,
+) -> Result<()> {
+    if dlq_ws_slot.is_none() {
+        let ws_url = format!("{ws_base}/ws/v2/producer/persistent/{dlq_topic}");
+        let req = build_pulsar_ws_request(&ws_url, jwt_token)?;
+        let (ws, _) = connect_async(req)
+            .await
+            .map_err(|e| Error::refused(format!("pulsar DLQ producer connect failed: {e}")))?;
+        *dlq_ws_slot = Some(ws);
+    }
+
+    let mut properties = json!({
+        "command_id": env.command_id.to_string(),
+        "tenant_key": env.tenant_key,
+        "idempotency_key": env.idempotency_key,
+        "error": err.to_string(),
+    });
+    if let Some(secret) = hmac_secret
+        && !secret.is_empty()
+    {
+        properties["signature"] = json!(sign_command_bytes(secret, payload_bytes));
+    }
+
     let frame = json!({
         "payload": payload_b64,
         "key": env.partition_key(),
-        "properties": {
-            "command_id": env.command_id.to_string(),
-            "tenant_key": env.tenant_key,
-            "idempotency_key": env.idempotency_key,
-            "error": err.to_string(),
-        }
+        "properties": properties,
     })
     .to_string();
+
+    let dlq_ws = dlq_ws_slot.as_mut().expect("connected above");
     if let Err(e) = dlq_ws.send(Message::Text(frame.into())).await {
-        tracing::error!(dlq_topic = %dlq_topic, command_id = %env.command_id, error = %e, "DLQ send failed");
-        return;
+        *dlq_ws_slot = None;
+        return Err(Error::refused(format!("pulsar DLQ send failed: {e}")));
     }
-    let _ = dlq_ws.next().await;
-    let _ = dlq_ws.close(None).await;
+    match dlq_ws.next().await {
+        Some(Ok(Message::Text(ack))) => {
+            let v: serde_json::Value = serde_json::from_str(&ack).unwrap_or_default();
+            if v.get("result").and_then(|r| r.as_str()) == Some("ok") {
+                Ok(())
+            } else {
+                *dlq_ws_slot = None;
+                Err(Error::refused(format!("pulsar DLQ nack: {ack}")))
+            }
+        }
+        other => {
+            *dlq_ws_slot = None;
+            Err(Error::refused(format!("pulsar DLQ ack failed: {other:?}")))
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_pulsar_message(
     pool: &PgPool,
     ws: &mut WsStream,
+    dlq_ws_slot: &mut Option<WsStream>,
     raw: &str,
     ws_base: &str,
     dlq_topic: &str,
     hmac_secret: Option<&[u8]>,
+    jwt_token: Option<&str>,
 ) -> Result<()> {
     let frame: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| Error::validation(format!("invalid pulsar consumer frame: {e}")))?;
@@ -735,17 +766,40 @@ async fn handle_pulsar_message(
             Err(e)
         }
         Err(e) => {
-            // C-5 / L-4: permanent domain error — forward to DLQ, log, and ACK
-            // to avoid poison-pill infinite redelivery loops stalling Key_Shared
-            // account partitions while preserving the failed command for triage.
+            // C-5 / L-4 / M-3: permanent domain error — forward to DLQ on the
+            // cached producer, verify its ACK, and only then ACK the original
+            // frame so failed commands are never silently lost.
             tracing::error!(
                 command_id = %env.command_id,
                 tenant_key = %env.tenant_key,
                 dlq_topic = %dlq_topic,
                 error = %e,
-                "permanent command failure; forwarding to DLQ and acknowledging"
+                "permanent command failure; forwarding to DLQ"
             );
-            publish_to_dlq(ws_base, dlq_topic, payload_b64, &env, &e).await;
+            if let Err(dlq_err) = publish_to_dlq(
+                dlq_ws_slot,
+                ws_base,
+                dlq_topic,
+                payload_b64,
+                &bytes,
+                &env,
+                &e,
+                hmac_secret,
+                jwt_token,
+            )
+            .await
+            {
+                tracing::error!(
+                    command_id = %env.command_id,
+                    dlq_topic = %dlq_topic,
+                    error = %dlq_err,
+                    "DLQ publish failed; negative-acknowledging source command for retry"
+                );
+                let nack =
+                    json!({ "type": "negativeAcknowledge", "messageId": msg_id }).to_string();
+                let _ = ws.send(Message::Text(nack.into())).await;
+                return Err(dlq_err);
+            }
             let ack = json!({ "messageId": msg_id }).to_string();
             let _ = ws.send(Message::Text(ack.into())).await;
             Err(e)

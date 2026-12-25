@@ -363,7 +363,7 @@ pub(crate) async fn transfer_inner(
     let debit_id = Uuid::now_v7();
     let credit_id = Uuid::now_v7();
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &tenant).await?;
 
     // WS / R1: serialize concurrent commands sharing one idempotency key
     // before touching balances. The loser replays the stored outcome

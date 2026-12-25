@@ -2060,3 +2060,16 @@ BEGIN
         );
     END LOOP;
 END $$;
+
+-- ---------------------------------------------------------------------------
+-- 0012: Fail-closed tenant RLS on `audit_log` (H-2 Round 3).
+-- ---------------------------------------------------------------------------
+ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS audit_log_tenant_isolation ON audit_log;
+CREATE POLICY audit_log_tenant_isolation ON audit_log
+    USING (
+        tenant_key = NULLIF(current_setting('app.tenant_key', true), '')
+    )
+    WITH CHECK (
+        tenant_key = NULLIF(current_setting('app.tenant_key', true), '')
+    );

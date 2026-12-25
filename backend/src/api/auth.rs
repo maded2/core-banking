@@ -25,6 +25,13 @@ pub const MAX_AUTH_CLOCK_SKEW_SECS: i64 = 60;
 /// Maximum number of nonces retained in the in-memory replay cache.
 const MAX_REPLAY_CACHE_ENTRIES: usize = 100_000;
 
+/// M-1: maximum active replay entries allowed per tenant prefix so one
+/// high-volume tenant cannot starve other tenants out of the shared cache.
+const MAX_REPLAY_ENTRIES_PER_TENANT: usize = 10_000;
+
+/// M-2: maximum byte length accepted for identity, nonce, and idempotency headers.
+pub const MAX_AUTH_HEADER_LEN: usize = 256;
+
 /// Bounded in-memory replay cache keyed by `(nonce)` -> expiry unix timestamp.
 #[derive(Debug, Default, Clone)]
 pub struct ReplayCache {
@@ -42,7 +49,9 @@ impl ReplayCache {
         let Ok(mut map) = self.seen.lock() else {
             return false;
         };
-        if map.len() >= MAX_REPLAY_CACHE_ENTRIES {
+        // L-5: opportunistically prune expired nonces once past 80% capacity
+        // to avoid sudden sweep spikes right at the hard cap.
+        if map.len() >= (MAX_REPLAY_CACHE_ENTRIES * 4) / 5 {
             map.retain(|_, exp| *exp >= now);
             if map.len() >= MAX_REPLAY_CACHE_ENTRIES {
                 return false;
@@ -53,17 +62,34 @@ impl ReplayCache {
         {
             return false;
         }
+        // M-1: enforce per-tenant quota when key is tenant-prefixed with `\x1f`.
+        if let Some((tenant_prefix, _)) = nonce.split_once('\u{1f}') {
+            let prefix_with_sep = format!("{tenant_prefix}\u{1f}");
+            let tenant_count = map
+                .iter()
+                .filter(|(k, exp)| **exp >= now && k.starts_with(&prefix_with_sep))
+                .count();
+            if tenant_count >= MAX_REPLAY_ENTRIES_PER_TENANT {
+                return false;
+            }
+        }
         map.insert(nonce.to_string(), now + ttl_secs);
         true
     }
 }
 
-/// Reject identity header values containing delimiters or ASCII control characters.
+/// Reject identity header values that are empty, exceed `MAX_AUTH_HEADER_LEN`,
+/// or contain delimiters or ASCII control characters.
 fn validate_identity_header(name: &str, raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ApiError::unauthorized(format!(
             "missing or empty {name} header"
+        )));
+    }
+    if trimmed.len() > MAX_AUTH_HEADER_LEN {
+        return Err(ApiError::unauthorized(format!(
+            "{name} header exceeds maximum length of {MAX_AUTH_HEADER_LEN} bytes"
         )));
     }
     if trimmed.contains('|') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -445,19 +471,28 @@ pub async fn verify_signed_request(
         .headers
         .get("x-auth-nonce")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
     {
-        Some(v) => v.to_string(),
+        Some(v) => match validate_identity_header("x-auth-nonce", v) {
+            Ok(n) => n,
+            Err(e) => return e.into_response(),
+        },
         None => return ApiError::unauthorized("missing x-auth-nonce header").into_response(),
     };
-    let idempotency_key = parts
+    let idempotency_key = match parts
         .headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+    {
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.len() > MAX_AUTH_HEADER_LEN || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return ApiError::bad_request("invalid idempotency-key header").into_response();
+            }
+            trimmed.to_string()
+        }
+        None => String::new(),
+    };
     let sig_hex = match parts
         .headers
         .get("x-auth-signature")
@@ -519,8 +554,7 @@ pub fn require_secure_listen_or_secret(
     listen_addr: std::net::SocketAddr,
     auth_secret: Option<&[u8]>,
 ) -> Result<(), String> {
-    let allow_insecure_dev = std::env::var("ALLOW_INSECURE_DEV_AUTH")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let allow_insecure_dev = crate::db::allow_insecure_dev_auth();
     require_secure_listen_or_secret_with_flag(listen_addr, auth_secret, allow_insecure_dev)
 }
 
@@ -575,6 +609,9 @@ impl FromRequestParts<AppState> for IdempotencyKey {
             return Err(ApiError::bad_request(
                 "Idempotency-Key header must not be empty",
             ));
+        }
+        if raw.len() > MAX_AUTH_HEADER_LEN || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ApiError::bad_request("invalid Idempotency-Key header"));
         }
         Ok(Self(raw.to_string()))
     }

@@ -114,8 +114,12 @@ pub async fn set_fx_pricing_policy(
     Ok(())
 }
 
-/// R10: apply the tenant's FX pricing bounds when a policy row exists.
-/// No row → legacy behaviour (caller-supplied spread/ttl are honoured).
+/// M-4: safe global ceiling for quote validity when a tenant has not yet
+/// configured an explicit row in `fx_pricing_policies`.
+pub const MAX_DEFAULT_FX_QUOTE_TTL_SECS: i64 = 3600;
+
+/// R10 / M-4: apply the tenant's FX pricing bounds when a policy row exists,
+/// or enforce a safe global default ceiling on quote TTL when absent.
 async fn enforce_fx_policy(
     pool: &PgPool,
     tenant_key: &str,
@@ -140,6 +144,11 @@ async fn enforce_fx_policy(
                 "the requested quote validity {ttl_seconds}s exceeds the tenant maximum {max_ttl}s"
             )));
         }
+    } else if ttl_seconds > MAX_DEFAULT_FX_QUOTE_TTL_SECS {
+        return Err(Error::refused(format!(
+            "the requested quote validity {ttl_seconds}s exceeds the default maximum {MAX_DEFAULT_FX_QUOTE_TTL_SECS}s — \
+             configure an fx_pricing_policies row to override"
+        )));
     }
     Ok(())
 }
@@ -401,7 +410,7 @@ pub async fn execute_conversion(pool: &PgPool, req: ExecuteRequest) -> Result<Co
     let debit_id = Uuid::now_v7();
     let credit_id = Uuid::now_v7();
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &tenant).await?;
 
     // WS / R1: serialize concurrent executions sharing one idempotency key
     // before claiming the quote. The loser replays the stored outcome
@@ -950,7 +959,7 @@ pub async fn execute_cross_currency_transfer(
     let debit_id = Uuid::now_v7();
     let credit_id = Uuid::now_v7();
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &from_tenant).await?;
 
     // WS 2.3 / H-5: atomic quote claim including expiry check.
     let claimed = sqlx::query(

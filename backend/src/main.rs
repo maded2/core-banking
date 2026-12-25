@@ -18,8 +18,7 @@ use corebank_backend::workers::scheduler;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
-    let allow_insecure_dev = env::var("ALLOW_INSECURE_DEV_AUTH")
-        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let allow_insecure_dev = db::allow_insecure_dev_auth();
     let database_url = match env::var("DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         Some(url) => url,
         None if allow_insecure_dev => {
@@ -49,11 +48,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         return Err(msg.into());
     }
-    // H-1: fail closed — require a strong LEDGER_HMAC_SECRET (>= 32 bytes)
-    // unless ALLOW_INSECURE_DEV_AUTH=true.
+    // H-1 / H-3: fail closed — require a strong LEDGER_HMAC_SECRET (>= 32 bytes)
+    // unless ALLOW_INSECURE_DEV_AUTH=true, then cache it once for runtime use.
     if let Err(msg) = corebank_backend::service::integrity::require_ledger_signing_key_or_dev() {
         return Err(msg.into());
     }
+    corebank_backend::service::integrity::init_signing_key(
+        corebank_backend::service::integrity::signing_key_from_env(),
+    );
 
     let db_cfg = DatabaseConfig::from_env()?;
     let shards = ShardRouter::from_env(&database_url, db_cfg).await?;
@@ -71,6 +73,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let pulsar_jwt_token =
+        outbox_relay::validate_pulsar_jwt_token(env::var("PULSAR_JWT_TOKEN").ok())?;
     let enable_relay = env::var("ENABLE_OUTBOX_RELAY").as_deref() == Ok("true");
     let topic =
         env::var("PULSAR_OUTBOX_TOPIC").unwrap_or_else(|_| "public/default/ledger-events".into());
@@ -105,7 +109,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )));
 
         if enable_relay {
-            let publisher = PulsarEventPublisher::from_admin_url(&pulsar_admin, &topic);
+            let publisher = PulsarEventPublisher::from_admin_url(
+                &pulsar_admin,
+                &topic,
+                pulsar_jwt_token.clone(),
+            );
             worker_handles.push(tokio::spawn(outbox_relay::run_outbox_relay(
                 shard_pool.clone(),
                 publisher,
@@ -123,6 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cmd_topic,
                 cmd_subscription.clone(),
                 command_bus_secret.clone(),
+                pulsar_jwt_token.clone(),
                 shutdown_rx.clone(),
             )));
         }
@@ -157,6 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cmd_publisher = Arc::new(PulsarCommandPublisher::from_admin_url(
             &pulsar_admin,
             command_bus_secret.clone(),
+            pulsar_jwt_token,
         ));
         if has_internal_listener {
             api::public_router_with_shards(shards, api_cfg, Some(cmd_publisher), cmd_topic_prefix)
