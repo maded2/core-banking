@@ -5,14 +5,18 @@
 
 ---
 
-## Current state — 2026-12-20
+## Current state — 2026-12-25
 
 Implementation delivered and hardened: 37 stories across 10 epics, Part 2
-remediation (WS 2.1–2.6), and Phases 1–4 production-readiness remediation
-(P0–P2 ledger/schema/tenancy/migration/audit/outbox hardening + `sqlx::migrate!`
-`0001..0005`, tracing, `axum` `/v1` HTTP API with RFC 9457, `/metrics`,
-optional HMAC & step-up auth, Pulsar outbox relay, advisory-locked periodic
-workers, standalone `postgres:16` Compose, and CI).
+remediation (WS 2.1–2.6), Phases 1–4 production-readiness remediation,
+R1–R13 remediation series, and 2026-12-25 security/performance/test-quality
+hardening (`sqlx::migrate!` `0001..0014`, fail-closed RLS across 27 tables
+incl. `audit_log` with denormalized `tenant_key` on `balances`/`movements`/
+`payments`, 3-role DB separation `corebank_migrator`/`corebank_app`/
+`corebank_worker`, hash-chained ledger MACs with `key_id` rotation, 16-shard
+`ReplayCache` + `ReplayStore` trait, per-job scheduler advisory locks,
+reference K8s manifests, `docs/architecture.md`, `docs/security.md`, 11 new
+pure unit tests, and 3 oversized test suites split into 7 focused suites).
 Suite: **435 tests** (84 suites), `cargo fmt --check` clean, clippy 0 warnings.
 The open questions below remain open — none blocks delivery.
 

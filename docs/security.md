@@ -1,6 +1,6 @@
 # Security Controls & Hardening
 
-This document summarizes the security controls implemented in `core-banking` (`main` @ `72d66e3`), organized by layer.
+This document summarizes the security controls implemented in `core-banking` (`main` @ `614f8ab`), organized by layer.
 
 ---
 
