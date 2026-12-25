@@ -10,6 +10,8 @@
 
 #![allow(dead_code)]
 
+pub mod outbox_helpers;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDate;
