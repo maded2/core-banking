@@ -272,6 +272,18 @@ pub async fn verify_account_chain(
     currency: &str,
     key: &[u8],
 ) -> Result<ChainVerificationReport> {
+    let keyring = MacKeyRing::single(1, key.to_vec());
+    verify_account_chain_with_keyring(pool, account_id, currency, &keyring).await
+}
+
+/// H-3: verify all movements on `(account_id, currency)` using a [`MacKeyRing`]
+/// keyed by each row's stored `key_id`, supporting zero-downtime secret rotation.
+pub async fn verify_account_chain_with_keyring(
+    pool: &PgPool,
+    account_id: Uuid,
+    currency: &str,
+    keyring: &MacKeyRing,
+) -> Result<ChainVerificationReport> {
     let (last_seq, tip_mac): (i64, Option<Vec<u8>>) = sqlx::query_as(
         "SELECT last_seq, tip_mac FROM balances WHERE account_id = $1 AND currency = $2",
     )
@@ -282,7 +294,7 @@ pub async fn verify_account_chain(
     .ok_or_else(|| Error::NotFound(format!("balance ({account_id}, {currency})")))?;
 
     let rows = sqlx::query(
-        "SELECT id, amount, direction, value_date, booking_date, chain_seq, row_mac \
+        "SELECT id, amount, direction, value_date, booking_date, chain_seq, row_mac, key_id \
          FROM movements \
          WHERE account_id = $1 AND currency = $2 \
          ORDER BY chain_seq ASC NULLS LAST, recorded_at ASC",
@@ -305,6 +317,7 @@ pub async fn verify_account_chain(
         let booking_date: NaiveDate = row.try_get("booking_date")?;
         let chain_seq: Option<i64> = row.try_get("chain_seq")?;
         let row_mac: Option<Vec<u8>> = row.try_get("row_mac")?;
+        let key_id: i16 = row.try_get("key_id")?;
 
         let (Some(seq), Some(stored_mac)) = (chain_seq, row_mac) else {
             violations.push(TamperViolation {
@@ -326,8 +339,21 @@ pub async fn verify_account_chain(
         expected_seq = seq + 1;
         max_seq = max_seq.max(seq);
 
+        let Some(row_key) = keyring.get(key_id) else {
+            violations.push(TamperViolation {
+                account_id,
+                currency: currency.to_string(),
+                kind: TamperKind::InvalidMac {
+                    movement_id: id,
+                    chain_seq: seq,
+                },
+            });
+            prev_mac = Some(stored_mac);
+            continue;
+        };
+
         if !verify_movement_mac(
-            key,
+            row_key,
             &MovementMacInput {
                 prev_mac: prev_mac.as_deref(),
                 id,
