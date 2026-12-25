@@ -186,6 +186,50 @@ mod tests {
         // After TTL expires, pruning releases the tenant quota.
         assert!(cache.check_and_insert("flood\u{1f}u\u{1f}fresh", now + 61, 60));
     }
+
+    #[test]
+    fn role_parse_accepts_known_roles_and_rejects_unknown() {
+        assert_eq!(Role::parse("").unwrap(), Role::Customer);
+        assert_eq!(Role::parse("customer").unwrap(), Role::Customer);
+        assert_eq!(Role::parse("OPS_AGENT").unwrap(), Role::OpsAgent);
+        assert_eq!(Role::parse("ops_approver").unwrap(), Role::OpsApprover);
+        assert_eq!(Role::parse("scheme_webhook").unwrap(), Role::SchemeWebhook);
+        assert_eq!(
+            Role::parse("migration_admin").unwrap(),
+            Role::MigrationAdmin
+        );
+        assert_eq!(Role::parse("platform_admin").unwrap(), Role::PlatformAdmin);
+        assert!(Role::parse("superadmin").is_err());
+    }
+
+    #[test]
+    fn validate_identity_header_bounds_length_and_blocks_delimiters_and_ctrl_chars() {
+        assert_eq!(
+            validate_identity_header("x-principal", " alice ").unwrap(),
+            "alice"
+        );
+        assert!(validate_identity_header("x-principal", "").is_err());
+        assert!(validate_identity_header("x-principal", "   ").is_err());
+        assert!(validate_identity_header("x-principal", "a|b").is_err());
+        assert!(validate_identity_header("x-principal", "a\nb").is_err());
+        assert!(validate_identity_header("x-principal", "a\x7fb").is_err());
+        let too_long = "x".repeat(MAX_AUTH_HEADER_LEN + 1);
+        assert!(validate_identity_header("x-principal", &too_long).is_err());
+        let exact = "x".repeat(MAX_AUTH_HEADER_LEN);
+        assert!(validate_identity_header("x-principal", &exact).is_ok());
+    }
+
+    #[test]
+    fn canonical_signature_prevents_field_boundary_ambiguity() {
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let s1 = compute_auth_signature_for(
+            secret, "ab", "c", "customer", false, 1, "n", "GET", "/v1/a", "", b"",
+        );
+        let s2 = compute_auth_signature_for(
+            secret, "a", "bc", "customer", false, 1, "n", "GET", "/v1/a", "", b"",
+        );
+        assert_ne!(s1, s2);
+    }
 }
 
 /// Reject identity header values that are empty, exceed `MAX_AUTH_HEADER_LEN`,

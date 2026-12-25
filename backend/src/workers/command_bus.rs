@@ -806,3 +806,27 @@ async fn handle_pulsar_message(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_hmac_sign_and_verify_detects_tampering_and_bad_hex() {
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let payload = br#"{"command":"ping"}"#;
+        let sig = sign_command_bytes(secret, payload);
+        assert!(verify_command_bytes(secret, payload, &sig));
+        assert!(!verify_command_bytes(secret, b"tampered", &sig));
+        assert!(!verify_command_bytes(secret, payload, "abc")); // odd hex length
+        assert!(!verify_command_bytes(secret, payload, "zzzz")); // invalid hex
+    }
+
+    #[test]
+    fn shard_command_topic_trims_trailing_slash() {
+        assert_eq!(
+            shard_command_topic("public/default/ledger-commands/", "shard-0"),
+            "public/default/ledger-commands-shard-0"
+        );
+    }
+}

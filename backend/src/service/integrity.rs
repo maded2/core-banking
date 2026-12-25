@@ -413,3 +413,58 @@ pub async fn verify_all_chains(pool: &PgPool, key: &[u8]) -> Result<Vec<TamperVi
     }
     Ok(all_violations)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn movement_mac_round_trips_chains_prev_mac_and_detects_tampering() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let id = Uuid::nil();
+        let acct = Uuid::nil();
+        let d = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let input = MovementMacInput {
+            prev_mac: None,
+            id,
+            account_id: acct,
+            currency: "USD",
+            chain_seq: 1,
+            amount: Decimal::from_str("42.50").unwrap(),
+            direction: "credit",
+            value_date: d,
+            booking_date: d,
+        };
+        let mac = compute_movement_mac(key, &input);
+        assert!(verify_movement_mac(key, &input, &mac));
+
+        // Wrong prev_mac fails verification.
+        let chained = MovementMacInput {
+            prev_mac: Some(&mac),
+            ..input
+        };
+        assert!(!verify_movement_mac(key, &chained, &mac));
+
+        // Tampered amount fails verification.
+        let tampered = MovementMacInput {
+            amount: Decimal::from_str("42.51").unwrap(),
+            prev_mac: None,
+            ..input
+        };
+        assert!(!verify_movement_mac(key, &tampered, &mac));
+    }
+
+    #[test]
+    fn mac_keyring_resolves_active_and_retired_keys() {
+        let mut ring = MacKeyRing::single(2, b"new-key-0123456789abcdef01234567".to_vec());
+        ring.add_retired_key(1, b"old-key-0123456789abcdef01234567".to_vec());
+        assert_eq!(ring.active_key_id, 2);
+        assert_eq!(ring.active_key(), b"new-key-0123456789abcdef01234567");
+        assert_eq!(
+            ring.get(1),
+            Some(b"old-key-0123456789abcdef01234567".as_slice())
+        );
+        assert_eq!(ring.get(99), None);
+    }
+}

@@ -365,3 +365,20 @@ impl ShardRouter {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::redact_url;
+
+    #[test]
+    fn redact_url_masks_passwords_including_at_signs() {
+        assert_eq!(
+            redact_url("postgres://app:s3cr@t@db.internal:5432/corebank"),
+            "postgres://***:***@db.internal:5432/corebank"
+        );
+        assert_eq!(
+            redact_url("http://localhost:8080/healthz"),
+            "http://localhost:8080/healthz"
+        );
+    }
+}

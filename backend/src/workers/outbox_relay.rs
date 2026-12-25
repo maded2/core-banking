@@ -347,3 +347,43 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_pulsar_jwt_token_handles_empty_valid_and_control_chars() {
+        assert_eq!(validate_pulsar_jwt_token(None).unwrap(), None);
+        assert_eq!(validate_pulsar_jwt_token(Some("   ".into())).unwrap(), None);
+        assert_eq!(
+            validate_pulsar_jwt_token(Some(" eyJhbGciOiJIUzI1NiJ9.abc.def ".into())).unwrap(),
+            Some("eyJhbGciOiJIUzI1NiJ9.abc.def".into())
+        );
+        assert!(validate_pulsar_jwt_token(Some("bad\ntoken".into())).is_err());
+    }
+
+    #[test]
+    fn admin_to_ws_base_converts_schemes_and_trims_slash() {
+        assert_eq!(
+            admin_to_ws_base("https://pulsar.internal:8443/"),
+            "wss://pulsar.internal:8443"
+        );
+        assert_eq!(
+            admin_to_ws_base("http://localhost:8080"),
+            "ws://localhost:8080"
+        );
+        assert_eq!(admin_to_ws_base("wss://broker:6651/"), "wss://broker:6651");
+    }
+
+    #[test]
+    fn base64_round_trips_binary_and_text_payloads() {
+        for sample in [&b""[..], b"a", b"ab", b"abc", b"core-banking-ledger"] {
+            let encoded = encode_base64(sample);
+            let decoded = decode_base64(&encoded).unwrap();
+            assert_eq!(decoded, sample);
+        }
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("ab$d").is_err());
+    }
+}
