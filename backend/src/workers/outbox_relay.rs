@@ -204,28 +204,41 @@ pub async fn drain_outbox_once<P: AsyncEventPublisher>(
 }
 
 /// Continuously drain `event_outbox` until `shutdown` signals `true`.
+///
+/// P2-1: adds deterministic small jitter derived from the process id when idle
+/// so multiple pods polling the same shard do not thundering-herd the head of
+/// `event_outbox` on the exact same tick.
 pub async fn run_outbox_relay<P: AsyncEventPublisher>(
     pool: PgPool,
     mut publisher: P,
     poll_interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let jitter_ms = u64::from(std::process::id() % 200);
+    let mut consecutive_errors: u32 = 0;
     loop {
         if *shutdown.borrow() {
             break;
         }
         match drain_outbox_once(&pool, &mut publisher, 100).await {
             Ok(n) if n > 0 => {
+                consecutive_errors = 0;
                 tracing::info!(published = n, "outbox relay drained events");
                 continue;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                consecutive_errors = 0;
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "outbox relay cycle failed");
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                tracing::warn!(error = %e, consecutive_errors, "outbox relay cycle failed");
             }
         }
+        let backoff_mult = 1u32 << consecutive_errors.min(4);
+        let sleep_dur =
+            poll_interval.saturating_mul(backoff_mult) + Duration::from_millis(jitter_ms);
         tokio::select! {
-            _ = tokio::time::sleep(poll_interval) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;

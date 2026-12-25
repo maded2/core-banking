@@ -130,7 +130,7 @@ outboxing.
 
 | Metric | Value |
 |---|---|
-| Tests | **420** (across **80 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
+| Tests | **421** (across **80 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
 | Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0010`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; RLS on 17 tenant-scoped tables |
@@ -162,7 +162,7 @@ Prerequisites: Rust toolchain and Docker (postgres:16 + Pulsar via `make up`). `
 
 ```bash
 make up                  # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
-make test                # cargo test against PostgreSQL (420 tests)
+make test                # cargo test against PostgreSQL (421 tests)
 make db-security-verify  # bootstrap DB roles and verify immutability + RLS controls
 make check               # cargo fmt --check + cargo clippy -- -D warnings
 make build               # cargo build

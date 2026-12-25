@@ -55,8 +55,24 @@ pub struct PeriodicRunReport {
     pub reconciliation_breaks: usize,
 }
 
-/// Execute one periodic worker pass under a PostgreSQL advisory lock so
-/// multiple replicas never double-execute due schedules or dormancy scans.
+async fn try_advisory_lock(conn: &mut sqlx::PgConnection, key: &str) -> Result<bool> {
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+        .bind(key)
+        .fetch_one(conn)
+        .await?;
+    Ok(acquired)
+}
+
+async fn advisory_unlock(conn: &mut sqlx::PgConnection, key: &str) {
+    let _ = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+        .bind(key)
+        .fetch_one(conn)
+        .await;
+}
+
+/// P3-3: execute one periodic worker pass using **per-job** PostgreSQL
+/// advisory locks so different pods can run independent batch jobs on the same
+/// shard in parallel (instead of blocking behind a single monolithic lock).
 pub async fn run_periodic_jobs_once(
     pool: &PgPool,
     as_of: NaiveDate,
@@ -64,64 +80,55 @@ pub async fn run_periodic_jobs_once(
     watermarks: &mut JobWatermarks,
 ) -> Result<PeriodicRunReport> {
     let mut lock_conn = pool.acquire().await?;
-    let acquired: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_lock(hashtextextended('corebank-periodic-worker', 0))",
-    )
-    .fetch_one(&mut *lock_conn)
-    .await?;
+    let mut report = PeriodicRunReport::default();
 
-    if !acquired {
-        return Ok(PeriodicRunReport {
-            acquired_leader_lock: false,
-            ..Default::default()
-        });
+    // 1. Due scheduled payments.
+    if try_advisory_lock(&mut lock_conn, "corebank-job-schedules").await? {
+        report.acquired_leader_lock = true;
+        let res = payments::run_due_schedules(pool, as_of).await;
+        advisory_unlock(&mut lock_conn, "corebank-job-schedules").await;
+        let sched = res?;
+        report.schedules_due = sched.schedules_due;
+        report.payments_submitted = sched.payments_submitted;
     }
 
-    let run_res = async {
-        let sched = payments::run_due_schedules(pool, as_of).await?;
-        let dorm = lifecycle::scan_dormancy(pool, as_of, actor).await?;
-
-        // S6: per-job cadence — fee sweep runs at most once per day,
-        // reconciliation runs at most once per hour.
-        let mut fee_sweep_charged = 0;
-        let mut fee_sweep_skipped = 0;
-        let mut reconciliation_breaks = 0;
-
-        if watermarks.should_run("fee_sweep", Duration::from_secs(24 * 60 * 60)) {
-            let sweep = fees::run_fee_sweep(pool, as_of, actor).await?;
-            fee_sweep_charged = sweep.charged.len();
-            fee_sweep_skipped = sweep.skipped.len();
-            watermarks.mark_run("fee_sweep");
-        }
-
-        if watermarks.should_run("reconciliation", Duration::from_secs(60 * 60)) {
-            let breaks =
-                reconciliation::reconcile(pool, as_of.and_hms_opt(23, 59, 59).unwrap().and_utc())
-                    .await?;
-            reconciliation_breaks = breaks.len();
-            watermarks.mark_run("reconciliation");
-        }
-
-        Ok::<_, crate::error::Error>(PeriodicRunReport {
-            acquired_leader_lock: true,
-            schedules_due: sched.schedules_due,
-            payments_submitted: sched.payments_submitted,
-            dormancy_noticed: dorm.noticed.len(),
-            dormancy_made_dormant: dorm.made_dormant.len(),
-            fee_sweep_charged,
-            fee_sweep_skipped,
-            reconciliation_breaks,
-        })
+    // 2. Dormancy scan.
+    if try_advisory_lock(&mut lock_conn, "corebank-job-dormancy").await? {
+        report.acquired_leader_lock = true;
+        let res = lifecycle::scan_dormancy(pool, as_of, actor).await;
+        advisory_unlock(&mut lock_conn, "corebank-job-dormancy").await;
+        let dorm = res?;
+        report.dormancy_noticed = dorm.noticed.len();
+        report.dormancy_made_dormant = dorm.made_dormant.len();
     }
-    .await;
 
-    let _ = sqlx::query_scalar::<_, bool>(
-        "SELECT pg_advisory_unlock(hashtextextended('corebank-periodic-worker', 0))",
-    )
-    .fetch_one(&mut *lock_conn)
-    .await;
+    // 3. S6: fee sweep runs at most once per day.
+    if watermarks.should_run("fee_sweep", Duration::from_secs(24 * 60 * 60))
+        && try_advisory_lock(&mut lock_conn, "corebank-job-fee-sweep").await?
+    {
+        report.acquired_leader_lock = true;
+        let res = fees::run_fee_sweep(pool, as_of, actor).await;
+        advisory_unlock(&mut lock_conn, "corebank-job-fee-sweep").await;
+        let sweep = res?;
+        report.fee_sweep_charged = sweep.charged.len();
+        report.fee_sweep_skipped = sweep.skipped.len();
+        watermarks.mark_run("fee_sweep");
+    }
 
-    run_res
+    // 4. S6: reconciliation runs at most once per hour.
+    if watermarks.should_run("reconciliation", Duration::from_secs(60 * 60))
+        && try_advisory_lock(&mut lock_conn, "corebank-job-reconciliation").await?
+    {
+        report.acquired_leader_lock = true;
+        let res =
+            reconciliation::reconcile(pool, as_of.and_hms_opt(23, 59, 59).unwrap().and_utc()).await;
+        advisory_unlock(&mut lock_conn, "corebank-job-reconciliation").await;
+        let breaks = res?;
+        report.reconciliation_breaks = breaks.len();
+        watermarks.mark_run("reconciliation");
+    }
+
+    Ok(report)
 }
 
 /// Run periodic jobs on `interval` until `shutdown` signals `true`.

@@ -25,6 +25,12 @@ pub const MAX_AUTH_CLOCK_SKEW_SECS: i64 = 60;
 /// Maximum number of nonces retained in the in-memory replay cache.
 const MAX_REPLAY_CACHE_ENTRIES: usize = 100_000;
 
+/// Number of lock-sharded buckets inside `ReplayCache` (P1-1).
+const REPLAY_CACHE_SHARDS: usize = 16;
+
+/// Maximum nonces retained per shard bucket.
+const MAX_REPLAY_ENTRIES_PER_SHARD: usize = MAX_REPLAY_CACHE_ENTRIES / REPLAY_CACHE_SHARDS;
+
 /// M-1: maximum active replay entries allowed per tenant prefix so one
 /// high-volume tenant cannot starve other tenants out of the shared cache.
 const MAX_REPLAY_ENTRIES_PER_TENANT: usize = 10_000;
@@ -32,49 +38,153 @@ const MAX_REPLAY_ENTRIES_PER_TENANT: usize = 10_000;
 /// M-2: maximum byte length accepted for identity, nonce, and idempotency headers.
 pub const MAX_AUTH_HEADER_LEN: usize = 256;
 
-/// Bounded in-memory replay cache keyed by `(nonce)` -> expiry unix timestamp.
-#[derive(Debug, Default, Clone)]
+/// P2-2: pluggable nonce replay-protection backend (in-memory for single-pod
+/// deployments; Redis `SET ... NX EX` for multi-pod Kubernetes clusters).
+pub trait ReplayStore: Send + Sync {
+    fn check_and_insert(&self, nonce: &str, now: i64, ttl_secs: i64) -> bool;
+}
+
+#[derive(Debug, Default)]
+struct ReplayBucket {
+    seen: HashMap<String, i64>,
+    tenant_counts: HashMap<String, usize>,
+}
+
+impl ReplayBucket {
+    fn prune_expired(&mut self, now: i64) {
+        let tenant_counts = &mut self.tenant_counts;
+        self.seen.retain(|k, exp| {
+            if *exp < now {
+                if let Some((tenant, _)) = k.split_once('\u{1f}')
+                    && let Some(cnt) = tenant_counts.get_mut(tenant)
+                {
+                    if *cnt <= 1 {
+                        tenant_counts.remove(tenant);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h as usize
+}
+
+/// P1-1 / M-1: lock-sharded, bounded in-memory replay cache with O(1)
+/// per-tenant quota tracking. Shards by tenant prefix (when present) so
+/// each tenant's counter stays exact inside a single bucket lock.
+#[derive(Debug, Clone)]
 pub struct ReplayCache {
-    seen: Arc<Mutex<HashMap<String, i64>>>,
+    buckets: Arc<Vec<Mutex<ReplayBucket>>>,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ReplayCache {
     pub fn new() -> Self {
-        Self::default()
+        let buckets = (0..REPLAY_CACHE_SHARDS)
+            .map(|_| Mutex::new(ReplayBucket::default()))
+            .collect();
+        Self {
+            buckets: Arc::new(buckets),
+        }
     }
 
-    /// Record `nonce` until `expires_at`. Returns `false` if already seen and
-    /// unexpired (replay), or if the cache is saturated.
+    /// Record `nonce` until `now + ttl_secs`. Returns `false` if already seen
+    /// and unexpired (replay), or if the shard or tenant quota is saturated.
     pub fn check_and_insert(&self, nonce: &str, now: i64, ttl_secs: i64) -> bool {
-        let Ok(mut map) = self.seen.lock() else {
+        let tenant_opt = nonce.split_once('\u{1f}').map(|(t, _)| t);
+        let shard_key = tenant_opt.unwrap_or(nonce);
+        let idx = fnv1a_hash(shard_key.as_bytes()) % self.buckets.len();
+        let Ok(mut bucket) = self.buckets[idx].lock() else {
             return false;
         };
+
         // L-5: opportunistically prune expired nonces once past 80% capacity
         // to avoid sudden sweep spikes right at the hard cap.
-        if map.len() >= (MAX_REPLAY_CACHE_ENTRIES * 4) / 5 {
-            map.retain(|_, exp| *exp >= now);
-            if map.len() >= MAX_REPLAY_CACHE_ENTRIES {
+        if bucket.seen.len() >= (MAX_REPLAY_ENTRIES_PER_SHARD * 4) / 5 {
+            bucket.prune_expired(now);
+            if bucket.seen.len() >= MAX_REPLAY_ENTRIES_PER_SHARD {
                 return false;
             }
         }
-        if let Some(&exp) = map.get(nonce)
-            && exp >= now
-        {
-            return false;
-        }
-        // M-1: enforce per-tenant quota when key is tenant-prefixed with `\x1f`.
-        if let Some((tenant_prefix, _)) = nonce.split_once('\u{1f}') {
-            let prefix_with_sep = format!("{tenant_prefix}\u{1f}");
-            let tenant_count = map
-                .iter()
-                .filter(|(k, exp)| **exp >= now && k.starts_with(&prefix_with_sep))
-                .count();
-            if tenant_count >= MAX_REPLAY_ENTRIES_PER_TENANT {
+
+        if let Some(&exp) = bucket.seen.get(nonce) {
+            if exp >= now {
                 return false;
             }
+            // Expired entry for the exact same key: refresh expiry in place
+            // without changing the tenant count.
+            bucket.seen.insert(nonce.to_string(), now + ttl_secs);
+            return true;
         }
-        map.insert(nonce.to_string(), now + ttl_secs);
+
+        if let Some(tenant) = tenant_opt {
+            let current = bucket.tenant_counts.get(tenant).copied().unwrap_or(0);
+            if current >= MAX_REPLAY_ENTRIES_PER_TENANT {
+                // Prune before rejecting so expired nonces release quota immediately.
+                bucket.prune_expired(now);
+                let after = bucket.tenant_counts.get(tenant).copied().unwrap_or(0);
+                if after >= MAX_REPLAY_ENTRIES_PER_TENANT {
+                    return false;
+                }
+            }
+            *bucket.tenant_counts.entry(tenant.to_string()).or_insert(0) += 1;
+        }
+
+        bucket.seen.insert(nonce.to_string(), now + ttl_secs);
         true
+    }
+}
+
+impl ReplayStore for ReplayCache {
+    fn check_and_insert(&self, nonce: &str, now: i64, ttl_secs: i64) -> bool {
+        ReplayCache::check_and_insert(self, nonce, now, ttl_secs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_cache_enforces_replay_per_tenant_quota_and_expiry_cleanup() {
+        let cache = ReplayCache::new();
+        let now = 1_700_000_000;
+        let k1 = "t1\u{1f}user\u{1f}n1";
+        assert!(cache.check_and_insert(k1, now, 60));
+        assert!(!cache.check_and_insert(k1, now + 10, 60));
+        // After expiry, the same nonce is accepted again.
+        assert!(cache.check_and_insert(k1, now + 61, 60));
+
+        // Fill a tenant up to the shard cap (note: shard cap may be < tenant cap).
+        let cap = MAX_REPLAY_ENTRIES_PER_SHARD.min(MAX_REPLAY_ENTRIES_PER_TENANT);
+        let mut accepted = 0usize;
+        for i in 0..(cap + 5) {
+            let key = format!("flood\u{1f}u\u{1f}n-{i}");
+            if cache.check_and_insert(&key, now, 60) {
+                accepted += 1;
+            }
+        }
+        assert!(accepted <= cap);
+        assert!(accepted > 0);
+        // After TTL expires, pruning releases the tenant quota.
+        assert!(cache.check_and_insert("flood\u{1f}u\u{1f}fresh", now + 61, 60));
     }
 }
 

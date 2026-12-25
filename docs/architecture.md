@@ -240,4 +240,5 @@ LOG_FORMAT=json
 
 - [API & Pulsar Messaging](api-and-pulsar-messaging.md)
 - [Database Schema](database-schema.md)
+- [Kubernetes Example Manifests](../deploy/k8s-example.yaml)
 - [Repository README](../README.md)
