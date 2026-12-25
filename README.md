@@ -227,7 +227,7 @@ hash-chained tamper-evident movement signing (`LEDGER_HMAC_SECRET` with per-bala
 `chain_seq` + `tip_mac` + constant-time `HMAC-SHA256`), `BEFORE TRUNCATE` triggers,
 tenant RLS policies, automated DB role verification (`make db-security-verify`),
 `sqlx::migrate!` migrations (`0001..0010`), and full test coverage against real PostgreSQL.
-See [API & Pulsar Messaging](docs/api-and-pulsar-messaging.md) and [Database Schema](docs/database-schema.md).
+See [System Architecture & Infrastructure](docs/architecture.md), [API & Pulsar Messaging](docs/api-and-pulsar-messaging.md), and [Database Schema](docs/database-schema.md).
 All blocking questions are closed; 26 non-blocking questions remain documented with the
 choice made — policy-gated regimes (reimbursement, jurisdiction composition, legal PSP)
 ship inert by configuration until policy sign-off.
