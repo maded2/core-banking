@@ -368,7 +368,7 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     let reservation_id = Uuid::now_v7();
     let expiry_hours = fraud::hold_expiry_hours_in_tenant(pool, &tenant).await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &tenant).await?;
 
     // WS / R1: serialize concurrent commands sharing one idempotency key
     // before any state is read or written. The loser re-checks the stored

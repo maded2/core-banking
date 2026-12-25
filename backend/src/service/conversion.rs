@@ -81,7 +81,7 @@ pub async fn set_fx_pricing_policy(
     if max_ttl_seconds <= 0 {
         return Err(Error::validation("max_ttl_seconds must be positive (R10)"));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
     tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
         "INSERT INTO fx_pricing_policies (tenant_key, min_spread, max_ttl_seconds, actor, updated_at) \

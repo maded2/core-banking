@@ -165,8 +165,8 @@ pub async fn set_change_authority(pool: &PgPool, req: &SetAuthorityRequest) -> R
             req.tenant_key
         )));
     }
-    // WS 2.3: the configuration change and its record commit together.
-    let mut tx = pool.begin().await?;
+    // WS 2.3 / H-1: the configuration change and its record commit together.
+    let mut tx = crate::db::begin_tenant_tx(pool, &req.tenant_key).await?;
     sqlx::query(
         "INSERT INTO tenant_change_authority (tenant_key, mode, rules, actor, updated_at) \
          VALUES ($1, $2, $3, $4, now()) \

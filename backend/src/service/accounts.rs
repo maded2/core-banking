@@ -96,9 +96,8 @@ fn issue_identifier() -> String {
 }
 
 pub async fn open_account(pool: &PgPool, req: OpenAccountRequest) -> Result<OpenedAccount> {
-    // WS 2.5: the writes ride one transaction — the pool APIs keep their
-    // atomicity; a caller holding a transaction passes it in directly.
-    let mut tx = pool.begin().await?;
+    // WS 2.5 / H-1: the writes ride one tenant-bound transaction.
+    let mut tx = crate::db::begin_tenant_tx(pool, "platform").await?;
     let out = open_account_as(&mut tx, "platform", req).await?;
     tx.commit().await?;
     Ok(out)
@@ -113,7 +112,7 @@ pub async fn open_account_in_tenant(
     tenant_key: &str,
     req: OpenAccountRequest,
 ) -> Result<OpenedAccount> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
     let out = open_account_as(&mut tx, tenant_key, req).await?;
     tx.commit().await?;
     Ok(out)

@@ -152,9 +152,9 @@ pub async fn set_fee_policy(pool: &PgPool, req: SetFeePolicyRequest) -> Result<U
         )));
     }
 
-    // WS 2.3: the policy and its record commit together.
+    // WS 2.3 / H-1: the policy and its record commit together.
     let id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &req.tenant_key).await?;
     sqlx::query(
         "INSERT INTO fee_policies (id, tenant_key, product_code, currency, settlement_currency, \
          kind, amount, event_name, condition_below, disclosure_text, \

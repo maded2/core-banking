@@ -199,7 +199,7 @@ pub async fn register_tenant(
     }
     let key = tenant_key.trim();
     let trimmed_name = name.trim();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, key).await?;
     let res = sqlx::query(
         "INSERT INTO tenants (tenant_key, name, actor) VALUES ($1, $2, $3) \
          ON CONFLICT (tenant_key) DO NOTHING",
@@ -238,7 +238,7 @@ pub async fn set_tenant_status(
             "a tenant is 'active' or 'suspended' (FR-1008)",
         ));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
     let current: Option<String> =
         sqlx::query_scalar("SELECT status FROM tenants WHERE tenant_key = $1 FOR UPDATE")
             .bind(tenant_key)
@@ -410,7 +410,7 @@ pub(crate) async fn set_disclosure_validated(
 }
 
 pub async fn set_disclosure(pool: &PgPool, req: SetDisclosureRequest) -> Result<Uuid> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &req.tenant_key).await?;
     let id = set_disclosure_validated(&mut tx, &req).await?;
     tx.commit().await?;
     Ok(id)

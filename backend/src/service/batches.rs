@@ -395,7 +395,7 @@ async fn finalize_batch(
         })).collect::<Vec<_>>(),
     });
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant).await?;
     sqlx::query(
         "UPDATE payment_batches SET status = 'closed', total_amount = $2, total_fee = $3 WHERE id = $1",
     )
@@ -459,7 +459,7 @@ async fn resume_batch(
 ) -> Result<BatchResult> {
     // H-4: lock the batch row FOR UPDATE and verify ownership so concurrent
     // resume attempts serialize and another account cannot hijack the batch.
-    let mut lock_tx = pool.begin().await?;
+    let mut lock_tx = crate::db::begin_tenant_tx(pool, tenant).await?;
     let batch_owner: Option<Uuid> =
         sqlx::query_scalar("SELECT account_id FROM payment_batches WHERE id = $1 FOR UPDATE")
             .bind(batch_id)

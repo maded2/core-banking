@@ -116,8 +116,8 @@ pub async fn set_reimbursement_market_in_tenant(
             "a reimbursement cap must be positive, or absent for no cap",
         ));
     }
-    // R4: validate, write and audit in one transaction.
-    let mut tx = pool.begin().await?;
+    // R4 / H-1: validate, write and audit in one transaction.
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
     tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
         "INSERT INTO reimbursement_markets (tenant_key, market, enabled, cap, deadline_days, \
@@ -222,6 +222,7 @@ pub async fn file_claim(pool: &PgPool, req: FileClaimRequest) -> Result<Uuid> {
     // claim per payment (S-13).
     let mut tx = pool.begin().await?;
     let tenant = tenancy::require_active_account_tenant(&mut *tx, req.account_id).await?;
+    crate::db::set_tenant_context(&mut tx, &tenant).await?;
     let policy = load_market(&mut *tx, &tenant, &req.market).await?;
     let prow = sqlx::query(
         "SELECT account_id, currency, amount, status FROM payments WHERE id = $1 FOR UPDATE",

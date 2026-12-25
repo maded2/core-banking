@@ -138,6 +138,12 @@ expect_denied "corebank_app cannot DISABLE TRIGGER on movements" \
 expect_denied "corebank_app cannot UPDATE audit_log" \
   "BEGIN; SET LOCAL ROLE corebank_app; UPDATE audit_log SET reason = 'tampered' WHERE false; ROLLBACK;"
 
+expect_denied "corebank_worker cannot DELETE from movements" \
+  "BEGIN; SET LOCAL ROLE corebank_worker; DELETE FROM movements WHERE false; ROLLBACK;"
+
+expect_denied "corebank_worker cannot UPDATE audit_log" \
+  "BEGIN; SET LOCAL ROLE corebank_worker; UPDATE audit_log SET reason = 'tampered' WHERE false; ROLLBACK;"
+
 # Verify append-only TRUNCATE trigger fires even for table owner.
 expect_denied "movements TRUNCATE blocked by trigger even for owner" \
   "BEGIN; TRUNCATE movements; ROLLBACK;"

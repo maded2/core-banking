@@ -121,7 +121,7 @@ pub async fn credit(pool: &PgPool, req: CreditRequest) -> Result<CreditOutcome> 
     // DR-04 / FR-207b: eligible credit — ensure the balance exists
     // atomically (`ON CONFLICT DO NOTHING`) so concurrent credits never
     // collide on the primary key.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &tenant).await?;
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
          VALUES ($1, $2, 'auto_created', $3, $4) \
