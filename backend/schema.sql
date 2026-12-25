@@ -2168,3 +2168,13 @@ END $$;
 CREATE INDEX IF NOT EXISTS audit_log_detail_account_idx
     ON audit_log ((detail->>'account_id'))
     WHERE detail->>'account_id' IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- 0014: Ledger MAC key-versioning (`key_id`) for zero-downtime secret
+--       rotation (H-3).
+-- ---------------------------------------------------------------------------
+ALTER TABLE movements
+    ADD COLUMN IF NOT EXISTS key_id SMALLINT NOT NULL DEFAULT 1;
+
+ALTER TABLE balances
+    ADD COLUMN IF NOT EXISTS key_id SMALLINT NOT NULL DEFAULT 1;

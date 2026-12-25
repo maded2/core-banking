@@ -75,6 +75,43 @@ pub fn signing_key_from_env() -> Vec<u8> {
         .unwrap_or_else(|| DEFAULT_DEV_HMAC_KEY.to_vec())
 }
 
+/// H-3: key ring supporting zero-downtime `LEDGER_HMAC_SECRET` rotation.
+///
+/// New movements are signed with `active_key_id`; verification resolves each
+/// movement's stored `key_id` so historical rows signed under older keys
+/// continue to verify cleanly.
+#[derive(Debug, Clone)]
+pub struct MacKeyRing {
+    pub active_key_id: i16,
+    keys: std::collections::HashMap<i16, Vec<u8>>,
+}
+
+impl MacKeyRing {
+    pub fn single(key_id: i16, key: Vec<u8>) -> Self {
+        let mut keys = std::collections::HashMap::new();
+        keys.insert(key_id, key);
+        Self {
+            active_key_id: key_id,
+            keys,
+        }
+    }
+
+    pub fn add_retired_key(&mut self, key_id: i16, key: Vec<u8>) {
+        self.keys.insert(key_id, key);
+    }
+
+    pub fn get(&self, key_id: i16) -> Option<&[u8]> {
+        self.keys.get(&key_id).map(Vec::as_slice)
+    }
+
+    pub fn active_key(&self) -> &[u8] {
+        self.keys
+            .get(&self.active_key_id)
+            .map(Vec::as_slice)
+            .expect("active_key_id must exist in MacKeyRing")
+    }
+}
+
 /// Canonical immutable fields covered by `movements.row_mac`.
 pub struct MovementMacInput<'a> {
     pub prev_mac: Option<&'a [u8]>,
