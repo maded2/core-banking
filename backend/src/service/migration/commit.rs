@@ -42,6 +42,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     .await?
     .ok_or_else(|| Error::NotFound(format!("migration batch {batch_id}")))?;
     let tenant: String = batch.try_get("tenant")?;
+    crate::db::set_tenant_context(&mut tx, &tenant).await?;
     let source_name: String = batch.try_get("source_name")?;
     let cutover: NaiveDate = batch.try_get("cutover_date")?;
     let mapping_version: String = batch.try_get("mapping_version")?;

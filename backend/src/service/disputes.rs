@@ -47,8 +47,8 @@ pub async fn set_dispute_clock_in_tenant(
             "a dispute clock must be a positive number of days (FR-911, Q-30)",
         ));
     }
-    // WS 2.3: the configuration change and its record commit together.
-    let mut tx = pool.begin().await?;
+    // WS 2.3 / H-1: the configuration change and its record commit together.
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
     tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
         "INSERT INTO dispute_clock_settings (tenant_key, clock, days, updated_at, actor) \

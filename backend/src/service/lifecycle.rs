@@ -223,6 +223,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
         }
         let t1 = crate::service::tenancy::require_active_account_tenant(&mut *tx, req.account_id)
             .await?;
+        crate::db::set_tenant_context(&mut tx, &t1).await?;
         let t2 = crate::service::tenancy::require_active_account_tenant(&mut *tx, r).await?;
         if t1 != t2 {
             return Err(Error::refused(
