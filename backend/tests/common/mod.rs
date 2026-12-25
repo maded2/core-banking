@@ -10,6 +10,7 @@
 
 #![allow(dead_code)]
 
+pub mod authority_helpers;
 pub mod outbox_helpers;
 
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -97,7 +97,7 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 |---|---|
 | User stories delivered | **37 / 37** across 10 epics, strict ATDD (Red → Green → Refactor → Commit) |
 | Git commits | **65** — 37 story commits plus baseline, scaffold, harness, documentation, and the 22-commit Part 2 remediation (WS 2.1–2.6) |
-| Tests | **435** across **82 suites** |
+| Tests | **435** across **84 suites** |
 | Test-to-code ratio | **> 1.5 : 1** (24.5k lines of tests vs 15.9k lines of source) |
 | Mocks | **Zero.** Every test runs real SQL against real PostgreSQL with real triggers and real isolation (per-test schemas) |
 | Lints | **clippy: 0 warnings**, enforced on every commit |
