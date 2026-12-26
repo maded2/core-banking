@@ -223,30 +223,19 @@ dedicated, single-instance job before rolling new binaries. Local dev can set
 
 ## Status & what's next
 
-**Delivered today:** the customer sub-ledger domain core, versioned `/v1` HTTP API
-(`axum` with tenant isolation, signed `x-role` RBAC + customer owner/mandate checks,
-length-prefixed `AUTH_HMAC_SECRET` signatures with `Idempotency-Key`/`path_and_query`/nonce
-replay protection, step-up enforcement, optional `INTERNAL_LISTEN_ADDR` ops listener,
-`/metrics`, security headers, and RFC 9457 Problem Details),
-multi-cluster tenant sharding (`ShardRouter` via `SHARD_URLS`/`TENANT_SHARDS`),
-native `HASH (account_id)` partitioning on `event_outbox` (`0007_shard_partitioning.sql`),
-secured per-shard Pulsar command bus (`wss://`, `PULSAR_JWT_TOKEN`, `COMMAND_BUS_HMAC_SECRET`),
-per-shard Pulsar WebSocket outbox relay + advisory-locked periodic workers,
-hash-chained tamper-evident movement signing (`LEDGER_HMAC_SECRET` with per-balance
-`chain_seq` + `tip_mac` + constant-time `HMAC-SHA256`), `BEFORE TRUNCATE` triggers,
-tenant RLS policies, automated DB role verification (`make db-security-verify`),
-`sqlx::migrate!` migrations (`0001..0015`, adding fail-closed RLS hardening,
-`audit_log` RLS, denormalized `tenant_key` RLS, `MacKeyRing` `key_id` rotation,
-and Back Office query indexes), the zero-dependency **Back Office BFF + Web SPA**
-([`backoffice/`](./backoffice/): 9-role RBAC, dedicated detail pages with
-breadcrumbs & browser Back/Forward history, cross-linked Account/Payment/Transaction
-IDs, Customer PII lookup, Account Audit Trail, Account & Settings, and Log Out),
-the deterministic **100-account synthetic replay & verification harness**
-(`backend/replay/generate_dataset.py` + `backend/examples/replay_100.rs` verifying
-Functionality, Audit/Integrity, EOD, Statements, and Performance — see
-[Replay Test Report](docs/replay-test-report.md)), and full test coverage against
-real PostgreSQL.
+### Available & Running
+
+| Component | Endpoint / Location | What's Available |
+|---|---|---|
+| **Core Banking API** (`corebank-backend`) | `http://127.0.0.1:3000` | Versioned `/v1/**` REST API (accounts, deposits, payments, transfers, FX, interest, fees, disputes, governance, migration), signed HMAC auth, 9-role RBAC, step-up MFA, RFC 9457 errors, and advisory-locked periodic scheduler |
+| **Internal Ops Listener** | `http://127.0.0.1:9090` | `/healthz`, `/readyz`, and `/metrics` (separated from public `/v1/**` traffic) |
+| **Back Office BFF & Web SPA** (`backoffice/`) | `http://127.0.0.1:4000` | Operational console for Account Management (Customer PII, Movements/Deposits, Holds, Account Audit Trail), Payments & Reconciliation, AML & Fraud, Audit & Governance, Migration, Account & Settings, and Log Out |
+| **PostgreSQL 16** (`cb-postgres`) | `localhost:5432` | Live `corebank` database (migrations `0001..0015`, append-only triggers, `HMAC-SHA256` hash chains, fail-closed tenant RLS, `HASH (account_id)` outbox partitioning) |
+| **Apache Pulsar 3.3.6** (`cb-pulsar`) | `localhost:6650` (broker) / `8080` (admin) | Optional per-shard command bus and outbox relay (`ENABLE_COMMAND_BUS` / `ENABLE_OUTBOX_RELAY`) |
+| **Synthetic Replay Harness** | `backend/replay/` · `backend/examples/replay_100.rs` | Deterministic 100-account / 1,556-transaction dataset and runner for Functionality, Audit/Integrity, EOD, Statements, and Performance — see [Replay Test Report](docs/replay-test-report.md) |
+
 See [System Architecture & Infrastructure](docs/architecture.md), [Security Controls & Hardening](docs/security.md), [API & Pulsar Messaging](docs/api-and-pulsar-messaging.md), [Database Schema](docs/database-schema.md), [Back Office User Manual](docs/back-office-user-manual.md), and [Back Office Admin Guide](docs/back-office-admin-guide.md).
+
 All blocking questions are closed; 26 non-blocking questions remain documented with the
 choice made — policy-gated regimes (reimbursement, jurisdiction composition, legal PSP)
 ship inert by configuration until policy sign-off.
