@@ -91,3 +91,40 @@ where
         pending_debits,
     })
 }
+
+/// DOM-05 (DR-14 / FR-211): synchronize transient negative-balance `negative_cause`
+/// and `negative_since` metadata on `balances` after a movement commit.
+/// Sets cause + timestamp when `booked < 0` (preserving existing `negative_since`
+/// if already negative), and clears both when the balance recovers to `>= 0`.
+pub async fn sync_negative_balance_tracking(
+    conn: &mut sqlx::PgConnection,
+    account_id: Uuid,
+    currency: Currency,
+    cause: &str,
+) -> Result<()> {
+    let figs = compute_balance_snapshot(&mut *conn, account_id, currency, None).await?;
+    if figs.booked < Decimal::ZERO {
+        sqlx::query(
+            "UPDATE balances \
+             SET negative_cause = COALESCE(negative_cause, $3), \
+                 negative_since = COALESCE(negative_since, now()) \
+             WHERE account_id = $1 AND currency = $2",
+        )
+        .bind(account_id)
+        .bind(currency.code())
+        .bind(cause)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE balances \
+             SET negative_cause = NULL, negative_since = NULL \
+             WHERE account_id = $1 AND currency = $2 AND negative_since IS NOT NULL",
+        )
+        .bind(account_id)
+        .bind(currency.code())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}

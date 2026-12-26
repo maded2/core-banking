@@ -82,6 +82,19 @@ run_admin_sql() {
   fi
 }
 
+if [[ -n "${DOCKER_CONTAINER}" ]]; then
+  # GATE-04: ensure target verification database exists on a fresh container.
+  db_exists="$(
+    docker exec -i "${DOCKER_CONTAINER}" psql -t -A -U "${ADMIN_USER}" -d postgres \
+      -c "SELECT 1 FROM pg_database WHERE datname = '${TARGET_DB}'" | tr -d '[:space:]'
+  )"
+  if [[ "${db_exists}" != "1" ]]; then
+    echo "==> Creating database ${TARGET_DB} in ${DOCKER_CONTAINER}"
+    docker exec -i "${DOCKER_CONTAINER}" psql -v ON_ERROR_STOP=1 -U "${ADMIN_USER}" -d postgres \
+      -c "CREATE DATABASE \"${TARGET_DB}\";" > /dev/null
+  fi
+fi
+
 if [[ "${APPLY_SCHEMA}" -eq 1 ]]; then
   echo "==> Applying canonical schema.sql to ${TARGET_DB}"
   run_admin_sql < "${SCHEMA_SQL}" > /dev/null
@@ -91,16 +104,17 @@ if [[ "${VERIFY_ONLY}" -eq 0 ]]; then
   if [[ "${DEV_MODE}" -eq 1 ]]; then
     MIGRATOR_PASSWORD="${MIGRATOR_PASSWORD:-$(openssl rand -hex 24)}"
     APP_PASSWORD="${APP_PASSWORD:-$(openssl rand -hex 24)}"
+    WORKER_PASSWORD="${WORKER_PASSWORD:-$(openssl rand -hex 24)}"
   else
-    if [[ -z "${MIGRATOR_PASSWORD:-}" || -z "${APP_PASSWORD:-}" ]]; then
-      echo "MIGRATOR_PASSWORD and APP_PASSWORD must be set (or pass --dev for ephemeral passwords)" >&2
+    if [[ -z "${MIGRATOR_PASSWORD:-}" || -z "${APP_PASSWORD:-}" || -z "${WORKER_PASSWORD:-}" ]]; then
+      echo "MIGRATOR_PASSWORD, APP_PASSWORD, and WORKER_PASSWORD must be set (or pass --dev for ephemeral passwords)" >&2
       exit 1
     fi
   fi
 
-  echo "==> Bootstrapping corebank_migrator and corebank_app roles on ${TARGET_DB}"
+  echo "==> Bootstrapping corebank_migrator, corebank_app, and corebank_worker roles on ${TARGET_DB}"
   run_admin_sql < "${ROLE_SQL}" > /dev/null
-  # L-1: escape SQL single quotes and stream ALTER ROLE over stdin so passwords
+  # L-1 / SEC-10: escape SQL single quotes and stream ALTER ROLE over stdin so passwords
   # never appear in process command-line arguments (ps / /proc).
   sql_quote() {
     local s="$1"
@@ -109,6 +123,7 @@ if [[ "${VERIFY_ONLY}" -eq 0 ]]; then
   {
     printf "ALTER ROLE corebank_migrator WITH LOGIN PASSWORD %s;\n" "$(sql_quote "${MIGRATOR_PASSWORD}")"
     printf "ALTER ROLE corebank_app WITH LOGIN PASSWORD %s;\n" "$(sql_quote "${APP_PASSWORD}")"
+    printf "ALTER ROLE corebank_worker WITH LOGIN PASSWORD %s;\n" "$(sql_quote "${WORKER_PASSWORD}")"
   } | run_admin_sql > /dev/null
 fi
 
@@ -150,7 +165,7 @@ expect_denied "movements TRUNCATE blocked by trigger even for owner" \
 
 # Verify RLS tenant isolation for corebank_app.
 rls_count="$(
-  run_admin_sql -t -A <<'SQL' 2>/dev/null || run_admin_sql <<'SQL'
+  run_admin_sql -t -A <<'SQL'
 BEGIN;
 INSERT INTO tenants (tenant_key, name, actor) VALUES
   ('rls-verify-a', 'RLS A', 'verify'),
@@ -176,7 +191,7 @@ echo "PASS: RLS isolates corebank_app reads to app.tenant_key"
 
 # H-2: Verify RLS fails closed when app.tenant_key is unset.
 rls_unset="$(
-  run_admin_sql -t -A <<'SQL' 2>/dev/null || run_admin_sql <<'SQL'
+  run_admin_sql -t -A <<'SQL'
 BEGIN;
 INSERT INTO tenants (tenant_key, name, actor) VALUES
   ('rls-verify-a', 'RLS A', 'verify')
@@ -200,7 +215,7 @@ echo "PASS: RLS fails closed for corebank_app when app.tenant_key is unset"
 
 # H-2: Verify RLS isolates core ledger tables (accounts, balances, movements).
 rls_core="$(
-  run_admin_sql -t -A <<'SQL' 2>/dev/null || run_admin_sql <<'SQL'
+  run_admin_sql -t -A <<'SQL'
 BEGIN;
 INSERT INTO tenants (tenant_key, name, actor) VALUES
   ('rls-verify-a', 'RLS A', 'verify'),
@@ -235,7 +250,7 @@ echo "PASS: RLS isolates corebank_app on core accounts and balances tables"
 
 # H-2 (Round 3): Verify RLS isolates corebank_app on audit_log.
 rls_audit="$(
-  run_admin_sql -t -A <<'SQL' 2>/dev/null || run_admin_sql <<'SQL'
+  run_admin_sql -t -A <<'SQL'
 BEGIN;
 INSERT INTO tenants (tenant_key, name, actor) VALUES
   ('rls-verify-a', 'RLS A', 'verify'),
@@ -257,5 +272,15 @@ if [[ "${rls_audit_line}" != "1" ]]; then
   exit 1
 fi
 echo "PASS: RLS isolates corebank_app on audit_log"
+
+# SEC-10: Verify corebank_worker has LOGIN + BYPASSRLS while corebank_app does not bypass RLS.
+worker_flags="$(
+  run_admin_sql -t -A -c "SELECT rolcanlogin::text || ',' || rolbypassrls::text FROM pg_roles WHERE rolname = 'corebank_worker'" | tr -d '[:space:]'
+)"
+if [[ "${worker_flags}" != "true,true" ]]; then
+  echo "FAIL: corebank_worker expected rolcanlogin=true,rolbypassrls=true, got '${worker_flags}'" >&2
+  exit 1
+fi
+echo "PASS: corebank_worker has LOGIN and BYPASSRLS enabled"
 
 echo "==> All database security checks passed."

@@ -38,6 +38,44 @@ pub struct DisputeBreak {
 }
 
 pub async fn reconcile(pool: &PgPool, as_of: DateTime<Utc>) -> Result<Vec<DisputeBreak>> {
+    let mut conn = pool.acquire().await?;
+    reconcile_conn(&mut conn, as_of).await
+}
+
+/// SEC-09: run reconciliation inside a tenant-scoped transaction (`app.tenant_key`)
+/// so fail-closed RLS applies cleanly under `corebank_app`.
+pub async fn reconcile_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    as_of: DateTime<Utc>,
+) -> Result<Vec<DisputeBreak>> {
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
+    let breaks = reconcile_conn(&mut tx, as_of).await?;
+    if breaks.is_empty() {
+        return Ok(breaks);
+    }
+    let ids: Vec<Uuid> = breaks.iter().map(|b| b.payment_id).collect();
+    let owned: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT pm.id FROM payments pm \
+         JOIN accounts a ON a.id = pm.account_id \
+         JOIN products p ON p.id = a.product_id \
+         WHERE p.tenant_key = $1 AND pm.id = ANY($2)",
+    )
+    .bind(tenant_key)
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let owned_set: std::collections::HashSet<Uuid> = owned.into_iter().collect();
+    Ok(breaks
+        .into_iter()
+        .filter(|b| owned_set.contains(&b.payment_id))
+        .collect())
+}
+
+async fn reconcile_conn(
+    conn: &mut sqlx::PgConnection,
+    as_of: DateTime<Utc>,
+) -> Result<Vec<DisputeBreak>> {
     let mut breaks = Vec::new();
 
     // Completed on the scheme side, not captured on the ledger side.
@@ -46,7 +84,7 @@ pub async fn reconcile(pool: &PgPool, as_of: DateTime<Utc>) -> Result<Vec<Disput
          FROM payments p JOIN movements m ON m.id = p.reservation_movement_id \
          WHERE p.status = 'completed' AND m.status <> 'cleared'",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     for row in rows {
         let payment_id: Uuid = row.try_get("id")?;
@@ -73,7 +111,7 @@ pub async fn reconcile(pool: &PgPool, as_of: DateTime<Utc>) -> Result<Vec<Disput
          FROM payments p JOIN movements m ON m.id = p.reservation_movement_id \
          WHERE p.status = 'failed' AND m.status = 'held'",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     for row in rows {
         let payment_id: Uuid = row.try_get("id")?;
@@ -99,7 +137,7 @@ pub async fn reconcile(pool: &PgPool, as_of: DateTime<Utc>) -> Result<Vec<Disput
          WHERE status = 'pending' AND expected_by IS NOT NULL AND expected_by < $1",
     )
     .bind(as_of)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     for row in rows {
         let payment_id: Uuid = row.try_get("id")?;

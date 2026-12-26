@@ -50,7 +50,7 @@ pub use commit::{CommitResult, commit_batch, record_shadow_settlement};
 pub use parity::{
     ControlTotalScope, DiffEntry, DiffReport, StageControlTotalRequest,
     declare_migration_exception, dry_run, explain_difference, set_reconciliation_tolerance,
-    stage_control_total,
+    set_reconciliation_tolerance_in_tenant, stage_control_total,
 };
 pub use queries::{
     BatchView, DocumentRecord, HistoryRecord, documents_for, list_batches, migration_history_for,

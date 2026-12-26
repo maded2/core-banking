@@ -50,7 +50,7 @@ Executed twice: first in an **isolated throwaway schema** (`replay_100_30f8`, au
 | TR-14 payload-mismatch refusal | **PASS** (`idempotency_mismatch_refused: true`) |
 | Transfer idempotency replay | **PASS** (`idempotency_transfer_ok: true`, `duplicated: true`) |
 | Missing FX rate refusal (`GBP -> CNY`) | **PASS** (`missing_fx_refused: true`) |
-| Closure preview guard on funded account | **PASS** (`closure_refused_with_balance: true`) |
+| Closure guard on funded account | **PASS** (`closure_refused_with_balance: true`; `replay_100.rs` updated 2026-12-26 to call `lifecycle::close_account` directly and assert refusal) |
 
 ### Suite 2 — Audit & Integrity
 | Check | Result |
@@ -87,12 +87,12 @@ Executed twice: first in an **isolated throwaway schema** (`replay_100_30f8`, au
 ### Suite 5 — Performance
 | Operation | Count | Wall (ms) | Throughput | Min | p50 | p95 | p99 | Max |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Account opening | 100 | 458.51 | 283.19 ops/s | 3.03 ms | 3.29 ms | 4.61 ms | 5.05 ms | 11.83 ms |
+| Account opening *(wall includes beneficiary setup; throughput is `open_account` only)* | 100 | 458.51 | 283.19 ops/s | 3.03 ms | 3.29 ms | 4.61 ms | 5.05 ms | 11.83 ms |
 | Transaction replay (sequential) | 1,556 | 14,914.17 | 104.35 ops/s | 1.27 ms | 10.19 ms | 11.32 ms | 13.13 ms | 54.31 ms |
 | Concurrent deposit burst (50 parallel) | 50 | 114.20 | 437.83 ops/s | 99.16 ms | 105.33 ms | 110.16 ms | 113.76 ms | 113.76 ms |
 | EOD daily accrual | 1,200 | 1,945.76 | 616.98 ops/s | 1.45 ms | 1.60 ms | 1.79 ms | 2.05 ms | 4.11 ms |
 | Monthly interest capitalisation | 40 | 106.61 | — | — | — | — | — | — |
-| Audit trail read (100 accounts) | 100 | 904.99 | — | — | — | — | — | — |
+| Audit trail read + trigger probes *(this run also wrapped the 654.77 ms HMAC scan below; decoupled in `replay_100.rs` on 2026-12-26)* | 100 | 904.99 | — | — | — | — | — | — |
 | Full HMAC hash-chain scan | all chains | 654.77 | — | — | — | — | — | — |
 | Statement generation | 100 | 330.55 | 302.73 ops/s | 2.68 ms | 3.22 ms | 3.84 ms | 5.17 ms | 5.82 ms |
 

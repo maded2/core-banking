@@ -4,7 +4,7 @@
 **Companion to:** `problem-analysis.md` v0.3
 **Scope:** Technical constraints the solution must satisfy. These are *requirements*, not designs: they state what must be true and what must be provable, not how.
 
-> Six technical constraints were stated. Recorded as **TR-01 … TR-06**. Writing them down exposed **eight consequences** they force (TR-07 … TR-14) and **six tensions** that cannot all be satisfied simultaneously (T-1 … T-6). The tensions are the useful part: each one is a decision that will otherwise be made accidentally by whoever builds first.
+> Six technical constraints were stated. Recorded as **TR-01 … TR-06**. Writing them down and incorporating `DR-20` / `DR-21` exposed **18 consequences** they force (**TR-07 … TR-24**) and **9 tensions** that cannot all be satisfied simultaneously (**T-1 … T-9**). The tensions are the useful part: each one is a decision that will otherwise be made accidentally by whoever builds first.
 
 ---
 
@@ -142,7 +142,7 @@ None of these can be resolved by the six stated requirements; each is a trade-of
 | TQ-09 | **Cross-tenant movement** — permitted, prohibited, or permitted only as a payment between tenants? | TR-17, Q-41 | Product + Legal |
 | TQ-10 | **Which queries may cross shards**, and what staleness is acceptable for each (reporting, protection, FX position). | TR-18, T-4 | Finance + Architecture |
 | TQ-11 | **Queueing budget per currency and rail** — what share of the instant deadline is ours before the scheme sees it? | TR-19, T-9, FR-420 | Architecture + Product |
-| TQ-12 | **Dead-letter and stuck-payment policy** — retry limits, ageing thresholds, who is accountable for a payment that never completes. | TR-24 | Ops + Risk |
+| TQ-12 | **Dead-letter and stuck-payment policy** — retry limits (`COMMAND_BUS_MAX_RETRIES`, default `5`), ageing (`age_seconds`), ownership, and operator resolution are implemented via `command_dead_letters` + `/v1/ops/dead-letters` (`0017`); SLA escalation thresholds per market remain an Ops/Risk policy choice. | TR-24 | Ops + Risk |
 
 ## 5. Interaction with existing decisions
 
@@ -158,4 +158,4 @@ None of these can be resolved by the six stated requirements; each is a trade-of
 
 ## 6. What this document does not decide
 
-No product choices: no instance class, no Kafka-versus-Pulsar selection, no replication technology, no partitioning scheme, no deployment topology. Those follow from TQ-01 … TQ-07, which are decisions with customer-visible and legal consequences and should be recorded in `decisions.md` when made, not settled by whoever implements first.
+Instance sizing, replication topology per region, and downstream reporting projections remain open under **TQ-01 … TQ-12** (`TQ-08` is resolved via `DR-20`: tenant-keyed physical DB clusters with `HASH (account_id)` in-shard outbox partitioning and Pulsar command/event topics; `TR-07` physical residency, `TR-11` external scheme file parsers, and `TR-18` cross-shard platform reporting remain explicitly staged against `TQ-07` and `TQ-10`). Decisions with customer-visible or legal consequences should be recorded in `decisions.md` when made.

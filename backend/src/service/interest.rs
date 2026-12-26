@@ -153,10 +153,24 @@ pub async fn accrue_day(pool: &PgPool, req: AccrualRequest) -> Result<Accrual> {
 
     // FR-601 / DR-12: the closing booked balance on the value date — the
     // same canonical basis the statements use (WS 2.1: service::balance).
-    let booked =
+    // DOM-04 / DR-13 Rule 4: on the capitalisation day, newly capitalised
+    // interest does not earn that day's interest — it starts earning the next day.
+    let raw_booked =
         balance::compute_balance_snapshot(pool, req.account_id, req.currency, Some(req.on_date))
             .await?
             .booked;
+    let same_day_cap: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount), 0) FROM movements \
+         WHERE account_id = $1 AND currency = $2 AND value_date = $3 \
+           AND direction = 'credit' AND status = 'cleared' \
+           AND channel = 'interest-capitalisation'",
+    )
+    .bind(req.account_id)
+    .bind(req.currency.code())
+    .bind(req.on_date)
+    .fetch_one(pool)
+    .await?;
+    let booked = raw_booked - same_day_cap;
 
     // FR-606: the minimum-balance condition, tested on the same basis as
     // accrual (FR-601). Suppression is recorded, never silent.
@@ -512,7 +526,7 @@ pub(crate) async fn settle_accrued_on_closure_tx(
     .await
 }
 
-fn is_month_end(on: NaiveDate) -> bool {
+pub fn is_month_end(on: NaiveDate) -> bool {
     (on + chrono::Duration::days(1)).day() == 1
 }
 
@@ -689,11 +703,15 @@ async fn post_accrued_tx(
     .await?
     .unwrap_or(Decimal::ZERO);
 
-    // DR-16 / FR-206: rounding happens exactly once — at capitalisation.
+    // DR-16 / FR-206 / BR-05: rounding happens exactly once — at capitalisation,
+    // and the rounding residue (`gross - total`) is attributed to a named party,
+    // never silently absorbed.
     let gross = total.round_dp(currency.exponent());
     if gross <= Decimal::ZERO {
         return Ok(None);
     }
+    let rounding_residue = gross - total;
+    let rounding_attributed_to = "bank_interest_rounding_account";
     let withholding = (gross * withholding_rate).round_dp(currency.exponent());
     let net = gross - withholding;
 
@@ -735,13 +753,17 @@ async fn post_accrued_tx(
         .execute(&mut **tx)
         .await?;
 
-        // WS 2.6 (TR-08): the posting rides the stream — the withholding
-        // tax the GL books rides with it.
+        // WS 2.6 (TR-08) / DOM-04 (DR-16): withholding tax and attributed
+        // rounding residue ride the stream for downstream GL posting.
         outbox::record(
             &mut **tx,
             mid,
             "movement",
-            serde_json::json!({"withholding_tax": withholding.to_string()}),
+            serde_json::json!({
+                "withholding_tax": withholding.to_string(),
+                "rounding_residue": rounding_residue.to_string(),
+                "rounding_attributed_to": rounding_attributed_to,
+            }),
         )
         .await?;
     }
@@ -749,8 +771,9 @@ async fn post_accrued_tx(
     // The rail: one posting per (account, currency, period_end).
     let res = sqlx::query(
         "INSERT INTO interest_postings (id, account_id, currency, period_start, period_end, \
-         accrued_total, gross, withholding_rate, withholding, net, movement_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         accrued_total, gross, withholding_rate, withholding, net, movement_id, \
+         rounding_residue, rounding_attributed_to) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
          ON CONFLICT (account_id, currency, period_end) DO NOTHING",
     )
     .bind(posting_id)
@@ -764,6 +787,8 @@ async fn post_accrued_tx(
     .bind(withholding)
     .bind(net)
     .bind(movement_id)
+    .bind(rounding_residue)
+    .bind(rounding_attributed_to)
     .execute(&mut **tx)
     .await?;
 

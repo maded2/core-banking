@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 use crate::api::error::ApiError;
 use crate::api::routes::AppState;
-use crate::service::tenancy;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -22,8 +21,10 @@ pub const MIN_AUTH_SECRET_LEN: usize = 32;
 /// Maximum accepted clock skew in seconds for `x-auth-timestamp` (C-1).
 pub const MAX_AUTH_CLOCK_SKEW_SECS: i64 = 60;
 
-/// Maximum number of nonces retained in the in-memory replay cache.
-const MAX_REPLAY_CACHE_ENTRIES: usize = 100_000;
+/// Maximum number of nonces retained in the in-memory replay cache
+/// (16 shards x 16,000 entries = 256,000, so the 10,000 per-tenant cap is reachable
+/// without a single tenant starving sibling tenants in the same bucket).
+const MAX_REPLAY_CACHE_ENTRIES: usize = 256_000;
 
 /// Number of lock-sharded buckets inside `ReplayCache` (P1-1).
 const REPLAY_CACHE_SHARDS: usize = 16;
@@ -515,12 +516,27 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Verify that `account_id` belongs to the caller's authenticated `tenant_key`.
+/// Runs inside a tenant-scoped transaction (`app.tenant_key`) so fail-closed RLS
+/// works seamlessly under least-privilege `corebank_app` (SEC-09).
 pub async fn verify_account_tenant(
     pool: &PgPool,
     auth: &AuthContext,
     account_id: Uuid,
 ) -> Result<(), ApiError> {
-    let owner_tenant = tenancy::tenant_of_account(pool, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
+    let owner_tenant: Option<String> = sqlx::query_scalar(
+        "SELECT p.tenant_key FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::error::Error::from)?;
+    let Some(owner_tenant) = owner_tenant else {
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "account {account_id}"
+        ))));
+    };
     if owner_tenant != auth.tenant_key {
         // S7: return 404 instead of 403 to avoid disclosing the existence
         // of resources owned by other tenants.
@@ -531,7 +547,7 @@ pub async fn verify_account_tenant(
     Ok(())
 }
 
-/// C-2: verify tenant isolation AND (for `Role::Customer`) that
+/// C-2 / SEC-09: verify tenant isolation AND (for `Role::Customer`) that
 /// `auth.principal` is either an owner or holds an active mandate on
 /// `account_id`. Internal ops/admin/webhook roles are scoped by tenant.
 pub async fn verify_account_access(
@@ -539,7 +555,20 @@ pub async fn verify_account_access(
     auth: &AuthContext,
     account_id: Uuid,
 ) -> Result<(), ApiError> {
-    verify_account_tenant(pool, auth, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
+    let owner_tenant: Option<String> = sqlx::query_scalar(
+        "SELECT p.tenant_key FROM accounts a \
+         JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::error::Error::from)?;
+    if owner_tenant.as_deref() != Some(auth.tenant_key.as_str()) {
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "account {account_id}"
+        ))));
+    }
     if auth.role != Role::Customer {
         return Ok(());
     }
@@ -555,7 +584,7 @@ pub async fn verify_account_access(
     )
     .bind(account_id)
     .bind(&auth.principal)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
     if !has_access {

@@ -18,7 +18,8 @@ Browser SPA  ──(HTTPS + HttpOnly Cookie + X-CSRF-Token)──►  Back Offic
                                                                  │
                                            Length-prefixed HMAC-SHA256 (AUTH_HMAC_SECRET)
                                            x-principal, x-tenant-key, x-role, x-step-up,
-                                           x-auth-timestamp, x-auth-nonce, x-request-id
+                                           x-auth-timestamp, x-auth-nonce, x-auth-signature,
+                                           idempotency-key, x-request-id
                                                                  ▼
                                                       corebank-backend (/v1/**)
                                                                  │
@@ -39,20 +40,22 @@ Browser SPA  ──(HTTPS + HttpOnly Cookie + X-CSRF-Token)──►  Back Offic
 | Variable | Default | Production Requirement |
 |---|---|---|
 | `COREBANK_API_URL` | `http://127.0.0.1:3000` | Internal TLS URL to `corebank-backend` |
-| `AUTH_HMAC_SECRET` | *(empty)* | **Required.** Exact same `>= 32`-byte secret configured on `corebank-backend` |
-| `LISTEN_PORT` | `4000` | Bind behind reverse proxy / Ingress terminating TLS |
+| `AUTH_HMAC_SECRET` | *(empty)* | **Required.** Exact same `>= 32`-byte secret configured on `corebank-backend` (BFF fails closed at startup when `ALLOW_DEV_LOGIN=false`) |
+| `LISTEN_HOST` | `127.0.0.1` | Bind host (`0.0.0.0` inside containers behind Ingress/reverse proxy) |
+| `LISTEN_PORT` | `4000` | Bind port behind reverse proxy / Ingress terminating TLS |
 | `BACKOFFICE_ENV` | `LOCAL` | Set to `PROD`, `STAGING`, or `SANDBOX` (displayed in top bar badge) |
-| `ALLOW_DEV_LOGIN` | `false` | **Must be `false` in production.** Wire `/api/auth/login` & `/api/auth/step-up` to enterprise OIDC/SAML + MFA |
+| `ALLOW_DEV_LOGIN` | `false` | **Must be `false` in production.** `/api/auth/login`, `/api/auth/step-up`, and `/api/customers/*` all fail closed with `501` until OIDC/SAML + MFA + CRM API are wired |
+| `ALLOWED_TENANTS` | *(unset)* | Optional comma-separated tenant allowlist for `POST /api/auth/tenant` (cross-tenant switching fails closed when unset and `ALLOW_DEV_LOGIN=false`) |
 | `COOKIE_SECURE` | `false` | **Must be `true` in production** (requires HTTPS) |
-| `CUSTOMERS_CSV_PATH` | `backend/replay/fixtures/customers.csv` | Optional path to local customer PII CSV served by authenticated `GET /api/customers/{partyId}` (dev/replay only; wire to CRM/KYC store in production) |
+| `CUSTOMERS_CSV_PATH` | `backend/replay/fixtures/customers.csv` | Dev-only replay PII CSV served by `GET /api/customers/{partyId}` only when `ALLOW_DEV_LOGIN=true` (omits salary/rent/payday fields) |
 | `PULSAR_OUTBOX_TOPIC` | *(unset)* | Optional topic name reported on `/api/events` SSE hook |
 
 ### 2.2 Backend Requirements (`corebank-backend`)
 Ensure `corebank-backend` is running with:
-- Migrations `0001` through `0015` applied (migration `0015_backoffice_indexes.sql` adds hot-path indexes for Back Office queues).
+- Migrations `0001` through `0017` applied (`0015_backoffice_indexes.sql` adds hot-path indexes; `0016_freeze_movement_security_cols.sql` freezes `movements.key_id`/`tenant_key` and syncs `key_id` on insert; `0017_domain_spec_completeness.sql` adds `command_dead_letters` with fail-closed RLS, `tenants.require_funding_route`, `balances.debit_policy`/`negative_cause`/`negative_since`, and `interest_postings.rounding_residue`/`rounding_attributed_to`).
 - `AUTH_HMAC_SECRET` matching the BFF secret (`>= 32` bytes).
-- `LEDGER_HMAC_SECRET` set (`>= 32` bytes) for `POST /v1/accounts/{id}/integrity/verify`.
-- `INTERNAL_LISTEN_ADDR` separated from public traffic for `/healthz`, `/readyz`, and `/metrics`.
+- `LEDGER_HMAC_SECRET` (plus optional `LEDGER_HMAC_KEY_ID` and `LEDGER_HMAC_RETIRED_KEYS` JSON map) set (`>= 32` bytes) for `POST /v1/accounts/{id}/integrity/verify`.
+- `INTERNAL_LISTEN_ADDR` separated from public traffic for `/healthz`, `/readyz`, and `/metrics` (shares live `ApiMetrics` counters with public `/v1/**`).
 
 ---
 
@@ -72,16 +75,23 @@ npm start
 
 ### Automated Tests
 ```bash
-# Back Office BFF unit & HMAC contract tests
+# Back Office BFF unit, HMAC & RBAC tests (+ coverage: 78.82% lines; rbac.mjs 100%)
 npm --prefix backoffice test
+node --test --experimental-test-coverage backoffice/test/*.test.mjs
 
-# Backend Back Office API integration tests + schema parity
+# Backend Back Office API integration tests + schema parity + DOM-01..DOM-05
 cargo test --manifest-path backend/Cargo.toml \
   --test schema_source_of_truth \
   --test backoffice_phase1 \
-  --test backoffice_phase2_3
+  --test backoffice_phase2_3 \
+  --test dom_remediation
 
-# Database role separation & fail-closed RLS checks (11/11)
+# Full Rust backend coverage gate (80.45% lines workspace / 90.73% domain service/, gate >= 80%)
+DATABASE_URL="postgres://corebank:corebank_dev@localhost:5432/corebank" \
+  cargo llvm-cov --manifest-path backend/Cargo.toml \
+  --workspace --all-targets --no-fail-fast --fail-under-lines 80 --summary-only
+
+# Database role separation & fail-closed RLS checks (12/12)
 make db-security-verify
 ```
 
@@ -125,7 +135,7 @@ Latest structured metrics are saved to `backend/replay/last_report.json`. See [r
 | Role | Scope |
 |---|---|
 | `ops_agent` | Account/payment operations (maker): deposits, freezes, batch/schedule ops. **No** unfreeze, hold release, recall, AML override, audit trail, or approvals. |
-| `ops_approver` | All `ops_agent` rights plus unfreeze, hold release, payment recall, AML override, fraud settings, change-authority approval, integrity verify, audit read. |
+| `ops_approver` | All `ops_agent` rights plus unfreeze, hold release, payment recall, AML override, fraud settings, change-authority approval, dead-letter queue resolve, integrity verify, audit read. |
 | `aml_analyst` | AML screening queue/override (non-partner), fraud holds/freezes, freeze/unfreeze, release hold, fraud settings, audit read. |
 | `fraud_analyst` | Fraud holds/freezes, freeze/unfreeze, release hold, fraud settings, audit read. **No** AML override or recall. |
 | `reconciliation_analyst` | Read-only: accounts, payments, reconciliation breaks, funding positions. |
@@ -148,8 +158,8 @@ Map your IdP groups to these exact role strings in the BFF OIDC callback; never 
 3. Verify `GET /api/v1/accounts` returns `200` with no `401` signature errors.
 
 ### Rotating `LEDGER_HMAC_SECRET`
-1. Refer to `key_id` support in `0014_ledger_mac_key_id.sql` and `MacKeyRing` (`backend/src/service/integrity.rs`).
-2. Keep retired keys in `MacKeyRing` so `POST /v1/accounts/{id}/integrity/verify` continues verifying historical movements without re-signing.
+1. Provision the new `>= 32`-byte secret in Vault/KMS as `LEDGER_HMAC_SECRET`, increment `LEDGER_HMAC_KEY_ID` (e.g., `2`), and place the previous secret in `LEDGER_HMAC_RETIRED_KEYS` (e.g., `{"1":"<previous-secret>"}`).
+2. `0014`/`0016` stamp `balances.key_id` and `movements.key_id` atomically on every new movement, while `MacKeyRing` (`backend/src/service/integrity.rs`) keeps retired keys so `POST /v1/accounts/{id}/integrity/verify` continues verifying historical movements without re-signing.
 
 ### Verifying Exported Audit Logs
 Every download from `GET /api/v1/audit-trail/export` returns an `X-Content-SHA256` header and records an `audit_log_exported` row with the same SHA-256 hash. To verify an archived file:
@@ -181,3 +191,10 @@ Compare the digest against the `detail.sha256` value in `audit_log`.
 ### 7.3 Clock Skew / `401 Unauthorized` Errors from BFF
 - **Cause:** BFF and `corebank-backend` clocks drifted beyond `±60s`, or `AUTH_HMAC_SECRET` mismatches.
 - **Action:** Check NTP sync on both hosts and confirm both services load the same `AUTH_HMAC_SECRET`.
+
+### 7.4 Dead-Lettered Async Commands (`TR-24`)
+- **Cause:** A Pulsar command failed with a permanent domain refusal or exhausted `COMMAND_BUS_MAX_RETRIES` (default `5`) transient DB retries, and was persisted to `command_dead_letters` + forwarded to `{topic}-dlq`.
+- **Action:**
+  1. Inspect open items in Back Office **Audit & Governance → Dead-Letter Command Queue** (or `GET /v1/ops/dead-letters?status=open`), noting `command_type`, `error_reason`, `retry_count`, and `age_seconds`.
+  2. Acknowledge the item (`action: "acknowledge"`, assigning an `owner`) while investigating root cause (e.g., missing funding route, frozen account, or transient shard outage).
+  3. After correcting the underlying condition or confirming the rejection is final, resolve via step-up `POST /v1/ops/dead-letters/{id}/resolve` (`action: "resolve"`, with `note`), which records an immutable `command_dead_letter_resolved` entry in `audit_log`.

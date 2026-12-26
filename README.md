@@ -7,9 +7,9 @@ requirements through to enforced behaviour.**
 > **Security & Integrity First:** Every layer is built to **fail closed**, **prevent silent
 > mutation**, and **prove tamper-evidence** — exact decimal money (no floats), append-only
 > triggers blocking `UPDATE`/`DELETE`/`TRUNCATE`, per-account `HMAC-SHA256` hash chains
-> (`chain_seq` / `tip_mac`), fail-closed PostgreSQL Row-Level Security, least-privilege DB
-> roles, signed 9-role RBAC across API/BFF/UI, step-up MFA, and immutable audit trails with
-> SHA-256 export manifests.
+> (`chain_seq` / `tip_mac` / `key_id`), fail-closed PostgreSQL Row-Level Security across
+> 28 tables, 3-role DB separation, signed RBAC across API (11 roles) and Back Office
+> BFF/UI (9 roles), step-up MFA, and immutable audit trails with SHA-256 export manifests.
 
 `core-banking` is the domain core for a core banking platform serving three operating
 models: a **new bank launch**, a **core replacement** (with a transactional migration
@@ -76,20 +76,23 @@ All amounts use `rust_decimal` — no floats anywhere in the money path — with
 currency-specific exponents and display rounding. Missing FX rates, unknown products or
 currencies, invalid ownership evidence, unwired funding, and unmapped scheme statuses all
 **refuse with a plain-language reason** rather than defaulting or guessing. The domain
-error is a small closed set (`Db` / `Validation` / `NotFound` / `Refused{reason}`), and
+error is a small closed set (`Db` / `Migration` / `Validation` / `NotFound` / `Refused{reason}`), and
 every refusal carries a message a customer or operator can act on.
 
 ### Append-only ledger and defense-in-depth security
-The schema (58 tables) uses PostgreSQL triggers on 16 tables to reject edits and
+The schema (59 tables) uses PostgreSQL triggers on 16 tables to reject edits and
 `TRUNCATE` (`0009_security_hardening.sql`) on posted history, paired with
 transactional per-`(account_id, currency)` `chain_seq` counters, `balances.tip_mac`
-hash-chaining, and constant-time `HMAC-SHA256` `row_mac` signatures
-(`LEDGER_HMAC_SECRET`, migrations `0008`/`0010`) to detect field tampering, middle
-deletions, reordering, and tail deletions. PostgreSQL Row-Level Security (RLS) isolates
-17 tenant-scoped tables when `app.tenant_key` is set (`0010_ledger_prev_mac_and_rls.sql`),
-and `backend/scripts/setup_db_roles.sql` separates `corebank_migrator` from
-least-privilege `corebank_app` (automated & verified by
-`backend/scripts/bootstrap_db_security.sh`). Corrections are new linked movements, never
+hash-chaining, and constant-time `HMAC-SHA256` `row_mac` signatures with `MacKeyRing`
+key-versioning (`LEDGER_HMAC_SECRET`, `LEDGER_HMAC_KEY_ID`, `LEDGER_HMAC_RETIRED_KEYS`,
+migrations `0008`/`0010`/`0014`/`0016`) to detect field tampering, middle deletions,
+reordering, and tail deletions. Fail-closed PostgreSQL Row-Level Security (RLS) isolates
+28 tables (18 direct tenant-scoped + 9 core account/ledger + `audit_log`, migrations
+`0010`–`0013`, `0017`) whenever `app.tenant_key` is set via `db::begin_tenant_tx`, and
+`backend/scripts/setup_db_roles.sql` separates `corebank_migrator` (DDL owner),
+least-privilege `corebank_app` (fail-closed RLS runtime), and `corebank_worker`
+(`BYPASSRLS` cross-tenant background workers), automated & verified (12/12 checks) by
+`backend/scripts/bootstrap_db_security.sh`. Corrections are new linked movements, never
 updates: deposit/transfer reversals, fee waivers, and interest reversals are guarded by
 partial unique indexes and row locks so they can happen once. Fee charges are uniquely
 indexed per `(account_id, reference)`, and reimbursement claims enforce segregation of
@@ -110,7 +113,7 @@ using parallel task joins.
 Every movement write and state flip records a canonical event in the `event_outbox` table
 **inside the same ACID transaction** (`DR-22`). A publish seam (`publish_pending`) drains
 events in sequence order behind an `EventPublisher` trait, partitioned by
-`(tenant_key, account_id)` for per-account ordering. `reconciliation::detect_divergence`
+`(tenant_key, account_id)` for per-account ordering. `outbox::detect_divergence`
 checks the ledger against the stream, closing the gap between committed money and emitted
 events.
 
@@ -137,10 +140,11 @@ outboxing.
 
 | Metric | Value |
 |---|---|
-| Tests | **435** (across **84 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
+| Tests | **444** (across **87 suites**: 428 PostgreSQL integration + 16 unit, including P0–P2 hardening, P4 HTTP/worker suites, Back Office Phase 1–3 suites, R1–R13 remediation suites, and DOM-01..DOM-05 suites) + **4** Back Office BFF tests + **12/12** DB security checks (`make db-security-verify`) |
+| Code Coverage | **80.45%** Rust workspace line coverage (`14,828 / 18,432` lines; `75.04%` regions; `72.45%` functions via `cargo llvm-cov --workspace --all-targets`, gate `>= 80%`) — **90.73%** across domain `service/` (`11,316 / 12,472` lines), `66.12%` `api/` (`auth.rs` `90.91%`), `44.14%` `workers/` (`scheduler.rs` `78.19%`); Back Office BFF **78.82%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `97.92%`, `server.mjs` `64.93%`) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
-| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0015`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; RLS on 17 tenant-scoped tables |
+| Schema & Migrations | 59 tables via `sqlx::migrate!` (`backend/migrations/0001..0017`); migrations are the single source of truth (verified against `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; fail-closed RLS on 28 tables |
 
 ---
 
@@ -151,7 +155,7 @@ outboxing.
 | Language | Rust (edition 2024) |
 | Data | PostgreSQL via `sqlx` (tokio runtime); single canonical schema; UUIDv7 keys; JSONB config |
 | Async | Tokio multi-thread runtime; `axum` `/v1` HTTP API + async domain-service APIs + advisory-locked workers |
-| Core design | Customer sub-ledger: 23 service modules, `api` (`/v1`, `/metrics`, HMAC/step-up auth, RFC 9457, 30s timeout, 1 MiB limit), `workers` (Pulsar relay & scheduler) |
+| Core design | Customer sub-ledger: 24 service modules, `api` (`/v1`, `/metrics`, HMAC/step-up auth, RFC 9457, 30s timeout, 1 MiB limit), `workers` (Pulsar relay, command bus & scheduler), plus `backoffice/` Node.js BFF/SPA |
 | Errors | Closed domain error enum mapped to RFC 9457 Problem Details on HTTP; every refusal carries an actionable reason |
 | Dev environment | Docker Compose (`postgres:16` + Pulsar 3.3.6), optional `localemu` for EKS/RDS, GitHub Actions CI, Makefile |
 
@@ -169,35 +173,34 @@ Prerequisites: Rust toolchain and Docker (postgres:16 + Pulsar via `make up`). `
 
 ```bash
 make up                  # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
-make test                # cargo test against PostgreSQL (435 tests)
-make db-security-verify  # bootstrap DB roles and verify immutability + RLS controls
-make check               # cargo fmt --check + cargo clippy -- -D warnings
+make test                # cargo test against PostgreSQL (444 tests)
+make test-backoffice     # Back Office BFF & RBAC tests (4 tests)
+make db-security-verify  # bootstrap 3 DB roles and verify immutability + RLS (12/12 checks)
+make check               # cargo fmt --check + cargo clippy --all-targets -- -D warnings
 make build               # cargo build
 make run                 # start the HTTP server + periodic scheduler (+ optional outbox relay)
 make psql                # open psql into local PostgreSQL
 ```
 
-**API surface (R11):** `/v1` covers account opening, balances, audit trail,
-statements, deposits, beneficiaries (add/list), payments (submit, scheme
-status, status, return), batches, schedules, freeze/hold release, interest,
-closure, conversions, transfers, limits, fee policies, change authority,
-disputes, reimbursement, and migration (receive, stage openings/control
-totals/exceptions, dry-run, commit). All keyed commands accept the
-`Idempotency-Key` header (body field is the fallback). The remaining
-service functions (mandate/approval rails, fraud-setting administration,
-dispute investigation, dormancy scans, fee sweeps, statement search/export,
-reconciliation breaks, shadow settlements) are **Rust-API-only** by design —
-they are operator tools invoked from the worker/binary, not customer-facing
-endpoints.
-
-Set `DATABASE_URL` if you use an external PostgreSQL instance, and run
-`make migrate` (or let `main` apply `backend/migrations/` automatically at startup;
-production deployments should run migrations as a dedicated job — see `RUN_MIGRATIONS`).
+**API surface (R11 + Back Office Phases 1–3):** `/v1` covers account opening/listing/detail,
+balances, movements, holds, freezes/unfreeze, tenant & per-account audit trails (+ SHA-256
+export), ledger hash-chain verification, statements, deposits, beneficiaries (add/list),
+payments (submit, queue, recall, scheme status, status, return), batches (submit, list,
+detail), schedules (create, list, amend/skip/cancel), AML screening queue/override, fraud
+holds/freezes/settings, reconciliation breaks, funding positions, dead-letter queue
+(`ops/dead-letters`), interest, closure,
+conversions, transfers, limits, fee policies, change authority (list/submit/approve),
+disputes (list/raise), reimbursement (list/file/decide), and migration (receive, stage
+openings/control totals/exceptions, dry-run, commit). All keyed commands accept the
+`Idempotency-Key` header (body field is the fallback). Lower-level domain operations
+(mandate/approval rails, dispute investigation, dormancy scans, fee sweeps, statement
+search/export, reimbursement payout, shadow settlements) remain **Rust-API-only** operator
+primitives invoked from workers or service binaries.
 
 **Migration policy (R9):** `RUN_MIGRATIONS` defaults to `false`. Replicas never
-auto-migrate at boot; run `make migrate` (or `cargo sqlx migrate run`) as a
-dedicated, single-instance job before rolling new binaries. Local dev can set
-`RUN_MIGRATIONS=true` on a single instance.
+auto-migrate at boot; run `RUN_MIGRATIONS_ONLY=true` (dedicated K8s pre-sync job as
+`corebank_migrator`) or `make migrate` before rolling new binaries. Local dev can set
+`RUN_MIGRATIONS=true` on a single instance alongside `ALLOW_INSECURE_DEV_AUTH=true`.
 
 ---
 
@@ -206,14 +209,14 @@ dedicated, single-instance job before rolling new binaries. Local dev can set
 | Path | What it is |
 |---|---|
 | [`backend/`](./backend/) | Rust domain core (`src/`), canonical schema (`schema.sql`), synthetic replay harness (`replay/`, `examples/replay_100.rs`), and acceptance/unit tests (`tests/`) |
-| [`backoffice/`](./backoffice/) | Zero-dependency Node.js BFF + Web SPA for Account Management, Payments/Recon, AML/Fraud, Audit & Governance, and Settings |
+| [`backoffice/`](./backoffice/) | Zero-dependency Node.js BFF + Web SPA for Account Management, Payments/Recon, AML/Fraud, Audit & Governance, Migration, and Settings |
 | [`docs/replay-test-report.md`](./docs/replay-test-report.md) | 100-account synthetic replay & Back Office verification report (Functionality, Audit, EOD, Statements, Performance) |
 | [`SALES.md`](./SALES.md) | Capability overview for decision-makers, measured quality evidence, and **Appendix A**: enforced behaviour deep-dive |
 | [`CHECKPOINT.md`](./CHECKPOINT.md) | Status snapshot — what is decided, delivered, open, and next |
 | [`problem-analysis.md`](./problem-analysis.md) | Requirements baseline (v0.3): FRs, BRs, NFRs, success criteria, assumptions and risks |
 | [`technical-requirements.md`](./technical-requirements.md) | Technical requirements baseline: cloud, API-first, 99.99%, ACID + events, and their tensions |
 | [`open-questions-options.md`](./open-questions-options.md) | Options analysis with external evidence and least-regret defaults |
-| [`decisions.md`](./decisions.md) | Append-only decision record (DR-01 … DR-22): what was decided, why, and what it forces |
+| [`decisions.md`](./decisions.md) | Append-only decision record (DR-01 … DR-25): what was decided, why, and what it forces |
 | [`decisions-to-make.md`](./decisions-to-make.md) | Working checklist of outstanding decisions with sign-off rules |
 | [`user-stories.md`](./user-stories.md) | Story map: 37 stories across 10 epics |
 | [`implementation-plan.md`](./implementation-plan.md) | Part 1 alignment + Part 2 remediation plan (WS 2.1–2.6) and deliverables |
@@ -227,10 +230,10 @@ dedicated, single-instance job before rolling new binaries. Local dev can set
 
 | Component | Endpoint / Location | What's Available |
 |---|---|---|
-| **Core Banking API** (`corebank-backend`) | `http://127.0.0.1:3000` | Versioned `/v1/**` REST API (accounts, deposits, payments, transfers, FX, interest, fees, disputes, governance, migration), signed HMAC auth, 9-role RBAC, step-up MFA, RFC 9457 errors, and advisory-locked periodic scheduler |
-| **Internal Ops Listener** | `http://127.0.0.1:9090` | `/healthz`, `/readyz`, and `/metrics` (separated from public `/v1/**` traffic) |
-| **Back Office BFF & Web SPA** (`backoffice/`) | `http://127.0.0.1:4000` | Operational console for Account Management (Customer PII, Movements/Deposits, Holds, Account Audit Trail), Payments & Reconciliation, AML & Fraud, Audit & Governance, Migration, Account & Settings, and Log Out |
-| **PostgreSQL 16** (`cb-postgres`) | `localhost:5432` | Live `corebank` database (migrations `0001..0015`, append-only triggers, `HMAC-SHA256` hash chains, fail-closed tenant RLS, `HASH (account_id)` outbox partitioning) |
+| **Core Banking API** (`corebank-backend`) | `http://127.0.0.1:3000` | Versioned `/v1/**` REST API (accounts, deposits, payments, transfers, FX, interest, fees, disputes, governance, migration, back-office queues), signed HMAC auth, 11-role API RBAC, step-up MFA, RFC 9457 errors, and per-job advisory-locked periodic scheduler |
+| **Internal Ops Listener** *(opt-in via `INTERNAL_LISTEN_ADDR`)* | `http://127.0.0.1:9090` | `/healthz`, `/readyz`, and `/metrics` sharing live `ApiMetrics` counters with the public API (separated from public `/v1/**` traffic when configured) |
+| **Back Office BFF & Web SPA** (`backoffice/`) | `http://127.0.0.1:4000` | Fail-closed 9-role operational console for Account Management, Payments & Reconciliation, AML & Fraud, Audit & Governance, Migration, Account & Settings, and Log Out |
+| **PostgreSQL 16** (`cb-postgres`) | `localhost:5432` | Live `corebank` database (migrations `0001..0017`, append-only & `TRUNCATE` triggers, `HMAC-SHA256` hash chains with `key_id` rotation, fail-closed tenant RLS across 28 tables, `HASH (account_id)` outbox partitioning) |
 | **Apache Pulsar 3.3.6** (`cb-pulsar`) | `localhost:6650` (broker) / `8080` (admin) | Optional per-shard command bus and outbox relay (`ENABLE_COMMAND_BUS` / `ENABLE_OUTBOX_RELAY`) |
 | **Synthetic Replay Harness** | `backend/replay/` · `backend/examples/replay_100.rs` | Deterministic 100-account / 1,556-transaction dataset and runner for Functionality, Audit/Integrity, EOD, Statements, and Performance — see [Replay Test Report](docs/replay-test-report.md) |
 

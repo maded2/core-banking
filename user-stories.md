@@ -153,7 +153,7 @@ Scheme operators, connectivity vendors and partner banks appear as counterpartie
 **Acceptance criteria**
 - The conversion screen/disclosure shows rate, timestamp, spread, rounding and both resulting amounts before commitment (FR-205).
 - What happens when the quote is no longer valid at execution is defined and disclosed (FR-207).
-- Rounding is applied once per balance at month-end capitalisation to the currency's minor unit, including zero-decimal JPY (FR-206, DR-16).
+- Conversion amounts are computed in exact decimal arithmetic and rounded at quote time to the target currency's minor unit, including zero-decimal JPY (FR-206).
 - A refused conversion distinguishes "not convertible" from "insufficient funds" (FR-217).
 - **Negotiable:** the rate policy itself (reference+spread vs market+variable vs provider) is Q-09 — the story's *disclosure* requirements hold regardless.
 

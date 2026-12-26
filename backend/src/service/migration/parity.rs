@@ -108,6 +108,16 @@ pub async fn set_reconciliation_tolerance(
     amount: Decimal,
     actor: &str,
 ) -> Result<()> {
+    set_reconciliation_tolerance_in_tenant(pool, "platform", kind, amount, actor).await
+}
+
+pub async fn set_reconciliation_tolerance_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    kind: &str,
+    amount: Decimal,
+    actor: &str,
+) -> Result<()> {
     if !matches!(kind, "balance" | "accrual" | "fee") {
         return Err(Error::validation(
             "tolerances exist for 'balance', 'accrual' and 'fee' (FR-1107)",
@@ -116,26 +126,35 @@ pub async fn set_reconciliation_tolerance(
     if amount < Decimal::ZERO {
         return Err(Error::validation("a tolerance is not negative (FR-1107)"));
     }
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
+    crate::service::tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
         "INSERT INTO migration_tolerance_settings (tenant_key, kind, amount, updated_at, actor) \
-         VALUES ('platform', $1, $2, now(), $3) \
+         VALUES ($1, $2, $3, now(), $4) \
          ON CONFLICT (tenant_key, kind) DO UPDATE \
-         SET amount = $2, updated_at = now(), actor = $3",
+         SET amount = $3, updated_at = now(), actor = $4",
     )
+    .bind(tenant_key)
     .bind(kind)
     .bind(amount)
     .bind(actor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    super::audit(
-        pool,
-        actor,
-        "migration_tolerance_set",
-        "migration_tolerance",
-        kind,
-        serde_json::json!({ "kind": kind, "amount": amount.to_string() }),
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, tenant_key) \
+         VALUES ($1, 'migration_tolerance_set', 'migration_tolerance', $2, $3, $4)",
     )
+    .bind(actor)
+    .bind(kind)
+    .bind(serde_json::json!({
+        "tenant_key": tenant_key,
+        "kind": kind,
+        "amount": amount.to_string(),
+    }))
+    .bind(tenant_key)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

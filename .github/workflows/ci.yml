@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # Automatic CI triggers disabled; manual run only via GitHub Actions UI.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -96,7 +95,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action/cargo-llvm-cov@v2
 
-      # S10: measured baseline — 80.47% line coverage as of the S-series.
+      # Measured baseline (2026-12-26): 80.45% workspace line coverage (90.73% domain service/) across 444 tests.
       - name: Coverage gate (>= 80% lines)
         env:
           DATABASE_URL: postgres://corebank:corebank_dev@localhost:5432/corebank

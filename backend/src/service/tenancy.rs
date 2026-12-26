@@ -64,6 +64,51 @@ where
     }
 }
 
+/// DOM-01 (FR-422 / DR-18): configure whether a tenant fails closed when a
+/// currency lacks an explicit `funding_positions` row.
+pub async fn set_require_funding_route(
+    pool: &PgPool,
+    tenant_key: &str,
+    required: bool,
+    actor: &str,
+) -> Result<()> {
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
+    require_active_tenant(&mut *tx, tenant_key).await?;
+    sqlx::query("UPDATE tenants SET require_funding_route = $2 WHERE tenant_key = $1")
+        .bind(tenant_key)
+        .bind(required)
+        .execute(&mut *tx)
+        .await?;
+    crate::service::audit::record(
+        &mut *tx,
+        actor,
+        "tenant_funding_route_policy_set",
+        "tenant",
+        tenant_key,
+        None,
+        Some(tenant_key),
+        serde_json::json!({ "require_funding_route": required }),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// DOM-01 (FR-422 / DR-18): check whether `tenant_key` requires an explicit
+/// `funding_positions` row for every outbound payment currency.
+pub async fn require_funding_route<'e, E>(exec: E, tenant_key: &str) -> Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let val: Option<bool> =
+        sqlx::query_scalar("SELECT require_funding_route FROM tenants WHERE tenant_key = $1")
+            .bind(tenant_key)
+            .fetch_optional(exec)
+            .await?;
+    Ok(val.unwrap_or(false))
+}
+
 /// FR-1008: resolve an account's tenant and verify that it is active.
 pub async fn require_active_account_tenant<'e, E>(exec: E, account_id: Uuid) -> Result<String>
 where

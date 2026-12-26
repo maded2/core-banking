@@ -48,20 +48,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         return Err(msg.into());
     }
-    // H-1 / H-3: fail closed — require a strong LEDGER_HMAC_SECRET (>= 32 bytes)
-    // unless ALLOW_INSECURE_DEV_AUTH=true, then cache it once for runtime use.
-    if let Err(msg) = corebank_backend::service::integrity::require_ledger_signing_key_or_dev() {
-        return Err(msg.into());
-    }
-    corebank_backend::service::integrity::init_signing_key(
-        corebank_backend::service::integrity::signing_key_from_env(),
-    );
+    // H-1 / H-3 / OPS-02: fail closed — require a strong LEDGER_HMAC_SECRET
+    // (>= 32 bytes) + optional rotated key ring unless ALLOW_INSECURE_DEV_AUTH=true.
+    let ledger_keyring = match corebank_backend::service::integrity::keyring_from_env() {
+        Ok(ring) => ring,
+        Err(msg) => return Err(msg.into()),
+    };
+    corebank_backend::service::integrity::init_signing_keyring(ledger_keyring);
 
     let db_cfg = DatabaseConfig::from_env()?;
-    let shards = ShardRouter::from_env(&database_url, db_cfg).await?;
+    let shards = ShardRouter::from_env(&database_url, db_cfg.clone()).await?;
+
+    // GATE-06: dedicated one-shot migration mode (`RUN_MIGRATIONS_ONLY=true`)
+    // for Kubernetes pre-sync Jobs running as `corebank_migrator`.
+    let run_migrations_only = env::var("RUN_MIGRATIONS_ONLY")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    if run_migrations_only {
+        tracing::info!(
+            database = %db::redact_url(&database_url),
+            shards = shards.shard_count(),
+            "applying sqlx migrations across all shards and exiting"
+        );
+        shards.apply_schema_all().await?;
+        return Ok(());
+    }
     if db::run_migrations_enabled() {
         shards.apply_schema_all().await?;
     }
+
+    // SEC-10: optional dedicated worker pool (`WORKER_DATABASE_URL`, connecting
+    // as `corebank_worker` with BYPASSRLS) for cross-tenant scheduler/outbox jobs
+    // while the public HTTP API stays strictly on `corebank_app` (fail-closed RLS).
+    let worker_shards = match env::var("WORKER_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(worker_url) => {
+            tracing::info!(
+                worker_database = %db::redact_url(&worker_url),
+                "using dedicated worker DB pool for cross-tenant background workers"
+            );
+            ShardRouter::from_env(&worker_url, db_cfg).await?
+        }
+        None => shards.clone(),
+    };
 
     tracing::info!(
         database = %db::redact_url(&database_url),
@@ -99,14 +129,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cmd_subscription = env::var("PULSAR_COMMAND_SUBSCRIPTION")
         .unwrap_or_else(|_| "corebank-shard-worker".to_string());
 
+    let enable_scheduler = env::var("ENABLE_SCHEDULER")
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+
     let mut worker_handles = Vec::new();
-    for (shard_id, shard_pool) in shards.all_shards() {
-        tracing::info!(shard = shard_id, "spawning per-shard periodic workers");
-        worker_handles.push(tokio::spawn(scheduler::run_scheduler_loop(
-            shard_pool.clone(),
-            Duration::from_secs(60),
-            shutdown_rx.clone(),
-        )));
+    for (shard_id, shard_pool) in worker_shards.all_shards() {
+        if enable_scheduler {
+            tracing::info!(shard = shard_id, "spawning per-shard periodic workers");
+            worker_handles.push(tokio::spawn(scheduler::run_scheduler_loop(
+                shard_pool.clone(),
+                Duration::from_secs(60),
+                shutdown_rx.clone(),
+            )));
+        }
 
         if enable_relay {
             let publisher = PulsarEventPublisher::from_admin_url(
@@ -137,16 +173,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // M-4 / L-2: optional dedicated internal listener for /healthz, /readyz, /metrics.
-    let mut has_internal_listener = false;
-    if let Ok(internal_addr_str) = env::var("INTERNAL_LISTEN_ADDR")
+    let listener = tokio::net::TcpListener::bind(listen_addr).await?;
+    // S12: reuse the secret already read for the guard — no second env read.
+    let api_cfg = api::ApiConfig {
+        auth_hmac_secret: auth_secret,
+    };
+    let cmd_publisher: Option<
+        Arc<dyn corebank_backend::workers::command_bus::AsyncCommandPublisher>,
+    > = if enable_command_bus {
+        Some(Arc::new(PulsarCommandPublisher::from_admin_url(
+            &pulsar_admin,
+            command_bus_secret.clone(),
+            pulsar_jwt_token,
+        )))
+    } else {
+        None
+    };
+
+    // M-4 / L-2 / OPS-01: optional dedicated internal listener for /healthz,
+    // /readyz, /metrics sharing the exact same ApiMetrics instance as public /v1/**.
+    let app = if let Ok(internal_addr_str) = env::var("INTERNAL_LISTEN_ADDR")
         && !internal_addr_str.trim().is_empty()
     {
         let internal_addr: SocketAddr = internal_addr_str.trim().parse()?;
         let internal_listener = tokio::net::TcpListener::bind(internal_addr).await?;
-        let internal_app = api::internal_router(shards.clone());
+        let (public_app, internal_app) =
+            api::split_routers_with_shards(shards, api_cfg, cmd_publisher, cmd_topic_prefix);
         let mut internal_shutdown = shutdown_rx.clone();
-        has_internal_listener = true;
         tracing::info!(listen = %internal_addr, "starting internal ops listener");
         worker_handles.push(tokio::spawn(async move {
             let _ = axum::serve(internal_listener, internal_app)
@@ -155,26 +208,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await;
         }));
-    }
-
-    let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    // S12: reuse the secret already read for the guard — no second env read.
-    let api_cfg = api::ApiConfig {
-        auth_hmac_secret: auth_secret,
-    };
-    let app = if enable_command_bus {
-        let cmd_publisher = Arc::new(PulsarCommandPublisher::from_admin_url(
-            &pulsar_admin,
-            command_bus_secret.clone(),
-            pulsar_jwt_token,
-        ));
-        if has_internal_listener {
-            api::public_router_with_shards(shards, api_cfg, Some(cmd_publisher), cmd_topic_prefix)
-        } else {
-            api::router_with_shards_and_commands(shards, api_cfg, cmd_publisher, cmd_topic_prefix)
-        }
-    } else if has_internal_listener {
-        api::public_router_with_shards(shards, api_cfg, None, cmd_topic_prefix)
+        public_app
+    } else if let Some(bus) = cmd_publisher {
+        api::router_with_shards_and_commands(shards, api_cfg, bus, cmd_topic_prefix)
     } else {
         api::router_with_shards(shards, api_cfg)
     };

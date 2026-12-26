@@ -92,12 +92,27 @@ async fn detects_field_tampering_middle_deletion_and_tail_deletion() {
     db.fund_cleared(a, Currency::Usd, "20.00").await;
     db.fund_cleared(a, Currency::Usd, "30.00").await;
 
-    // Trigger rejects direct modification of chain_seq or row_mac.
+    // Trigger rejects direct modification of chain_seq, row_mac, key_id, or tenant_key (0016).
     let trig_err = sqlx::query("UPDATE movements SET chain_seq = 99 WHERE account_id = $1")
         .bind(a)
         .execute(&db.pool)
         .await;
     assert!(trig_err.is_err());
+
+    let key_id_err =
+        sqlx::query("UPDATE movements SET key_id = 99, reason = 'tamper' WHERE account_id = $1")
+            .bind(a)
+            .execute(&db.pool)
+            .await;
+    assert!(key_id_err.is_err(), "0016 must freeze movements.key_id");
+
+    let tenant_err = sqlx::query(
+        "UPDATE movements SET tenant_key = 'other', reason = 'tamper' WHERE account_id = $1",
+    )
+    .bind(a)
+    .execute(&db.pool)
+    .await;
+    assert!(tenant_err.is_err(), "0016 must freeze movements.tenant_key");
 
     let key = signing_key_from_env();
 

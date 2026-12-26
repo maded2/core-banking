@@ -16,7 +16,7 @@
 > actions. Convenience never bypasses cryptographic verification, tenant isolation, or auditability.
 
 1. **Operational Control Without Direct DB Access:** All staff workflows execute through the authenticated `/v1/**` API via a Back Office Backend-for-Frontend (BFF) that handles SSO/OIDC, MFA, session management, and HMAC-SHA256 request signing (`AUTH_HMAC_SECRET`).
-2. **Defense in Depth & Fail-Closed Isolation:** Every operator action is scoped to a `tenant_key` (enforced by RBAC, `verify_account_tenant`, and PostgreSQL fail-closed RLS across 27 tables).
+2. **Defense in Depth & Fail-Closed Isolation:** Every operator action is scoped to a `tenant_key` (enforced by RBAC, `verify_account_tenant`, and PostgreSQL fail-closed RLS across 28 tables).
 3. **Maker-Checker & Segregation of Duties (SoD):** High-risk mutations (fraud hold releases, screening overrides, limit/fee policy changes, account closures with residuals, reimbursement decisions, and tenant change requests) require step-up MFA (`x-step-up: verified`) and/or dual control (`ops_agent` initiates, `ops_approver` approves; `initiator != approver`).
 4. **Immutable & Tamper-Evident Auditability:** Every read of sensitive PII/AML data (where required) and every write/override produces an append-only `audit_log` entry carrying `actor`, `action`, `entity_type`, `entity_id`, `tenant_key`, `account_id`, `detail`, and `reason`.
 5. **Async Command Awareness:** Endpoints may return either `200/201` (synchronous mode) or `202 Accepted` with `command_id` (when `ENABLE_COMMAND_BUS=true`). The UI must support optimistic pending states and completion polling / event updates.
@@ -50,7 +50,7 @@ Aligned with all 9 Back Office roles implemented in `backend/src/api/auth.rs` an
 | Role | Function | Key Access |
 |---|---|---|
 | `ops_agent` | Operations Agent (Maker) | Accounts, Payments, Freeze, Batches, Schedules (no unfreeze, hold release, recall, AML override, audit, or approvals) |
-| `ops_approver` | Operations Approver (Checker) | All `ops_agent` + Unfreeze, Release Hold, Payment Recall, AML Override, Fraud Settings, Change Approval, Integrity Verify, Audit Read |
+| `ops_approver` | Operations Approver (Checker) | All `ops_agent` + Unfreeze, Release Hold, Payment Recall, AML Override, Fraud Settings, Change Approval, Dead-Letter Resolve, Integrity Verify, Audit Read |
 | `aml_analyst` | AML & Sanctions Analyst | Accounts/Payments/Audit Read, Freeze/Unfreeze, Release Hold, AML Override (non-partner), Fraud Settings |
 | `fraud_analyst` | Fraud Operations Analyst | Accounts/Payments/Audit Read, Freeze/Unfreeze, Release Hold, Fraud Settings (no AML override or recall) |
 | `reconciliation_analyst` | Reconciliation & Treasury Analyst | Read-only: Accounts, Payments, Reconciliation Breaks, Funding Positions |
@@ -105,7 +105,7 @@ Aligned with all 9 Back Office roles implemented in `backend/src/api/auth.rs` an
 - `POST /v1/accounts/{id}/conversions/quote`
 - `POST /v1/conversions/execute`
 - `POST /v1/accounts/{id}/freeze`
-- `POST /v1/accounts/{id}/holds/{movement_id}/release`
+- `POST /v1/accounts/{id}/holds/{hold_id}/release`
 - `POST /v1/accounts/{id}/interest/accrue`
 - `POST /v1/accounts/{id}/interest/capitalise`
 - `POST /v1/disputes`
@@ -118,14 +118,14 @@ Aligned with all 9 Back Office roles implemented in `backend/src/api/auth.rs` an
 
 #### Screens & Workflows
 1. **Payments Operations Queue**
-   - Filterable list by `status` (`pending`, `completed`, `failed`, `returned`), `currency`, date range, `instant_requested`, overdue (`expected_by < now()`), and held-for-review.
+   - Filterable list by `status` (`pending`, `completed`, `failed`), `currency`, date range, `instant_requested`, overdue (`expected_by < now()`), and held-for-review.
    - Summary KPI cards: Pending count/value, Aged/Overdue Pending, Held Payments, Failed Today, Returned Today.
 2. **Payment Detail & Lifecycle Timeline**
    - Header: Payment ID, source account, beneficiary, amount, currency, fee breakdown, FX details (if any), reservation movement ID, `expected_by`, current status.
    - Timeline assembled from `payment_events`, linked `hold_details`, `screening_decisions`, and ledger `movements`.
    - Operator actions (role-gated):
      - **Submit Outbound Payment** (for ops-assisted payments, `accept_post_funding` flag, idempotency key).
-     - **Record Scheme Status** (manual recovery/backfill when webhook delayed; gated to `ops_approver`/`scheme_webhook`).
+     - **Record Scheme Status** (manual recovery/backfill when webhook delayed; gated to `scheme_webhook`/`platform_admin`).
      - **Record Inbound Return** (with return reason and reference).
      - **Request Payment Recall** (calls `payments::request_recall`; requires reason and approval).
 3. **Beneficiaries Management**
@@ -134,7 +134,7 @@ Aligned with all 9 Back Office roles implemented in `backend/src/api/auth.rs` an
    - Upload CSV / JSON (enforced `MAX_BATCH_ITEMS = 100` per batch); preview & validate items before submission.
    - Batch detail view showing item-level status, total amount, failed items, and resume action for interrupted batches.
 5. **Recurring Payment Schedules**
-   - View schedules (`cadence`, `next_run_date`, `status`), run history (`schedule_runs`), and actions to **Create**, **Amend**, **Skip Next Occurrence**, or **Cancel** a schedule.
+   - View schedules (`frequency`, `next_run_date`, `status`), run history (`schedule_runs`), and actions to **Create**, **Amend**, **Skip Next Occurrence**, or **Cancel** a schedule.
 6. **Operational Reconciliation Dashboard**
    - Powered by `service::reconciliation::reconcile(pool, as_of)` (read-only break detection):
      - `reservation_not_captured`: Completed on scheme side, reservation still held on ledger.
@@ -162,8 +162,8 @@ Builds directly on existing `screening_decisions`, `screening_overrides`, `hold_
 
 #### Screens & Workflows
 1. **Screening Alerts & Case Queue**
-   - Unified queue of `screening_decisions` (`decision`: `hit` / `block` / `clear`) grouped by `origin`:
-     - **`internal` / `scheme` blocks:** Clearable by authorized staff with mandatory documented `reason` (appends immutable `screening_overrides` + `audit_log`).
+   - Unified queue of `screening_decisions` (`decision`: `block` / `allow`) grouped by `origin`:
+     - **`ours` / `scheme` blocks:** Clearable by authorized staff (`aml_analyst`, `ops_approver`, `compliance_officer`, `platform_admin`) with mandatory documented `reason` (appends immutable `screening_overrides` + `audit_log`).
      - **`funding_partner` blocks:** **Hard stop** — UI clearly marks as *Non-Overridable* and disables override controls (enforced server-side per FR-418 / DR-17).
    - Case detail shows: matched entity/beneficiary/account, origin, decision timestamp, linked payment(s), prior decisions, and override history.
 2. **Fraud Holds Queue**
@@ -188,7 +188,7 @@ Builds directly on existing `screening_decisions`, `screening_overrides`, `hold_
 
 #### Existing Backend Endpoints Used
 - `POST /v1/accounts/{id}/freeze`
-- `POST /v1/accounts/{id}/holds/{movement_id}/release`
+- `POST /v1/accounts/{id}/holds/{hold_id}/release`
 - `POST /v1/limits`
 - `POST /v1/change-authority/requests`
 - `POST /v1/change-authority/requests/{id}/approve`
@@ -250,6 +250,7 @@ All read/queue, AML override, governance, audit export, integrity verification, 
 | **Audit** | `GET /v1/audit-trail/export` | Streaming CSV/JSON export with SHA-256 manifest + audit-log of export |
 | **Audit** | `POST /v1/accounts/{id}/integrity/verify` | Expose `integrity::verify_account_chain_with_keyring` |
 | **Governance** | `GET /v1/change-authority/requests` | List pending/decided maker-checker requests |
+| **Operations (DLQ)** | `GET /v1/ops/dead-letters` & `POST /v1/ops/dead-letters/{id}/resolve` | Inspect tenant-scoped dead-lettered commands (`age_seconds`, retries, owner) and acknowledge/resolve (`x-step-up`, `TR-24`) |
 | **Disputes** | `GET /v1/disputes` & `GET /v1/reimbursement/claims` | Queue views for support/ops staff |
 
 ---
@@ -292,7 +293,8 @@ All read/queue, AML override, governance, audit export, integrity verification, 
 
 - **Dedicated Detail Pages & Browser History:** All entity detail views (`Account`, `Movement / Deposit`, `Payment`, `Hold`, `Audit Event`, and `Account & Settings`) render as standalone SPA pages with a top **← Back** button, clickable breadcrumb path bar, URL-hash deep-linking (`#<tab>/<type>/<id>`), and full browser Back/Forward support (`history.pushState` / `popstate`).
 - **Cross-Linking:** Account IDs, Identifiers, Transaction/Movement IDs, Payment IDs, and Audit `entity_type:entity_id` references are clickable hyperlinks across all queues and detail pages.
-- **Formatting Standards:** Dates and times render via `Intl.DateTimeFormat("en-GB")` with raw ISO strings preserved on hover (`title`). Monetary amounts render right-aligned (`2` dp, `0` dp for `JPY`) with **Currency** in a dedicated column.
+- **Formatting Standards:** Dates and times render in **UTC** via `Intl.DateTimeFormat("en-GB", { timeZone: "UTC" })` with raw ISO strings preserved on hover (`title`). Monetary amounts render via exact decimal string formatting (never `Number`/`parseFloat`), right-aligned (`2` dp, `0` dp for `JPY`) with **Currency** in a dedicated column.
+- **Operational Queues & Controls (`DOM-11`):** Filter bars + cursor-paginated **Load More** controls on Accounts (`status`, `identifier`), Payments (`status`, `overdue_only`, `held_only` + **Overdue** badge), and Audit Trail (`action`, `actor`); step-up **Release Hold** buttons across Account Detail, Hold Detail, and AML Holds Queue; full **Active Freezes Register** table with step-up Unfreeze; and **Dead-Letter Command Queue (`TR-24`)** in Audit & Governance with step-up Acknowledge/Resolve controls.
 - **Account Detail Enrichment:** Includes an authenticated BFF Customer PII lookup (`GET /api/customers/{partyId}`, backed by `backend/replay/fixtures/customers.csv` in dev/replay environments or `CUSTOMERS_CSV_PATH` override) and an account-scoped **Account Audit Trail** (`GET /v1/audit-trail?account_id=<id>`).
 - **Operator Controls:** Top bar exposes the signed-in account (`<principal> (<role>)`), **Settings** page (operator summary, tenant switch, step-up MFA, role permissions table), and **Log Out**.
 - **Synthetic Replay Harness:** `backend/replay/generate_dataset.py` produces deterministic 100-account CSV fixtures (`customers.csv`, `accounts.csv`, `merchants.csv`, `transactions.csv`, `manifest.json`), and `backend/examples/replay_100.rs` replays and verifies Functionality, Audit/Integrity, End of Day, Statements, and Performance against real PostgreSQL (`--target-schema public` supported for live inspection). Full results are documented in [replay-test-report.md](replay-test-report.md).

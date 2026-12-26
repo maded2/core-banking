@@ -53,26 +53,129 @@ pub fn require_ledger_signing_key_or_dev() -> std::result::Result<(), String> {
     }
 }
 
-/// Cached signing key initialized once at startup by `init_signing_key` (H-3).
-static CACHED_SIGNING_KEY: OnceLock<Vec<u8>> = OnceLock::new();
+/// Cached signing key ring initialized once at startup by `init_signing_keyring` (H-3 / OPS-02).
+static CACHED_KEYRING: OnceLock<MacKeyRing> = OnceLock::new();
 
-/// H-3: cache the validated `LEDGER_HMAC_SECRET` once at startup so hot-path
-/// movement inserts never re-read environment variables.
+/// H-3: cache the validated `LEDGER_HMAC_SECRET` once at startup (single key_id = 1).
 pub fn init_signing_key(key: Vec<u8>) {
-    let _ = CACHED_SIGNING_KEY.set(key);
+    init_signing_keyring(MacKeyRing::single(1, key));
 }
 
-/// Resolve the ledger signing key from the startup cache, or from
-/// `LEDGER_HMAC_SECRET` (dev fallback) when invoked directly in tests.
-pub fn signing_key_from_env() -> Vec<u8> {
-    if let Some(key) = CACHED_SIGNING_KEY.get() {
-        return key.clone();
-    }
-    env::var("LEDGER_HMAC_SECRET")
+/// OPS-02: cache the full [`MacKeyRing`] (active key + retired keys) once at startup
+/// so hot-path inserts and verification never re-read environment variables.
+pub fn init_signing_keyring(keyring: MacKeyRing) {
+    let _ = CACHED_KEYRING.set(keyring);
+}
+
+/// Parse `LEDGER_HMAC_SECRET`, optional `LEDGER_HMAC_KEY_ID` (default `1`), and
+/// optional `LEDGER_HMAC_RETIRED_KEYS` (JSON object `{"1": "old-secret", ...}`)
+/// into a validated [`MacKeyRing`].
+pub fn keyring_from_env() -> std::result::Result<MacKeyRing, String> {
+    let allow_insecure_dev = crate::db::allow_insecure_dev_auth();
+    let active_key_id: i16 = match env::var("LEDGER_HMAC_KEY_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw) => {
+            let parsed: i16 = raw.trim().parse().map_err(|_| {
+                format!("LEDGER_HMAC_KEY_ID must be a positive integer, got '{raw}'")
+            })?;
+            if parsed < 1 {
+                return Err(format!("LEDGER_HMAC_KEY_ID must be >= 1, got {parsed}"));
+            }
+            parsed
+        }
+        None => 1,
+    };
+    let active_key = match env::var("LEDGER_HMAC_SECRET")
         .ok()
         .filter(|s| !s.is_empty())
-        .map(|s| s.into_bytes())
-        .unwrap_or_else(|| DEFAULT_DEV_HMAC_KEY.to_vec())
+    {
+        Some(secret) => {
+            if !allow_insecure_dev && secret.len() < MIN_LEDGER_HMAC_SECRET_LEN {
+                return Err(format!(
+                    "LEDGER_HMAC_SECRET is too short ({} bytes); minimum required is {MIN_LEDGER_HMAC_SECRET_LEN} bytes",
+                    secret.len()
+                ));
+            }
+            secret.into_bytes()
+        }
+        None if allow_insecure_dev => DEFAULT_DEV_HMAC_KEY.to_vec(),
+        None => {
+            return Err(format!(
+                "refusing to start without LEDGER_HMAC_SECRET (minimum {MIN_LEDGER_HMAC_SECRET_LEN} bytes): \
+                 set LEDGER_HMAC_SECRET, or set ALLOW_INSECURE_DEV_AUTH=true for local development only."
+            ));
+        }
+    };
+    let mut ring = MacKeyRing::single(active_key_id, active_key);
+    if let Some(raw) = env::var("LEDGER_HMAC_RETIRED_KEYS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let retired = parse_retired_keys_json(&raw, allow_insecure_dev)?;
+        for (kid, key) in retired {
+            if kid != active_key_id {
+                ring.add_retired_key(kid, key);
+            }
+        }
+    }
+    Ok(ring)
+}
+
+fn parse_retired_keys_json(
+    raw: &str,
+    allow_insecure_dev: bool,
+) -> std::result::Result<Vec<(i16, Vec<u8>)>, String> {
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_str(raw)
+        .map_err(|e| format!("invalid LEDGER_HMAC_RETIRED_KEYS JSON: {e}"))?;
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let kid: i16 = k
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid key_id '{k}' in LEDGER_HMAC_RETIRED_KEYS"))?;
+        if kid < 1 {
+            return Err(format!(
+                "LEDGER_HMAC_RETIRED_KEYS key_id must be >= 1, got {kid}"
+            ));
+        }
+        if !allow_insecure_dev && v.len() < MIN_LEDGER_HMAC_SECRET_LEN {
+            return Err(format!(
+                "retired key_id {kid} in LEDGER_HMAC_RETIRED_KEYS is too short ({} bytes); minimum is {MIN_LEDGER_HMAC_SECRET_LEN}",
+                v.len()
+            ));
+        }
+        if v.is_empty() {
+            return Err(format!(
+                "retired key_id {kid} in LEDGER_HMAC_RETIRED_KEYS must not be empty"
+            ));
+        }
+        out.push((kid, v.into_bytes()));
+    }
+    Ok(out)
+}
+
+/// Resolve the active [`MacKeyRing`] from the startup cache, or from environment
+/// variables (with dev fallback) when invoked directly in tests.
+pub fn active_keyring() -> MacKeyRing {
+    if let Some(ring) = CACHED_KEYRING.get() {
+        return ring.clone();
+    }
+    keyring_from_env().unwrap_or_else(|_| {
+        let key = env::var("LEDGER_HMAC_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.into_bytes())
+            .unwrap_or_else(|| DEFAULT_DEV_HMAC_KEY.to_vec());
+        MacKeyRing::single(1, key)
+    })
+}
+
+/// Resolve the active ledger signing key from the startup cache, or from
+/// `LEDGER_HMAC_SECRET` (dev fallback) when invoked directly in tests.
+pub fn signing_key_from_env() -> Vec<u8> {
+    active_keyring().active_key().to_vec()
 }
 
 /// H-3: key ring supporting zero-downtime `LEDGER_HMAC_SECRET` rotation.
@@ -202,9 +305,9 @@ pub async fn allocate_and_sign(
     .ok_or_else(|| Error::NotFound(format!("balance ({account_id}, {currency})")))?;
 
     let chain_seq = prev_seq + 1;
-    let key = signing_key_from_env();
+    let keyring = active_keyring();
     let row_mac = compute_movement_mac(
-        &key,
+        keyring.active_key(),
         &MovementMacInput {
             prev_mac: prev_mac.as_deref(),
             id,
@@ -219,13 +322,14 @@ pub async fn allocate_and_sign(
     );
 
     sqlx::query(
-        "UPDATE balances SET last_seq = $3, tip_mac = $4 \
+        "UPDATE balances SET last_seq = $3, tip_mac = $4, key_id = $5 \
          WHERE account_id = $1 AND currency = $2",
     )
     .bind(account_id)
     .bind(currency)
     .bind(chain_seq)
     .bind(&row_mac)
+    .bind(keyring.active_key_id)
     .execute(&mut *tx)
     .await?;
 
@@ -261,6 +365,7 @@ pub struct ChainVerificationReport {
     pub currency: String,
     pub verified_rows: usize,
     pub last_seq: i64,
+    pub key_id: i16,
     pub violations: Vec<TamperViolation>,
 }
 
@@ -284,12 +389,24 @@ pub async fn verify_account_chain_with_keyring(
     currency: &str,
     keyring: &MacKeyRing,
 ) -> Result<ChainVerificationReport> {
-    let (last_seq, tip_mac): (i64, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT last_seq, tip_mac FROM balances WHERE account_id = $1 AND currency = $2",
+    let mut conn = pool.acquire().await?;
+    verify_account_chain_with_keyring_conn(&mut conn, account_id, currency, keyring).await
+}
+
+/// SEC-09: verify `(account_id, currency)` on an existing connection/transaction
+/// (such as a tenant-scoped `begin_tenant_tx` under fail-closed RLS).
+pub async fn verify_account_chain_with_keyring_conn(
+    conn: &mut sqlx::PgConnection,
+    account_id: Uuid,
+    currency: &str,
+    keyring: &MacKeyRing,
+) -> Result<ChainVerificationReport> {
+    let (last_seq, tip_mac, balance_key_id): (i64, Option<Vec<u8>>, i16) = sqlx::query_as(
+        "SELECT last_seq, tip_mac, key_id FROM balances WHERE account_id = $1 AND currency = $2",
     )
     .bind(account_id)
     .bind(currency)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| Error::NotFound(format!("balance ({account_id}, {currency})")))?;
 
@@ -301,7 +418,7 @@ pub async fn verify_account_chain_with_keyring(
     )
     .bind(account_id)
     .bind(currency)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     let mut violations = Vec::new();
@@ -397,6 +514,7 @@ pub async fn verify_account_chain_with_keyring(
         currency: currency.to_string(),
         verified_rows: rows.len(),
         last_seq,
+        key_id: balance_key_id,
         violations,
     })
 }
@@ -466,5 +584,22 @@ mod tests {
             Some(b"old-key-0123456789abcdef01234567".as_slice())
         );
         assert_eq!(ring.get(99), None);
+    }
+
+    #[test]
+    fn parse_retired_keys_json_validates_lengths_and_ids() {
+        let parsed = parse_retired_keys_json(
+            r#"{"1":"0123456789abcdef0123456789abcdef","2":"fedcba9876543210fedcba9876543210"}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, 1);
+        assert_eq!(parsed[1].0, 2);
+
+        assert!(parse_retired_keys_json(r#"{"1":"short"}"#, false).is_err());
+        assert!(
+            parse_retired_keys_json(r#"{"0":"0123456789abcdef0123456789abcdef"}"#, false).is_err()
+        );
     }
 }

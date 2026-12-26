@@ -1,4 +1,4 @@
-.PHONY: up down ps logs psql build run test fmt clippy check migrate db-security-verify emu-start emu-stop
+.PHONY: up down ps logs psql build run test test-backoffice fmt clippy check migrate db-security-verify emu-start emu-stop
 
 COMPOSE := docker compose -f dev/docker-compose.yml --env-file dev/.env
 
@@ -48,3 +48,6 @@ db-security-verify: ## bootstrap DB roles and verify immutability + RLS in cb-po
 
 test:
 	cargo test --manifest-path backend/Cargo.toml
+
+test-backoffice: ## run Back Office BFF unit & RBAC tests
+	cd backoffice && npm test

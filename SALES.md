@@ -1,8 +1,8 @@
 # Core Banking Platform — Sales Overview
 
-**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 398 acceptance tests.**
+**An auditable, multi-currency, multi-tenant core banking domain — engineered for trust, proven by 444 automated tests across 87 suites (+ 4 Back Office BFF tests).**
 
-This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-22), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/`). The repository carries 65 commits: 37 story commits — one per story — plus baseline, scaffold, harness, documentation, and the 22-commit Part 2 remediation (WS 2.1–2.6).
+This document is a capability tour for decision-makers. Every claim traces to the repository: the requirements baseline (`problem-analysis.md`), the append-only decision record (`decisions.md`, DR-01…DR-25), the story map (`user-stories.md`, 37 stories across 10 epics), and the implementation itself (`backend/` + `backoffice/`). The repository carries 100+ commits: 37 story commits — one per story — plus baseline, scaffold, harness, Part 2 remediation (WS 2.1–2.6), Phases 1–4 production-readiness hardening, R1–R13 remediation, Back Office BFF/SPA, and 2026-12-26 security/RLS hardening.
 
 **Appendix A** carries the functional deep-dive: the enforced behaviour of every domain — the rules the system applies, the refusals it emits, and the state machines the schema enforces.
 
@@ -96,14 +96,13 @@ The requirements baseline decided (DR-07) that one platform must serve three ver
 | Metric | Value |
 |---|---|
 | User stories delivered | **37 / 37** across 10 epics, strict ATDD (Red → Green → Refactor → Commit) |
-| Git commits | **65** — 37 story commits plus baseline, scaffold, harness, documentation, and the 22-commit Part 2 remediation (WS 2.1–2.6) |
-| Tests | **435** across **84 suites** |
-| Test-to-code ratio | **> 1.5 : 1** (24.5k lines of tests vs 15.9k lines of source) |
-| Mocks | **Zero.** Every test runs real SQL against real PostgreSQL with real triggers and real isolation (per-test schemas) |
-| Lints | **clippy: 0 warnings**, enforced on every commit |
-| Line coverage | **93.66%** of executable lines (6,014/6,421), instrumented across the full suite (cargo-tarpaulin); **94.4%** over the 23 domain-service modules (5,957/6,308) — three at 100% (outbox, audit, reconciliation). The largest uncovered blocks are the dev scaffold (`main.rs`), the schema-application helpers (the test harness applies the DDL directly), data-record accessors, and service edge branches |
-| Functional coverage | **94.0%** of the public API directly exercised (140/149, counting unit tests); the remainder is unchanged scaffold/harness surface, and every public function added since the pre-Part-2 audit is pinned by its own suite |
-| Database schema | 58 tables — append-only triggers across 16 tables, tenant-scoped configuration keys (`interest_terms` composite FK), idempotency PKs, transactional event outbox |
+| Git commits | **100+** — 37 story commits plus Part 2 remediation (WS 2.1–2.6), Phases 1–4 production-readiness, R1–R13 remediation, Back Office BFF/SPA, replay harness, and security/RLS hardening |
+| Tests | **444** across **87 suites** (428 PostgreSQL integration + 16 unit) + **4** Back Office BFF tests + **12/12** DB security checks |
+| Test-to-code ratio | **~1.4 : 1** (~37.4k lines of tests vs ~27.4k lines of Rust source) |
+| Mocks | **Zero in domain/DB.** Every ledger & API test runs real SQL against real PostgreSQL with real triggers, fail-closed RLS, and per-test schema isolation |
+| Lints | **`cargo fmt --check` + `clippy --all-targets -- -D warnings`: 0 warnings** |
+| Code coverage | **80.45%** Rust workspace line coverage (`14,828 / 18,432` lines; `75.04%` regions; `72.45%` functions via `cargo llvm-cov --workspace --all-targets`, gate `>= 80%`), with **90.73%** across domain `service/` (`balance.rs` `100%`, `statements.rs` `99.3%`, `lifecycle.rs` `98.7%`, `accounts.rs` `98.1%`, `interest.rs` `95.2%`), `66.12%` `api/` (`auth.rs` `90.9%`), `44.14%` `workers/` (`scheduler.rs` `78.2%`); Back Office BFF **78.82%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `97.92%`) |
+| Database schema | 59 tables (`migrations/0001..0017`) — append-only & `TRUNCATE` triggers across 16 tables, fail-closed RLS across 28 tables, 3-role DB separation (`make db-security-verify`: 12/12 checks), `HMAC-SHA256` hash chains with `MacKeyRing` key rotation, 16-partition `HASH (account_id)` transactional event outbox |
 
 The tests pin **behaviour, not just shapes**: idempotent replays, append-only enforcement, no retroactivity, fail-closed conversions, segregation, limit layering, hold expiry, screening-override contrast, freeze semantics, cross-tenant isolation, migration parity, atomic cut-over, tenant-isolated migration books, in-transaction event streams, funding-position reservations, closure without stranded money, dormancy inbound-only, fee predictability, dispute clocks, reimbursement deadlines.
 
@@ -116,10 +115,10 @@ The tests pin **behaviour, not just shapes**: idempotent replays, append-only en
 | Language | Rust (edition 2024), rustc 1.92 — memory safety and exact decimal money (`rust_decimal`) with no float anywhere in the path |
 | Data | PostgreSQL via `sqlx` (runtime-tokio); single canonical schema; UUIDv7 keys; JSONB for flexible, versioned configuration |
 | Async | Tokio multi-thread runtime; service functions are pure async APIs over a connection pool |
-| Errors | A 4-variant domain error (`Db` / `Validation` / `NotFound` / `Refused{reason}`) — **every refusal carries a plain-language reason** (FR-806) |
-| Architecture | Library-first domain core: 23 service modules, 149 public functions, guard-then-act consistency, per-module audit helpers |
-| Dev environment | Docker Compose (Pulsar 3.3.6 staged), emulated RDS PostgreSQL, Makefile (`up / down / psql / build / run / test / emu-*`) — a new engineer runs the full suite in one command |
-| Size | ~15.9k lines Rust + 1.4k lines SQL + 24.5k lines of tests |
+| Errors | A 5-variant domain error (`Db` / `Migration` / `Validation` / `NotFound` / `Refused{reason}`) mapped to RFC 9457 Problem Details — **every refusal carries a plain-language reason** (FR-806) |
+| Architecture | Library-first domain core: 24 service modules, 158+ public service functions, `/v1` Axum HTTP API (`api`), Pulsar relay/command bus/scheduler (`workers`), and zero-dependency Node.js Back Office BFF/SPA (`backoffice/`) |
+| Dev environment | Docker Compose (`cb-postgres` PostgreSQL 16 + `cb-pulsar` 3.3.6), optional `localemu` EKS/RDS, Makefile (`up / down / psql / build / run / test / test-backoffice / check / migrate / db-security-verify / emu-*`) |
+| Size | ~27.4k lines Rust src + ~2.5k lines SQL migrations (`~2.4k` canonical `schema.sql`) + ~37.4k lines of tests + ~3.3k lines Back Office BFF/SPA |
 
 ---
 
@@ -127,37 +126,36 @@ The tests pin **behaviour, not just shapes**: idempotent replays, append-only en
 
 Honesty is a feature, especially with technical due diligence:
 
-**Today:** the customer sub-ledger domain core, versioned `/v1` HTTP API, and Pulsar/scheduler workers (`corebank-backend`), verified across the 435-test acceptance, concurrency, API, and unit suite against real PostgreSQL, alongside the canonical schema, the decision record, and the requirements baseline. Every story is committed, every refusal is explained, and every open question is documented with the choice made.
+**Today:** the customer sub-ledger domain core, versioned `/v1` HTTP API (with signed HMAC auth, 11-role API RBAC, step-up MFA, and RFC 9457 errors), Back Office BFF & Web SPA (`backoffice/`, fail-closed 9-role RBAC), per-shard Pulsar outbox relay & command bus (`workers/`), per-job advisory-locked scheduler, and tenant-keyed `ShardRouter` (`DR-20` confirmed **Decided**), verified across **444 tests** (**87 suites**) + **4 Back Office BFF tests** against real PostgreSQL, alongside the canonical schema, decision record (`DR-01…DR-25`), and requirements baseline.
 
 **Next integration & hardening steps (staged, not speculative):**
-- **HTTP API & authentication layer (`TR-02`, `TR-12`)** — the technical requirements target API-first delivery (99.99%, ACID + events) with API-enforced authentication and step-up authorisation; the domain core is the tested foundation it will expose.
-- **Pulsar relay & downstream General Ledger (`DR-21`, `DR-22`, `TR-06`, `TR-08`, `FR-423`)** — the ledger side is delivered: every movements write and state flip records into an atomic transactional outbox (divergence detectable per `TR-08`), and `publish_pending` offers the stream to a pluggable publisher in `(tenant_key, account_id)` partition order (`TR-09`). Remaining: the deployment-layer Pulsar relay itself (broker staged in the dev environment) and the **downstream General Ledger consumer**, which posts double-entry house/nostro/income/expense counterpart legs and performs `FR-423` correspondent nostro statement reconciliation.
-- **Concurrency & tenant scale (`NFR-02`, `DR-20`, `TR-15`)** — delivered in Part 2: row-level `FOR UPDATE` serialisation on the money paths, universal tenant-scoped idempotency rails (payments, deposits, transfers, conversions, batches — with resumable batch replay), and tenant-isolated migration. Remaining under `DR-20` (provisional): shard-wide tenant keys and horizontal scaling — deliberately not built until the sharding decision is confirmed.
+- **Downstream General Ledger consumer (`DR-21`, `DR-22`, `TR-06`, `TR-08`, `FR-423`)** — the sub-ledger side and Pulsar outbox relay (`workers/outbox_relay.rs`) are delivered: every movements write and state flip records into an atomic transactional outbox (divergence detectable via `outbox::detect_divergence`), and publishes in `(tenant_key, account_id)` partition order (`TR-09`). Remaining: the **downstream General Ledger consumer**, which posts double-entry house/nostro/income/expense counterpart legs and performs `FR-423` correspondent nostro statement reconciliation.
+- **Enterprise OIDC/IdP, Redis `ReplayStore`, and cross-shard reporting (`TR-07`, `TR-11`, `TR-18`)** — production IdP/TOTP wiring for Back Office SSO & step-up MFA, Redis-backed `ReplayStore` for multi-pod clusters, external scheme file ingestion (`TR-11`), and a dedicated cross-shard reporting projection (`TR-18` / `TQ-10`).
 - **Policy-gated regimes** — reimbursement (Q-36/Q-30), jurisdiction composition (Q-29), and legal-PSP status (Q-41) ship inert-by-configuration. When the policy answers land, they activate by configuration — no re-architecture, no silent defaults in the meantime.
 
 ---
 
 ## Why buyers choose this
 
-1. **You can hand it to a regulator.** Append-only customer sub-ledger, full attribution, effective-dated configuration, requirement traceability — the evidence is the repo.
-2. **You can hand it to an acquirer.** 65 clean commits, strict ATDD, zero mocks, clippy-zero, test-to-code above 1.5:1, 93.7% measured line coverage. Due diligence is a reading exercise, not an archaeology dig.
+1. **You can hand it to a regulator.** Append-only customer sub-ledger, full attribution, effective-dated configuration, fail-closed RLS across 28 tables, hash-chained `HMAC-SHA256` movement MACs, requirement traceability — the evidence is the repo.
+2. **You can hand it to an acquirer.** 100+ clean commits, strict ATDD, zero mocks in domain/DB, `fmt` + `clippy` zero, **80.45%** measured Rust workspace line coverage (**90.73%** domain `service/`, `>= 80%` gate), **78.82%** Back Office BFF line coverage (`rbac.mjs` `100%`), and automated 12-check DB security verification. Due diligence is a reading exercise, not an archaeology dig.
 3. **You can migrate onto it without fear.** When control totals are supplied, the parity gate (R-08) blocks cut-over until the numbers reconcile or every difference beyond tolerance is explained on the record.
-4. **You can run many brands on it.** Tenant-scoped product and configuration governance — products, interest terms, fees, limits, disclosures, change authority — shaped for shard-per-tenant scale (DR-20).
-5. **You inherit the thinking, not just the code.** The decision record (DR-01…DR-22), the options analysis, and the open-questions register come with the system — every negotiable question has a documented choice and rationale.
+4. **You can run many brands on it.** Tenant-scoped product and configuration governance — products, interest terms, fees, limits, disclosures, change authority — backed by `ShardRouter` and fail-closed RLS (DR-20).
+5. **You inherit the thinking, not just the code.** The decision record (DR-01…DR-25), the options analysis, and the open-questions register come with the system — every negotiable question has a documented choice and rationale.
 
 ---
 
 ## Next steps
 
-- **Technical evaluation**: run the suite (`make test` — 435 tests against a stock PostgreSQL), read the decision record, walk the story map.
+- **Technical evaluation**: run the suite (`make test` — 444 tests against stock PostgreSQL 16 + `make test-backoffice` + `make db-security-verify`), read the decision record, walk the story map, and inspect the 100-account replay report (`docs/replay-test-report.md`).
 - **Pilot scoping**: pick an operating mode (launch / replacement / BaaS) and a first domain slice; the migration engine and the parity gate make even a replacement pilot reversible by design.
-- **Integration planning**: the HTTP API and event layers are the next wiring steps on a frozen, fully-tested domain core.
+- **Integration planning**: wire the downstream GL consumer on `ledger-events`, enterprise OIDC/IdP for the Back Office BFF, and scheme/treasury rails (`A-09`, `A-16`, `A-17`).
 
 ---
 
 ## Appendix A — Functional deep-dive: enforced behaviour
 
-*What follows is the functional surface as **enforced behaviour** — the rules the system applies and the refusals it emits. Every line corresponds to a test in the acceptance suite (316 integration tests pin these contracts), a verbatim refusal message in the code, or a schema CHECK constraint. Refusals carry plain-language reasons (FR-806); a selection is quoted throughout.*
+*What follows is the functional surface as **enforced behaviour** — the rules the system applies and the refusals it emits. Every line corresponds to a test in the acceptance suite (428 integration tests + 16 unit tests pin these contracts), a verbatim refusal message in the code, or a schema CHECK constraint. Refusals carry plain-language reasons (FR-806); a selection is quoted throughout.*
 
 ### A.1 Accounts, products & tenancy
 - Opening grants an identifier counterparties can use (FR-1003), zero balances per eligible currency, and is recorded in the audit trail; initial funding records the money.
@@ -256,7 +254,7 @@ Honesty is a feature, especially with technical due diligence:
 ### A.17 Cross-cutting guarantees
 - **Idempotency rails on transfers, batches, schedules, interest, fees, payments, deposits and conversions**: a same-key resubmission moves no money twice and returns the stored record marked `duplicated`; an interrupted `in_progress` batch **resumes per item** through its stored key.
 - **Every movement speaks** (TR-08, DR-22): each `movements` write and state flip records its event in the same transaction — the downstream GL stream cannot diverge from the ledger, ordering per account is carried by `seq` and the `(tenant_key, account_id)` key, and `detect_divergence` is the reconciliation check.
-- **Append-only is DB-enforced** — triggers, not code discipline: PostgreSQL refuses `DELETE` across 15 append-only tables and freezes money-bearing fields on `movements` (allowing only lifecycle `status` and `reason` transitions).
+- **Append-only is DB-enforced** — triggers, not code discipline: PostgreSQL refuses `DELETE` and `TRUNCATE` across 16 append-only tables (`0001`/`0009`) and freezes money-bearing, attribution, `chain_seq`, `row_mac`, `key_id`, and `tenant_key` fields on `movements` (`0008`/`0016`, allowing only lifecycle `status` and `reason` transitions).
 - **Plain-language refusals (FR-806)** with a systematic FR-1112 validation family — `must be a date / an amount / an identifier / a whole number / positive / out of range` — plus stored-value validation, so corrupt configuration fails loudly at read time (`stored rate is malformed (FR-1112)`).
 - **Attribution on every mutation**: submission, transfer, conversion, opening, waiver, late payment, batch submission — all audited with actor.
 

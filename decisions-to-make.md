@@ -1,6 +1,6 @@
 # Decisions To Make
 
-**27 outstanding** — 25 from the original 35 (8 decided, 2 deferred with the investment increment), plus **Q-36** and **Q-40** opened during analysis. Sub-questions Q-08a, Q-08b, Q-19a, Q-37 and Q-38 are all decided.
+**26 outstanding** — 23 from the original 35 (10 decided, 2 deferred with the investment increment), plus **Q-36**, **Q-40**, and **Q-41** opened during analysis. Sub-questions Q-08a, Q-08b, Q-19a, Q-37 and Q-38 are all decided.
 
 `[ ]` open · `[x]` decided · `[~]` provisional
 
@@ -59,6 +59,8 @@
 
 - [ ] **Q-40 · Connectivity and settlement model.** Which vendor(s) per scheme, **and** how clearing/settlement access is obtained per currency (direct membership / sponsor / correspondent). *(Reframed by DR-17 — these are two decisions, not one.)*
   → FR-401/416, R-16. Sets how many status mappings, reconciliations and cut-offs must be absorbed.
+- [ ] **Q-41 · Legal PSP and scheme participant per tenant.** Who is the legal PSP and scheme participant for each BaaS tenant, and how are cross-tenant movements settled? *(Opened by DR-17; blocks US-901 commercial sign-off.)*
+  → FR-1009, TR-17.
 
 ## Product detail
 
@@ -90,6 +92,10 @@
 | Q-03 | Zero floor + transient negative; overdraft is a later module | DR-14 |
 | Q-01, Q-37, Q-38 | Three modes; full-continuity migration; source-agnostic | DR-07, DR-08 |
 | Q-02 | Scope 2-B — no investments, cards or credit | DR-09 |
+| — | Funding via partner bank nostros; effective cut-off; shortfall handling | DR-18 |
+| TQ-08 | Tenant-keyed DB sharding + `HASH (account_id)` outbox + per-shard Pulsar | DR-20 |
+| — | Message-driven money movement; transactional outbox + pluggable publisher | DR-21, DR-22 |
+| — | Opt-in migrations + fail-closed auth; tenant FX pricing bounds; API surface + step-up matrix | DR-23, DR-24, DR-25 |
 
 ## Deferred with the investment increment
 

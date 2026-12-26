@@ -200,7 +200,7 @@ R1 of DR-03 is resolved: the account grows a balance rather than the payment bei
 |---|---|
 | **Question** | Q-13: which currencies at launch? |
 | **Decision** | **HKD, CNY, USD, SGD, JPY, GBP, EUR, AUD, NZD** — nine currencies. ("YEN" is recorded as **JPY**, the ISO 4217 code for the Japanese yen.) |
-| **Status** | **Partially decided** — currency set agreed; **rails and participant model still open** |
+| **Status** | **Superseded by DR-06** — NZD removed; eight-currency set confirmed in DR-06 |
 | **Decided by** | Product |
 
 ### What this fixes immediately
@@ -492,7 +492,7 @@ The initiating brief named "current / saving … **and investment accounts**". 2
 |---|---|
 | **Question** | Q-39 / DR-05a: offshore CNH or onshore CNY? |
 | **Decision** | **Onshore CNY.** The product's renminbi balance is mainland renminbi, not offshore renminbi. There is no separate CNH balance. |
-| **Status** | **Decided** — 2026-11-29 |
+| **Status** | **Superseded by DR-11** — 2026-11-29 (offshore CNH displayed as CNY with market marker) |
 | **Decided by** | Treasury + Product |
 | **Effect** | One of the eight currencies changes *class*, not just *name*. |
 
@@ -991,33 +991,21 @@ Message-driven processing adds queueing latency to every payment. On an instant 
 
 ---
 
-## Open Round-1 decisions
-
-| Q | Question | Blocks |
-|---|---|---|
-| Q-01 | New bank / replacement / product line / BaaS / merger — and is there data to migrate? | History, cut-over, FR-706 scope |
-| Q-02 | Deposits only / +payments / +investments / +cards & credit? | Whole scope |
-| Q-13 | Which rails and currencies at launch? | Status model, cut-offs, fees, reconciliation |
-| ~~Q-08a~~ | ~~Receiving details per currency balance?~~ **DECIDED — DR-03: no per-currency details; currency resolved from the message (explicit, else rail-implied, else reject).** | FR-201a revised |
-| ~~Q-08b~~ | ~~Inbound credit in a currency not held?~~ **DECIDED — DR-04: auto-create the balance for a product-eligible currency; suspense otherwise.** | FR-207b final |
-
----
-
 ## DR-23 — Migrations are opt-in at server start
 
 | | |
 |---|---|
 | **Question** | Should every server replica apply `backend/migrations/` at boot, or should migration be a dedicated operation? |
-| **Decision** | **Opt-in.** `RUN_MIGRATIONS` defaults to `false`; production runs `make migrate` (or `cargo sqlx migrate run`) as a dedicated, single-instance job before rolling new binaries. A non-loopback listener without `AUTH_HMAC_SECRET` also refuses to start (fail-closed auth). |
-| **Status** | **Decided** — 2026-12-20 |
-| **Decided by** | Engineering (S1, S9) |
+| **Decision** | **Opt-in.** `RUN_MIGRATIONS` defaults to `false`; production runs `RUN_MIGRATIONS_ONLY=true` (dedicated K8s pre-sync job as `corebank_migrator`) or `make migrate` before rolling new binaries. Startup also fails closed without `AUTH_HMAC_SECRET` (`>= 32` bytes), `LEDGER_HMAC_SECRET` (`>= 32` bytes), and `DATABASE_URL` — even on loopback — unless `ALLOW_INSECURE_DEV_AUTH=true` is explicitly set for local development. |
+| **Status** | **Decided** — 2026-12-20 *(hardened 2026-12-25/26)* |
+| **Decided by** | Engineering (S1, S9, security hardening) |
 | **Supersedes** | — |
 
 ### What is now true
 
 - Replicas never race DDL at boot; a rolling deploy cannot execute migrations twice.
 - `readyz` verifies the schema is migrated (`to_regclass('movements')`) and returns 503 otherwise, so an unmigrated database never receives traffic.
-- Local development works out of the box: the default listen address is loopback (`127.0.0.1:3000`), so the auth guard does not fire without a secret.
+- Both loopback and non-loopback listeners fail closed unless `AUTH_HMAC_SECRET` (`>= 32` bytes) is set or `ALLOW_INSECURE_DEV_AUTH=true` is explicitly enabled on loopback.
 
 ---
 
@@ -1026,14 +1014,14 @@ Message-driven processing adds queueing latency to every payment. On an instant 
 | | |
 |---|---|
 | **Question** | Should a caller be able to set the conversion spread and quote TTL, or should those be tenant-configured? |
-| **Decision** | **Tenant-configured bounds.** `fx_pricing_policies` (migration 0004) carries per-tenant `min_spread` and `max_ttl_seconds`; `quote_conversion` refuses out-of-range requests. Absent a policy row, legacy behaviour holds (caller-supplied values honoured), so existing tenants are not broken. |
-| **Status** | **Decided** — 2026-12-20 |
-| **Decided by** | Engineering (R10) |
+| **Decision** | **Tenant-configured bounds with safe default TTL ceiling.** `fx_pricing_policies` (migration 0004) carries per-tenant `min_spread` and `max_ttl_seconds`; `quote_conversion` refuses out-of-range requests. Absent a policy row, a safe default ceiling (`MAX_DEFAULT_FX_QUOTE_TTL_SECS = 3600`) caps quote TTL while caller-supplied spread remains accepted until a tenant policy is configured. |
+| **Status** | **Decided** — 2026-12-20 *(hardened 2026-12-25)* |
+| **Decided by** | Engineering (R10, security hardening) |
 | **Supersedes** | — |
 
 ### What is now true
 
-- A caller cannot give themselves a zero spread or a 24-hour locked rate when a policy exists.
+- A caller cannot give themselves a zero spread (when a policy exists) or an unbounded quote TTL (capped at `3600s` even without a tenant policy row).
 - `set_fx_pricing_policy` writes the policy and its audit row in one transaction (R4 pattern).
 
 ---
@@ -1043,12 +1031,12 @@ Message-driven processing adds queueing latency to every payment. On an instant 
 | | |
 |---|---|
 | **Question** | Which capabilities belong on the `/v1` HTTP surface, and which endpoints require step-up authentication? |
-| **Decision** | **Customer-facing and lifecycle operations on `/v1`; operator tools Rust-API-only.** `/v1` covers account opening, balances, audit trail, statements, deposits, beneficiaries, payments (submit/scheme-status/status/return), batches, schedules, freeze/hold release, interest, closure, conversions, transfers, limits, fee policies, change authority, disputes, reimbursement, and migration (receive/stage/dry-run/commit). All keyed commands accept the `Idempotency-Key` header (body field is the fallback). Mandate/approval rails, fraud-setting administration, dispute investigation, dormancy scans, fee sweeps, statement search/export, reconciliation breaks, and shadow settlements are operator tools invoked from the worker/binary, not customer-facing endpoints. **Step-up required for**: beneficiary creation, fraud-hold release, limit/fee-policy changes, change approvals, reimbursement decisions, migration commit, migration exception declaration. **Step-up not required for**: freeze/close/transfer/conversion (authority/mandate rails govern those); migration staging is retryable and non-destructive (the batch can be corrected or abandoned), so it does not require step-up — only `commit` (which moves money) does. |
-| **Status** | **Decided** — 2026-12-20 |
-| **Decided by** | Engineering (R11, S13) |
+| **Decision** | **Customer lifecycle + Back Office operational endpoints on `/v1`; lower-level worker primitives Rust-API-only.** `/v1` covers customer account/money lifecycles plus 26 Back Office operational endpoints (account listing/detail/movements/holds/freezes/unfreeze, payment queue/recall, batches/schedules read & patch, reconciliation breaks, funding positions, AML screening queue/override, fraud holds/freezes/settings, tenant audit trail search & SHA-256 export, ledger hash-chain integrity verification, change-authority requests, disputes, and reimbursement queues). All keyed commands accept the `Idempotency-Key` header (body field is the fallback). Lower-level domain primitives (mandate/approval rails, dispute investigation, dormancy scans, fee sweeps, statement search/export, reimbursement payout, shadow settlements) remain Rust-API-only worker/service primitives. **Step-up required for (13 actions)**: beneficiary creation, fraud-hold release, limit changes, fee-policy changes, governance change approvals, reimbursement decisions, migration commit, migration exception declaration, account closure with residual sweep, account unfreeze, AML screening block override, fraud setting updates, and payment recall. **Step-up not required for**: freeze, zero-residual close, transfer, conversion (authority/mandate rails govern those), and non-destructive migration staging. |
+| **Status** | **Decided** — 2026-12-20 *(expanded 2026-12-25/26 for Back Office Phases 1–3)* |
+| **Decided by** | Engineering (R11, S13, Back Office Phases 1–3) |
 | **Supersedes** | — |
 
 ### What is now true
 
-- The HTTP surface is complete for the customer lifecycle; the operator surface is documented as Rust-API-only.
-- The step-up matrix is a conscious, documented decision — not an accident of which endpoints happened to call `require_step_up`.
+- The HTTP surface covers both customer lifecycles and Back Office operations with explicit fail-closed RBAC (11 API roles, 9 Back Office BFF roles).
+- All 13 step-up-gated endpoints are documented and enforced server-side via signed `x-step-up: verified`.

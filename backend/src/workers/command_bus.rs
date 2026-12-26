@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::money::{Currency, Money};
 use crate::service::{
     accounts::{self, OpenAccountRequest},
+    conversion::{self, ExecuteRequest},
     deposits::{self, DepositRequest},
     fraud::{self, FreezeRequest},
     lifecycle::{self, CloseAccountRequest},
@@ -38,6 +39,22 @@ pub const DEFAULT_COMMAND_TOPIC_PREFIX: &str = "public/default/ledger-commands";
 
 /// Minimum length in bytes for `COMMAND_BUS_HMAC_SECRET` (C-5).
 pub const MIN_COMMAND_BUS_SECRET_LEN: usize = 32;
+
+/// TR-24: default maximum transient redelivery attempts before a command is
+/// moved into `command_dead_letters` and the Pulsar DLQ topic.
+pub const DEFAULT_COMMAND_MAX_RETRIES: u32 = 5;
+
+const MAX_TRACKED_RETRY_IDS: usize = 10_000;
+
+/// TR-24: resolve the configured transient retry ceiling from
+/// `COMMAND_BUS_MAX_RETRIES` (clamped to `>= 1`, defaulting to `5`).
+pub fn command_max_retries() -> u32 {
+    std::env::var("COMMAND_BUS_MAX_RETRIES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_COMMAND_MAX_RETRIES)
+}
 
 /// C-5: compute hex HMAC-SHA256 signature over serialized `CommandEnvelope` bytes.
 pub fn sign_command_bytes(secret: &[u8], payload: &[u8]) -> String {
@@ -191,6 +208,95 @@ pub enum LedgerCommand {
         account_id: Uuid,
         hold_id: Uuid,
     },
+    /// TR-22: FX conversion execution routed via the shard command bus.
+    ExecuteConversion {
+        quote_id: Uuid,
+    },
+}
+
+impl LedgerCommand {
+    /// Stable snake_case command type identifier for `command_dead_letters` (TR-24).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::RegisterTenant { .. } => "register_tenant",
+            Self::OpenAccount { .. } => "open_account",
+            Self::RecordDeposit { .. } => "record_deposit",
+            Self::ExecuteTransfer { .. } => "execute_transfer",
+            Self::SubmitPayment { .. } => "submit_payment",
+            Self::CloseAccount { .. } => "close_account",
+            Self::FreezeAccount { .. } => "freeze_account",
+            Self::ReleaseHold { .. } => "release_hold",
+            Self::ExecuteConversion { .. } => "execute_conversion",
+        }
+    }
+}
+
+/// TR-24: persist a failed command into the PostgreSQL `command_dead_letters`
+/// queue (scoped to the command's tenant) and record an audit log entry so
+/// operators can inspect queue depth, age, ownership, and resolution status.
+pub async fn record_dead_letter(
+    pool: &PgPool,
+    env: &CommandEnvelope,
+    topic: &str,
+    error_reason: &str,
+    retry_count: i32,
+) -> Result<Uuid> {
+    let id = Uuid::now_v7();
+    let payload = serde_json::to_value(env)
+        .map_err(|e| Error::validation(format!("serialize dead letter payload: {e}")))?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &env.tenant_key).await?;
+    sqlx::query(
+        "INSERT INTO command_dead_letters \
+             (id, tenant_key, topic, command_id, idempotency_key, command_type, \
+              account_id, payload, error_reason, retry_count, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'open') \
+         ON CONFLICT (tenant_key, command_id) DO UPDATE SET \
+             error_reason = EXCLUDED.error_reason, \
+             retry_count = GREATEST(command_dead_letters.retry_count, EXCLUDED.retry_count), \
+             updated_at = now()",
+    )
+    .bind(id)
+    .bind(&env.tenant_key)
+    .bind(topic)
+    .bind(env.command_id)
+    .bind(&env.idempotency_key)
+    .bind(env.command.kind_name())
+    .bind(env.account_id)
+    .bind(payload)
+    .bind(error_reason)
+    .bind(retry_count)
+    .execute(&mut *tx)
+    .await?;
+
+    let persisted_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM command_dead_letters WHERE tenant_key = $1 AND command_id = $2",
+    )
+    .bind(&env.tenant_key)
+    .bind(env.command_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    crate::service::audit::record(
+        &mut *tx,
+        "command-bus-worker",
+        "command_dead_lettered",
+        "command_dead_letter",
+        &persisted_id.to_string(),
+        env.account_id,
+        Some(&env.tenant_key),
+        json!({
+            "command_id": env.command_id.to_string(),
+            "command_type": env.command.kind_name(),
+            "topic": topic,
+            "retry_count": retry_count,
+            "error_reason": error_reason,
+        }),
+        Some(error_reason),
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(persisted_id)
 }
 
 /// Async command bus contract used by the REST edge to route commands to
@@ -549,6 +655,32 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             fraud::release_hold_for_account(pool, *account_id, *hold_id, &env.actor).await?;
             Ok(json!({ "hold_id": hold_id, "released": true }))
         }
+        LedgerCommand::ExecuteConversion { quote_id } => {
+            let quote_account: Option<Uuid> =
+                sqlx::query_scalar("SELECT account_id FROM fx_quotes WHERE id = $1")
+                    .bind(*quote_id)
+                    .fetch_optional(pool)
+                    .await?;
+            if let Some(acct_id) = quote_account {
+                verify_envelope_account_tenant(pool, &env.tenant_key, acct_id).await?;
+            }
+            let res = conversion::execute_conversion(
+                pool,
+                ExecuteRequest {
+                    quote_id: *quote_id,
+                    idempotency_key: env.idempotency_key.clone(),
+                    actor: env.actor.clone(),
+                },
+            )
+            .await?;
+            Ok(json!({
+                "debit_movement_id": res.debit_movement_id,
+                "credit_movement_id": res.credit_movement_id,
+                "amount_from": res.amount_from,
+                "amount_to": res.amount_to,
+                "duplicated": res.duplicated,
+            }))
+        }
     }
 }
 
@@ -585,6 +717,8 @@ pub async fn run_command_consumer(
             Ok((mut ws, _)) => {
                 tracing::info!(topic = %topic, subscription = %subscription, "connected shard command consumer");
                 let dlq_topic = format!("{topic}-dlq");
+                let max_retries = command_max_retries();
+                let mut retry_counts: HashMap<String, u32> = HashMap::new();
                 let mut dlq_ws: Option<WsStream> = None;
                 loop {
                     tokio::select! {
@@ -597,7 +731,10 @@ pub async fn run_command_consumer(
                                         &mut dlq_ws,
                                         &txt,
                                         &ws_base,
+                                        &topic,
                                         &dlq_topic,
+                                        max_retries,
+                                        &mut retry_counts,
                                         hmac_secret.as_deref(),
                                         jwt_token.as_deref(),
                                     )
@@ -726,7 +863,10 @@ async fn handle_pulsar_message(
     dlq_ws_slot: &mut Option<WsStream>,
     raw: &str,
     ws_base: &str,
+    source_topic: &str,
     dlq_topic: &str,
+    max_retries: u32,
+    retry_counts: &mut HashMap<String, u32>,
     hmac_secret: Option<&[u8]>,
     jwt_token: Option<&str>,
 ) -> Result<()> {
@@ -753,6 +893,7 @@ async fn handle_pulsar_message(
 
     match execute_command(pool, &env).await {
         Ok(_) => {
+            retry_counts.remove(msg_id);
             let ack = json!({ "messageId": msg_id }).to_string();
             ws.send(Message::Text(ack.into()))
                 .await
@@ -760,15 +901,62 @@ async fn handle_pulsar_message(
             Ok(())
         }
         Err(e @ (Error::Db(_) | Error::Migration(_))) => {
-            // Transient infrastructure error: NACK for redelivery.
-            let nack = json!({ "type": "negativeAcknowledge", "messageId": msg_id }).to_string();
-            let _ = ws.send(Message::Text(nack.into())).await;
+            if retry_counts.len() >= MAX_TRACKED_RETRY_IDS {
+                retry_counts.clear();
+            }
+            let attempts = {
+                let entry = retry_counts.entry(msg_id.to_string()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            if attempts < max_retries {
+                // Transient infrastructure error within retry budget: NACK for redelivery.
+                let nack =
+                    json!({ "type": "negativeAcknowledge", "messageId": msg_id }).to_string();
+                let _ = ws.send(Message::Text(nack.into())).await;
+                return Err(e);
+            }
+            // TR-24: retry ceiling reached — dead-letter to DB + Pulsar DLQ and ACK.
+            retry_counts.remove(msg_id);
+            tracing::error!(
+                command_id = %env.command_id,
+                tenant_key = %env.tenant_key,
+                attempts = attempts,
+                dlq_topic = %dlq_topic,
+                error = %e,
+                "transient command exceeded retry limit; forwarding to DLQ"
+            );
+            if let Err(db_err) =
+                record_dead_letter(pool, &env, source_topic, &e.to_string(), attempts as i32).await
+            {
+                tracing::warn!(command_id = %env.command_id, error = %db_err, "failed to record dead letter in DB");
+            }
+            if let Err(dlq_err) = publish_to_dlq(
+                dlq_ws_slot,
+                ws_base,
+                dlq_topic,
+                payload_b64,
+                &bytes,
+                &env,
+                &e,
+                hmac_secret,
+                jwt_token,
+            )
+            .await
+            {
+                let nack =
+                    json!({ "type": "negativeAcknowledge", "messageId": msg_id }).to_string();
+                let _ = ws.send(Message::Text(nack.into())).await;
+                return Err(dlq_err);
+            }
+            let ack = json!({ "messageId": msg_id }).to_string();
+            let _ = ws.send(Message::Text(ack.into())).await;
             Err(e)
         }
         Err(e) => {
-            // C-5 / L-4 / M-3: permanent domain error — forward to DLQ on the
-            // cached producer, verify its ACK, and only then ACK the original
-            // frame so failed commands are never silently lost.
+            // C-5 / L-4 / M-3 / TR-24: permanent domain error — persist into
+            // `command_dead_letters`, forward to Pulsar DLQ, verify ACK, then ACK source.
+            retry_counts.remove(msg_id);
             tracing::error!(
                 command_id = %env.command_id,
                 tenant_key = %env.tenant_key,
@@ -776,6 +964,11 @@ async fn handle_pulsar_message(
                 error = %e,
                 "permanent command failure; forwarding to DLQ"
             );
+            if let Err(db_err) =
+                record_dead_letter(pool, &env, source_topic, &e.to_string(), 0).await
+            {
+                tracing::warn!(command_id = %env.command_id, error = %db_err, "failed to record dead letter in DB");
+            }
             if let Err(dlq_err) = publish_to_dlq(
                 dlq_ws_slot,
                 ws_base,

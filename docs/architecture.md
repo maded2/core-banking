@@ -19,7 +19,7 @@ flowchart TB
 
     subgraph Clients["1. Callers"]
         C1["Customer / Partner Apps"]:::infra
-        C2["Ops / Admin Console"]:::infra
+        C2["Back Office BFF & Web SPA\n(backoffice/, 9-role RBAC)"]:::impl
         C3["Scheme Webhooks"]:::infra
     end
 
@@ -80,18 +80,20 @@ flowchart TB
     end
 
     subgraph Storage["Database Trust Boundary (PostgreSQL 16)"]
-        APP["Role: corebank_app\nSELECT / INSERT / UPDATE only\nNo DELETE, TRUNCATE, or TRIGGER"]:::data
-        MIG["Role: corebank_migrator\nDDL Owner (migrations 0001-0012)"]:::sec
-        RLS["Fail-Closed RLS (27 tables)\n17 tenant + 9 core ledger + audit_log\nBound via app.tenant_key"]:::data
-        CHAIN["Tamper Evidence\nAppend-only triggers\nprev_mac / tip_mac hash chain"]:::data
+        APP["Role: corebank_app\nSELECT / INSERT / UPDATE only\nFail-closed RLS"]:::data
+        WRK["Role: corebank_worker\nBYPASSRLS (scheduler / relay)\nNo DELETE, TRUNCATE, or TRIGGER"]:::data
+        MIG["Role: corebank_migrator\nDDL Owner (migrations 0001-0017)"]:::sec
+        RLS["Fail-Closed RLS (28 tables)\n18 tenant + 9 core ledger + audit_log\nBound via app.tenant_key"]:::data
+        CHAIN["Tamper Evidence\nAppend-only triggers\nprev_mac / tip_mac / key_id chain"]:::data
     end
 
     KMS -->|"API auth key"| AUTH
     KMS -->|"JWT & bus HMAC"| BUS
-    KMS -->|"ledger MAC key"| CHAIN
+    KMS -->|"ledger MAC keyring"| CHAIN
     AUTH --> APP
-    BUS --> APP
+    BUS --> WRK
     APP --> RLS
+    WRK --> CHAIN
     RLS --> CHAIN
     MIG -.->|"schema bootstrap"| Storage
 ```
@@ -104,14 +106,15 @@ flowchart TB
 | :--- | :--- | :--- |
 | **API Gateway / Load Balancer** | Production infra | Terminates TLS, authenticates users/webhooks, signs requests with `AUTH_HMAC_SECRET`, and enforces per-tenant rate limiting. |
 | **Public HTTP API (`LISTEN_ADDR`)** | Implemented | Axum `/v1/**` router ([routes.rs](../backend/src/api/routes.rs)) with length-prefixed HMAC-SHA256 request signing ([auth.rs](../backend/src/api/auth.rs)), `±60s` clock skew, RBAC (`Role`), `verify_account_access`, 256-byte header bounds, body/text limits, and security headers (`Cache-Control: no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`). |
-| **Internal Ops Listener (`INTERNAL_LISTEN_ADDR`)** | Implemented | Serves `/healthz`, `/readyz`, and `/metrics` separately; when configured, those routes are omitted from the public listener (`public_router_with_shards`). |
-| **Shared `ReplayCache` (Redis)** | Optional infra | Replaces the per-process in-memory `HashMap` in [auth.rs](../backend/src/api/auth.rs) when running **2+ API replicas**. Single-replica deployments already enforce `(tenant_key, principal, nonce)` scoping, per-tenant quotas (`10,000`), and opportunistic pruning at 80% capacity. |
+| **Back Office BFF & Web SPA (`backoffice/`)** | Implemented | Zero-dependency Node.js BFF + SPA ([server.mjs](../backoffice/src/server.mjs), [rbac.mjs](../backoffice/src/rbac.mjs)) with `HttpOnly; SameSite=Strict` cookies (plus `Secure` when `COOKIE_SECURE=true`), CSRF checks, fail-closed 9-role RBAC allowlist, server-side HMAC signing (`AUTH_HMAC_SECRET` never exposed to browser), and step-up MFA. |
+| **Internal Ops Listener (`INTERNAL_LISTEN_ADDR`)** | Implemented | Serves `/healthz`, `/readyz`, and `/metrics` separately via `split_routers_with_shards`, sharing a single `Arc<ApiMetrics>` counter instance with the public `/v1/**` listener. |
+| **Shared `ReplayCache` (Redis)** | Optional infra | Replaces the per-process 16-shard lock-striped `ReplayCache` ([auth.rs](../backend/src/api/auth.rs)) when running **2+ API replicas**. Single-replica deployments enforce `(tenant_key, principal, nonce)` scoping, `256,000` total capacity (`16,000`/shard), `10,000` per-tenant cap, `120s` TTL, and opportunistic pruning at 80% capacity via `ReplayStore`. |
 | **Apache Pulsar (`wss://` + JWT)** | Implemented | Carries per-shard async commands (`ledger-commands-{shard_id}` + `{topic}-dlq`) and outbox events (`public/default/ledger-events`). Enforces `wss://` (outside dev), startup-validated `PULSAR_JWT_TOKEN`, HMAC command envelopes, and ACK-verified DLQ forwarding. |
-| **Outbox Relay Worker** | Implemented | Polls `event_outbox` (`FOR UPDATE SKIP LOCKED`) per shard in [outbox_relay.rs](../backend/src/workers/outbox_relay.rs) and publishes in `seq` order to Pulsar. |
-| **Command Bus Consumer** | Implemented | Per-shard `Key_Shared` consumer in [command_bus.rs](../backend/src/workers/command_bus.rs) verifying HMAC signatures and tenant ownership before executing commands; caches a DLQ WebSocket producer and verifies DLQ ACKs before ACKing source frames. |
-| **Periodic Scheduler Worker** | Implemented | Runs under a PostgreSQL advisory lock in [scheduler.rs](../backend/src/workers/scheduler.rs) for due schedules, dormancy scans, daily fee sweeps, and hourly reconciliation. |
-| **Sharded PostgreSQL 16** | Implemented | Routed via `ShardRouter` ([db.rs](../backend/src/db.rs)) using `SHARD_URLS` and `TENANT_SHARDS`. Enforces append-only `UPDATE`/`DELETE`/`TRUNCATE` triggers, `prev_mac`/`tip_mac` hash-chaining ([integrity.rs](../backend/src/service/integrity.rs)), and fail-closed RLS across 17 tenant-scoped tables, 9 core account/ledger tables, and `audit_log` (migrations `0009`–`0012`). |
-| **DB Role Separation & Bootstrap** | Implemented | [setup_db_roles.sql](../backend/scripts/setup_db_roles.sql) and [bootstrap_db_security.sh](../backend/scripts/bootstrap_db_security.sh) separate `corebank_migrator` (DDL owner) from `corebank_app` (runtime least-privilege role: no `DELETE`, `TRUNCATE`, or `TRIGGER`), verified via `make db-security-verify`. |
+| **Outbox Relay Worker** | Implemented | Polls `event_outbox` (`FOR UPDATE SKIP LOCKED`) per shard in [outbox_relay.rs](../backend/src/workers/outbox_relay.rs) and publishes in `seq` order to Pulsar (use `WORKER_DATABASE_URL` with `corebank_worker` in production). |
+| **Command Bus Consumer** | Implemented | Per-shard `Key_Shared` consumer in [command_bus.rs](../backend/src/workers/command_bus.rs) verifying HMAC signatures and tenant ownership before executing commands; enforces `COMMAND_BUS_MAX_RETRIES` (default `5`), records failed commands in `command_dead_letters` (exposed at `/v1/ops/dead-letters`), and caches a DLQ WebSocket producer that verifies broker ACKs before ACKing source frames. |
+| **Periodic Scheduler Worker** | Implemented | Runs under six per-job PostgreSQL advisory locks (`corebank-job-schedules`, `corebank-job-dormancy`, `corebank-job-fee-sweep`, `corebank-job-reconciliation`, `corebank-job-interest-accrual`, `corebank-job-interest-capitalisation`) in [scheduler.rs](../backend/src/workers/scheduler.rs) so independent jobs run concurrently across pods (`ENABLE_SCHEDULER=false` on API-only pods). |
+| **Sharded PostgreSQL 16** | Implemented | Routed via `ShardRouter` ([db.rs](../backend/src/db.rs)) using `SHARD_URLS` and `TENANT_SHARDS` (FNV-1a consistent hashing for unlisted tenants). Enforces append-only `UPDATE`/`DELETE`/`TRUNCATE` triggers, `prev_mac`/`tip_mac`/`key_id` hash-chaining ([integrity.rs](../backend/src/service/integrity.rs)), and fail-closed RLS across 28 tables (18 tenant + 9 core ledger + `audit_log`; migrations `0001`–`0017`). |
+| **DB Role Separation & Bootstrap** | Implemented | [setup_db_roles.sql](../backend/scripts/setup_db_roles.sql) and [bootstrap_db_security.sh](../backend/scripts/bootstrap_db_security.sh) separate `corebank_migrator` (DDL owner), `corebank_app` (API runtime, fail-closed RLS), and `corebank_worker` (`BYPASSRLS` for cross-tenant workers), verified via `make db-security-verify` (**12/12 checks**). |
 | **Secrets Manager / KMS** | Production infra | Injects `AUTH_HMAC_SECRET`, `LEDGER_HMAC_SECRET` (cached once at startup via `OnceLock`), `COMMAND_BUS_HMAC_SECRET`, `PULSAR_JWT_TOKEN`, and DB credentials. |
 | **Prometheus / Log Aggregator** | Production infra | Scrapes `/metrics` on `INTERNAL_LISTEN_ADDR` and ingests structured JSON logs (`LOG_FORMAT=json`). |
 
@@ -121,20 +124,21 @@ flowchart TB
 
 | Variable | Component | Purpose |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | API / Workers | Primary PostgreSQL connection URL (required unless `ALLOW_INSECURE_DEV_AUTH=true`). |
-| `SHARD_URLS` / `TENANT_SHARDS` | `ShardRouter` | Optional multi-shard PostgreSQL routing. |
-| `DB_SSL_MODE` | `DatabaseConfig` | TLS mode for PostgreSQL connections (applied unconditionally). |
+| `DATABASE_URL` | API / Migrator | Primary PostgreSQL connection URL (required unless `ALLOW_INSECURE_DEV_AUTH=true`). |
+| `WORKER_DATABASE_URL` | Workers | Optional dedicated PostgreSQL URL (`corebank_worker` with `BYPASSRLS`) for cross-tenant `scheduler` / `outbox_relay` / `command_bus`. |
+| `SHARD_URLS` / `TENANT_SHARDS` | `ShardRouter` | Optional multi-shard PostgreSQL routing (FNV-1a consistent hashing for unmapped tenants). |
+| `DB_SSL_MODE` / `DB_MAX_CONNECTIONS` / `DB_MIN_CONNECTIONS` / `DB_ACQUIRE_TIMEOUT_SECS` / `DB_IDLE_TIMEOUT_SECS` | `DatabaseConfig` | PostgreSQL TLS mode and pool sizing/timeouts (`20` / `2` / `10s` / `300s` defaults). |
+| `RUN_MIGRATIONS` / `RUN_MIGRATIONS_ONLY` | Startup / Job | `RUN_MIGRATIONS=false` by default; `RUN_MIGRATIONS_ONLY=true` applies `sqlx` migrations across all shards and exits cleanly (for K8s PreSync Jobs). |
 | `LISTEN_ADDR` | Public API | Socket address for `/v1/**` traffic (default `127.0.0.1:3000`). |
 | `INTERNAL_LISTEN_ADDR` | Internal Ops | Optional dedicated socket address for `/healthz`, `/readyz`, `/metrics`. |
-| `AUTH_HMAC_SECRET` | Public API | `>= 32`-byte HMAC secret verifying gateway-signed `/v1/**` requests. |
-| `LEDGER_HMAC_SECRET` | Ledger Integrity | `>= 32`-byte HMAC secret signing `movements.row_mac` / `balances.tip_mac` chains. |
-| `COMMAND_BUS_HMAC_SECRET` | Command Bus | `>= 32`-byte HMAC secret signing Pulsar command envelopes and DLQ frames (required when `ENABLE_COMMAND_BUS=true`). |
-| `PULSAR_ADMIN_URL` | Pulsar Workers | Pulsar base URL (`https://` / `wss://` enforced outside dev). |
-| `PULSAR_JWT_TOKEN` | Pulsar Workers | Optional Bearer JWT validated once at startup for Pulsar WebSocket connections. |
-| `ENABLE_OUTBOX_RELAY` | Outbox Relay | Enables per-shard `event_outbox` → Pulsar publishing (`true`). |
-| `ENABLE_COMMAND_BUS` | Command Bus | Enables async per-shard command publishing & consumption (`true`). |
+| `AUTH_HMAC_SECRET` | Public API | `>= 32`-byte HMAC secret verifying gateway/BFF-signed `/v1/**` requests. |
+| `LEDGER_HMAC_SECRET` / `LEDGER_HMAC_KEY_ID` / `LEDGER_HMAC_RETIRED_KEYS` | Ledger Integrity | Active `>= 32`-byte HMAC secret, version ID (default `1`), and optional JSON map `{"1":"<old-secret>"}` for zero-downtime `MacKeyRing` rotation. |
+| `COMMAND_BUS_HMAC_SECRET` / `COMMAND_BUS_MAX_RETRIES` | Command Bus | `>= 32`-byte HMAC secret signing Pulsar command envelopes and DLQ frames (required when `ENABLE_COMMAND_BUS=true`), and transient retry ceiling (default `5`) before dead-lettering to `command_dead_letters` + `{topic}-dlq`. |
+| `PULSAR_ADMIN_URL` / `PULSAR_JWT_TOKEN` | Pulsar Workers | Pulsar base URL (`https://` / `wss://` enforced outside dev) and startup-validated Bearer JWT. |
+| `ENABLE_SCHEDULER` / `ENABLE_OUTBOX_RELAY` / `ENABLE_COMMAND_BUS` | Workers | Feature flags (`ENABLE_SCHEDULER` defaults `true`, set `false` on stateless API-only pods; relay & bus default `false`). |
+| `PULSAR_OUTBOX_TOPIC` / `PULSAR_COMMAND_TOPIC_PREFIX` / `PULSAR_COMMAND_SUBSCRIPTION` | Pulsar Workers | Topic and `Key_Shared` subscription naming overrides. |
 | `ALLOW_INSECURE_DEV_AUTH` | Dev Only | Opt-in loopback-only bypass for local development (never set in production). |
-| `LOG_FORMAT` | Observability | Set to `json` for structured JSON logs. |
+| `LOG_FORMAT` / `RUST_LOG` | Observability | Structured `json` vs `text` logs and tracing filter directives. |
 
 ---
 
@@ -173,10 +177,11 @@ All pods connect to the same PostgreSQL database and coordinate safely:
 - **HTTP API:** Stateless behind a K8s `Service`/`Ingress`.
 - **Command Consumers:** Pulsar `Key_Shared` distributes load across pods while preserving `{tenant_key}:{account_id}` ordering.
 - **Outbox Relay:** `FOR UPDATE SKIP LOCKED` prevents pods from publishing the same outbox row twice.
-- **Scheduler:** PostgreSQL advisory lock (`corebank-periodic-worker`) guarantees only one pod runs each periodic pass.
+- **Scheduler:** Four per-job PostgreSQL advisory locks (`corebank-job-schedules`, `corebank-job-dormancy`, `corebank-job-fee-sweep`, `corebank-job-reconciliation`) guarantee each periodic job runs on at most one pod at a time while independent jobs run concurrently.
 
 ```bash
-# Same core env as Topology 1, plus:
+# Separate stateless API pods (corebank_app, ENABLE_SCHEDULER=false) from worker
+# pods (WORKER_DATABASE_URL as corebank_worker with BYPASSRLS) — see deploy/k8s-example.yaml:
 RUN_MIGRATIONS=false
 DB_MAX_CONNECTIONS=10   # e.g. 6 pods × 10 = 60 max connections (or front with PgBouncer)
 DB_MIN_CONNECTIONS=1
@@ -188,7 +193,7 @@ PULSAR_JWT_TOKEN=<jwt>
 COMMAND_BUS_HMAC_SECRET=<>=32-byte-secret>
 ```
 
-> **Multi-pod replay protection:** Today `ReplayCache` is an in-memory `HashMap` per pod. For strict cross-pod replay protection within the `±60s` clock-skew window, deploy a shared Redis-backed `ReplayCache` (`SET ... NX EX 120`).
+> **Multi-pod replay protection:** Today `ReplayCache` is a per-pod 16-shard lock-striped in-memory store behind `ReplayStore`. For strict cross-pod replay protection within the `±60s` clock-skew window, plug in a shared Redis-backed `ReplayStore` (`SET ... NX EX 120`).
 
 ### 3. Multiple Pods + Multiple Shards
 
@@ -201,7 +206,7 @@ RUN_MIGRATIONS=false
 DATABASE_URL=postgres://corebank_app:<pass>@pg-shard-0:5432/corebank
 SHARD_URLS='{"shard-0":"postgres://corebank_app:<pass>@pg-shard-0:5432/corebank","shard-1":"postgres://corebank_app:<pass>@pg-shard-1:5432/corebank"}'
 
-# JSON map of tenant_key -> shard_id (unlisted tenants fall back to the first/default shard)
+# JSON map of tenant_key -> shard_id (unlisted tenants route via FNV-1a 64-bit consistent hashing)
 TENANT_SHARDS='{"acme":"shard-0","globex":"shard-1"}'
 
 # Connection budget: pods × shards × DB_MAX_CONNECTIONS

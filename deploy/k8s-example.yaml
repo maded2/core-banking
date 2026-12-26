@@ -1,12 +1,18 @@
 # ---------------------------------------------------------------------------
-# Reference Kubernetes Manifests for `corebank-backend` (P2-4)
+# Reference Kubernetes Manifests for `corebank-backend` (P2-4 / SEC-10 / GATE-06)
 #
 # Demonstrates:
-#   - Pre-rollout migration Job running as `corebank_migrator`
-#   - Horizontally scaled stateless API + worker Deployment (`RUN_MIGRATIONS=false`)
+#   - Pre-rollout sqlx migration Job running as `corebank_migrator`
+#     (`RUN_MIGRATIONS_ONLY=true`) across all configured shards
+#   - Horizontally scaled stateless API Deployment running strictly as
+#     `corebank_app` (fail-closed RLS, `RUN_MIGRATIONS=false`, workers disabled)
+#   - Dedicated background Worker Deployment running as `corebank_worker`
+#     (`BYPASSRLS`, `ENABLE_SCHEDULER=true`, `ENABLE_OUTBOX_RELAY=true`,
+#     `ENABLE_COMMAND_BUS=true`)
 #   - Separate internal ops port (`INTERNAL_LISTEN_ADDR=:9090`) for K8s probes
 #     and Prometheus scraping (never exposed on the public Ingress)
-#   - HorizontalPodAutoscaler
+#   - Hardened pod/container securityContext (`runAsNonRoot`,
+#     `readOnlyRootFilesystem`, dropped capabilities)
 #
 # Replace image tags, secret references, and shard URLs before applying.
 # For multi-pod production deployments, front each PostgreSQL shard with
@@ -24,20 +30,47 @@ spec:
   template:
     spec:
       restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: migrate
           image: ghcr.io/your-org/corebank-backend:latest
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              set -euo pipefail
-              psql "$MIGRATOR_DATABASE_URL" -v ON_ERROR_STOP=1 -f /app/schema.sql
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           env:
-            - name: MIGRATOR_DATABASE_URL
+            - name: RUN_MIGRATIONS_ONLY
+              value: "true"
+            - name: LOG_FORMAT
+              value: "json"
+            - name: DB_SSL_MODE
+              value: "require"
+            - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: corebank-secrets
                   key: migrator-database-url
+            # Optional multi-shard migrator URLs (JSON map):
+            # - name: SHARD_URLS
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: corebank-secrets
+            #       key: migrator-shard-urls-json
+            - name: AUTH_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: auth-hmac-secret
+            - name: LEDGER_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: ledger-hmac-secret
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -45,24 +78,37 @@ metadata:
   name: corebank-backend
   labels:
     app: corebank-backend
+    component: api
 spec:
   replicas: 3
   selector:
     matchLabels:
       app: corebank-backend
+      component: api
   template:
     metadata:
       labels:
         app: corebank-backend
+        component: api
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"
         prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: corebank-backend
           image: ghcr.io/your-org/corebank-backend:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: http
               containerPort: 3000
@@ -74,6 +120,12 @@ spec:
             - name: INTERNAL_LISTEN_ADDR
               value: "0.0.0.0:9090"
             - name: RUN_MIGRATIONS
+              value: "false"
+            - name: ENABLE_SCHEDULER
+              value: "false"
+            - name: ENABLE_OUTBOX_RELAY
+              value: "false"
+            - name: ENABLE_COMMAND_BUS
               value: "false"
             - name: LOG_FORMAT
               value: "json"
@@ -110,22 +162,14 @@ spec:
                 secretKeyRef:
                   name: corebank-secrets
                   key: ledger-hmac-secret
-            - name: ENABLE_OUTBOX_RELAY
-              value: "true"
-            - name: ENABLE_COMMAND_BUS
-              value: "true"
-            - name: PULSAR_ADMIN_URL
-              value: "https://pulsar.internal:8443"
-            - name: PULSAR_JWT_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: corebank-secrets
-                  key: pulsar-jwt-token
-            - name: COMMAND_BUS_HMAC_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: corebank-secrets
-                  key: command-bus-hmac-secret
+            # Optional MAC key rotation:
+            # - name: LEDGER_HMAC_KEY_ID
+            #   value: "2"
+            # - name: LEDGER_HMAC_RETIRED_KEYS
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: corebank-secrets
+            #       key: ledger-hmac-retired-keys-json
           livenessProbe:
             httpGet:
               path: /healthz
@@ -146,6 +190,121 @@ spec:
               cpu: "2"
               memory: "1Gi"
 ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: corebank-worker
+  labels:
+    app: corebank-worker
+    component: worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: corebank-worker
+      component: worker
+  template:
+    metadata:
+      labels:
+        app: corebank-worker
+        component: worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: corebank-worker
+          image: ghcr.io/your-org/corebank-backend:latest
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: internal
+              containerPort: 9090
+          env:
+            - name: LISTEN_ADDR
+              value: "127.0.0.1:3000"
+            - name: INTERNAL_LISTEN_ADDR
+              value: "0.0.0.0:9090"
+            - name: RUN_MIGRATIONS
+              value: "false"
+            - name: ENABLE_SCHEDULER
+              value: "true"
+            - name: ENABLE_OUTBOX_RELAY
+              value: "true"
+            - name: ENABLE_COMMAND_BUS
+              value: "true"
+            - name: LOG_FORMAT
+              value: "json"
+            - name: DB_SSL_MODE
+              value: "require"
+            - name: DB_MAX_CONNECTIONS
+              value: "6"
+            - name: DB_MIN_CONNECTIONS
+              value: "1"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: app-database-url
+            - name: WORKER_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: worker-database-url
+            - name: AUTH_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: auth-hmac-secret
+            - name: LEDGER_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: ledger-hmac-secret
+            - name: PULSAR_ADMIN_URL
+              value: "https://pulsar.internal:8443"
+            - name: PULSAR_JWT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: pulsar-jwt-token
+            - name: COMMAND_BUS_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: command-bus-hmac-secret
+            - name: COMMAND_BUS_MAX_RETRIES
+              value: "5"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: internal
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: internal
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -153,6 +312,7 @@ metadata:
 spec:
   selector:
     app: corebank-backend
+    component: api
   ports:
     # Only expose the public API port on the Service/Ingress.
     - name: http

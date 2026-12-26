@@ -1,11 +1,10 @@
 # Local development infrastructure for core-banking.
 #
-#   docker compose -f dev/docker-compose.yml up -d
+#   make up   (or: docker compose -f dev/docker-compose.yml --env-file dev/.env up -d)
 #
-# PostgreSQL is NOT here — the ledger database runs as an emulated RDS
-# instance under localemu (see dev/README.md): real PostgreSQL engine in
-# the container `localemu-rds-corebank`, exposed on localhost:33449.
-# Pulsar stays here because localemu does not emulate it.
+# Runs local PostgreSQL 16 (`cb-postgres` on localhost:5432) and Apache Pulsar
+# 3.3.6 (`cb-pulsar` on localhost:6650 / admin :8080). Optional `localemu`
+# cloud-emulation (EKS + emulated RDS) is documented in dev/README.md.
 # Credentials are dev-only; never reuse them anywhere else.
 
 services:

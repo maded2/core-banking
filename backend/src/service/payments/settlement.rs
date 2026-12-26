@@ -580,16 +580,42 @@ pub async fn fail_payment_for_funding(
 /// payment — it never changes the payment's status (finality is the
 /// scheme's, FR-402b).
 pub async fn request_recall(pool: &PgPool, req: RecallRequest) -> Result<Uuid> {
-    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM payments WHERE id = $1")
-        .bind(req.payment_id)
-        .fetch_optional(pool)
-        .await?;
-    if exists.is_none() {
+    request_recall_with_reason(pool, req, None).await
+}
+
+/// FR-415 / DOM-07: record a recall request along with an optional operator
+/// justification persisted in both `payment_events.detail` and `audit_log`.
+pub async fn request_recall_with_reason(
+    pool: &PgPool,
+    req: RecallRequest,
+    reason: Option<&str>,
+) -> Result<Uuid> {
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT pay.account_id, COALESCE(pay.tenant_key, p.tenant_key) \
+         FROM payments pay \
+         JOIN accounts a ON a.id = pay.account_id \
+         JOIN products p ON p.id = a.product_id \
+         WHERE pay.id = $1",
+    )
+    .bind(req.payment_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((account_id, tenant_key)) = row else {
         return Err(Error::NotFound(format!("payment {}", req.payment_id)));
-    }
+    };
 
     let event_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &tenant_key).await?;
+
+    let mut event_detail = serde_json::json!({ "actor": req.actor });
+    let mut audit_detail = serde_json::json!({
+        "event_id": event_id.to_string(),
+        "account_id": account_id.to_string(),
+    });
+    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        event_detail["reason"] = serde_json::json!(r);
+        audit_detail["reason"] = serde_json::json!(r);
+    }
 
     sqlx::query(
         "INSERT INTO payment_events (id, payment_id, event_type, occurred_at, detail) \
@@ -598,17 +624,19 @@ pub async fn request_recall(pool: &PgPool, req: RecallRequest) -> Result<Uuid> {
     .bind(event_id)
     .bind(req.payment_id)
     .bind(req.occurred_at)
-    .bind(serde_json::json!({ "actor": req.actor }))
+    .bind(&event_detail)
     .execute(&mut *tx)
     .await?;
 
     sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, 'recall_requested', 'payment', $2, $3)",
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, tenant_key, account_id) \
+         VALUES ($1, 'recall_requested', 'payment', $2, $3, $4, $5)",
     )
     .bind(&req.actor)
     .bind(req.payment_id.to_string())
-    .bind(serde_json::json!({ "event_id": event_id.to_string() }))
+    .bind(&audit_detail)
+    .bind(&tenant_key)
+    .bind(account_id)
     .execute(&mut *tx)
     .await?;
 

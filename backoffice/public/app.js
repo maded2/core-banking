@@ -13,7 +13,27 @@ const state = {
   history: [],
   selectedAccountId: null,
   selectedPaymentId: null,
+  filters: {
+    accounts: { status: "", identifier: "" },
+    payments: { status: "", overdue_only: false, held_only: false },
+    audit: { action: "", actor: "" },
+  },
 };
+
+function fmtAge(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  return `${hrs}h ${mins}m`;
+}
+
+function isPaymentOverdue(p) {
+  if (!p || p.status !== "pending" || !p.expected_by) return false;
+  const d = new Date(p.expected_by);
+  return !Number.isNaN(d.getTime()) && d.getTime() < Date.now();
+}
 
 function shortId(id) {
   const s = String(id ?? "");
@@ -58,7 +78,7 @@ function parseRouteHash(hashStr = window.location.hash) {
   if (!raw) return null;
   const parts = raw.split("/").map((p) => decodeURIComponent(p));
   const tab = TAB_LABELS[parts[0]] ? parts[0] : "accounts";
-  if (parts.length >= 3 && (parts[1] === "account" || parts[1] === "payment")) {
+  if (parts.length >= 3 && (parts[1] === "account" || parts[1] === "payment" || parts[1] === "settings")) {
     return { tab, view: { type: parts[1], id: parts[2] } };
   }
   return { tab, view: null };
@@ -109,6 +129,7 @@ const DATE_FMT = new Intl.DateTimeFormat("en-GB", {
   day: "2-digit",
   month: "short",
   year: "numeric",
+  timeZone: "UTC",
 });
 const DATETIME_FMT = new Intl.DateTimeFormat("en-GB", {
   day: "2-digit",
@@ -118,12 +139,13 @@ const DATETIME_FMT = new Intl.DateTimeFormat("en-GB", {
   minute: "2-digit",
   second: "2-digit",
   hour12: false,
+  timeZone: "UTC",
 });
 
 function fmtDate(value) {
   if (!value) return "-";
   const s = String(value);
-  const d = /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00`) : new Date(s);
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00Z`) : new Date(s);
   if (Number.isNaN(d.getTime())) return esc(s);
   return `<span title="${esc(s)}">${esc(DATE_FMT.format(d))}</span>`;
 }
@@ -136,27 +158,34 @@ function fmtDateTime(value) {
   return `<span title="${esc(s)}">${esc(DATETIME_FMT.format(d))}</span>`;
 }
 
+// DOM-09: exact decimal string formatting (never IEEE-754 Number/parseFloat for money).
 function fmtAmount(value, currency = "") {
   if (value == null || value === "") return "-";
-  const num = Number(value);
-  if (Number.isNaN(num)) return esc(value);
+  const raw = String(value).trim();
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(raw);
+  if (!match) return esc(raw);
+  const sign = match[1] === "-" ? "-" : "";
+  const intPart = match[2].replace(/^0+(?=\d)/, "");
+  const fracRaw = match[3] ?? "";
   const digits = String(currency).toUpperCase() === "JPY" ? 0 : 2;
-  return esc(
-    num.toLocaleString("en-GB", {
-      minimumFractionDigits: digits,
-      maximumFractionDigits: Math.max(digits, 2),
-    }),
-  );
+  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (digits === 0) {
+    return esc(`${sign}${groupedInt}`);
+  }
+  const fracPart = fracRaw.length >= digits
+    ? fracRaw.replace(/0+$/, "").padEnd(digits, "0")
+    : fracRaw.padEnd(digits, "0");
+  return esc(`${sign}${groupedInt}.${fracPart}`);
 }
 
 function accountLink(id, label = null) {
   if (!id) return "-";
-  return `<a href="#account/${esc(id)}" class="mono link" data-nav-account="${esc(id)}">${esc(label ?? id)}</a>`;
+  return `<a href="#accounts/account/${esc(id)}" class="mono link" data-nav-account="${esc(id)}">${esc(label ?? id)}</a>`;
 }
 
 function paymentLink(id, label = null) {
   if (!id) return "-";
-  return `<a href="#payment/${esc(id)}" class="mono link" data-nav-payment="${esc(id)}">${esc(label ?? id)}</a>`;
+  return `<a href="#payments/payment/${esc(id)}" class="mono link" data-nav-payment="${esc(id)}">${esc(label ?? id)}</a>`;
 }
 
 function entityLink(entityType, entityId) {
@@ -226,6 +255,9 @@ async function apiFetch(path, options = {}) {
     }
     throw new Error(`HTTP ${res.status}`);
   }
+  if (options.raw) {
+    return { text: await res.text(), sha256: res.headers.get("x-content-sha256") };
+  }
   if (contentType.includes("json")) return res.json();
   return { text: await res.text(), sha256: res.headers.get("x-content-sha256") };
 }
@@ -262,10 +294,19 @@ function renderSessionChrome() {
 }
 
 async function renderAccounts(container) {
-  const data = await apiFetch("/api/v1/accounts?limit=50");
-  const rows = data.items
-    .map(
-      (a) => `<tr>
+  const f = state.filters.accounts;
+  const qs = new URLSearchParams({ limit: "50" });
+  if (f.status) qs.set("status", f.status);
+  if (f.identifier) qs.set("identifier", f.identifier);
+
+  const page = await apiFetch(`/api/v1/accounts?${qs.toString()}`);
+  const items = [...page.items];
+  let nextCursor = page.next_cursor ?? null;
+
+  const renderRows = (list) =>
+    list
+      .map(
+        (a) => `<tr>
         <td>${accountLink(a.account_id)}</td>
         <td>${accountLink(a.account_id, a.identifier)}</td>
         <td>${esc(a.product_code)}</td>
@@ -274,25 +315,80 @@ async function renderAccounts(container) {
         <td>${fmtDate(a.opened_on)}</td>
         <td><button class="btn small" data-action="inspect-account" data-id="${esc(a.account_id)}">Inspect</button></td>
       </tr>`,
-    )
-    .join("");
+      )
+      .join("") || '<tr><td colspan="7" class="muted">No accounts found for this tenant.</td></tr>';
 
   container.innerHTML = `
     <h2>Account Management</h2>
     <div class="card">
-      <h3>Accounts (${data.items.length})</h3>
+      <div class="form-row" style="margin-bottom:0.75rem">
+        <label>Status
+          <select id="acct-filter-status">
+            <option value="" ${f.status === "" ? "selected" : ""}>All</option>
+            <option value="open" ${f.status === "open" ? "selected" : ""}>open</option>
+            <option value="frozen" ${f.status === "frozen" ? "selected" : ""}>frozen</option>
+            <option value="dormant" ${f.status === "dormant" ? "selected" : ""}>dormant</option>
+            <option value="closed" ${f.status === "closed" ? "selected" : ""}>closed</option>
+          </select>
+        </label>
+        <label>Identifier <input id="acct-filter-id" type="text" value="${esc(f.identifier)}" placeholder="e.g. GB..." style="width:180px" /></label>
+        <button id="acct-filter-apply" class="btn small primary">Filter</button>
+        <button id="acct-filter-clear" class="btn small">Reset</button>
+      </div>
+      <h3>Accounts (<span id="acct-count">${items.length}</span>)</h3>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Account ID</th><th>Identifier</th><th>Product</th><th>Status</th><th>Active Holds</th><th>Opened</th><th>Action</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="7" class="muted">No accounts found for this tenant.</td></tr>'}</tbody>
+          <tbody id="acct-tbody">${renderRows(items)}</tbody>
         </table>
       </div>
+      <div style="margin-top:0.75rem" id="acct-more-wrap">${
+        nextCursor ? `<button id="acct-load-more" class="btn small">Load More</button>` : ""
+      }</div>
     </div>
   `;
 
-  container.querySelectorAll("[data-action='inspect-account']").forEach((btn) => {
-    btn.addEventListener("click", () => navigateTo("accounts", { type: "account", id: btn.dataset.id }));
+  const bindRowButtons = () => {
+    container.querySelectorAll("[data-action='inspect-account']").forEach((btn) => {
+      btn.addEventListener("click", () => navigateTo("accounts", { type: "account", id: btn.dataset.id }));
+    });
+  };
+  bindRowButtons();
+
+  $("#acct-filter-apply")?.addEventListener("click", async () => {
+    state.filters.accounts = {
+      status: $("#acct-filter-status").value,
+      identifier: $("#acct-filter-id").value.trim(),
+    };
+    await renderAccounts(container);
   });
+  $("#acct-filter-clear")?.addEventListener("click", async () => {
+    state.filters.accounts = { status: "", identifier: "" };
+    await renderAccounts(container);
+  });
+
+  const bindLoadMore = () => {
+    $("#acct-load-more")?.addEventListener("click", async () => {
+      if (!nextCursor) return;
+      const moreQs = new URLSearchParams(qs);
+      moreQs.set("cursor", nextCursor);
+      try {
+        const more = await apiFetch(`/api/v1/accounts?${moreQs.toString()}`);
+        items.push(...more.items);
+        nextCursor = more.next_cursor ?? null;
+        $("#acct-tbody").innerHTML = renderRows(items);
+        $("#acct-count").textContent = String(items.length);
+        $("#acct-more-wrap").innerHTML = nextCursor
+          ? `<button id="acct-load-more" class="btn small">Load More</button>`
+          : "";
+        bindRowButtons();
+        bindLoadMore();
+      } catch (e) {
+        showBanner(e.message);
+      }
+    });
+  };
+  bindLoadMore();
 }
 
 async function renderAccountDetailPage(container, id) {
@@ -426,7 +522,14 @@ async function renderAccountDetailPage(container, id) {
                     <td class="mono">${esc(h.currency)}</td>
                     <td><span class="badge ${h.status === "released" ? "ok" : "warn"}">${esc(h.status)}</span></td>
                     <td>${fmtDateTime(h.expires_at)}</td>
-                    <td><button class="btn small" data-action="inspect-account-hold" data-idx="${idx}">Inspect</button></td>
+                    <td style="white-space:nowrap;">
+                      <button class="btn small" data-action="inspect-account-hold" data-idx="${idx}">Inspect</button>
+                      ${
+                        h.status === "active" && can("hold_release")
+                          ? `<button class="btn small primary" data-action="release-hold" data-account-id="${esc(h.account_id ?? id)}" data-hold-id="${esc(h.id)}">Release (Step-Up)</button>`
+                          : ""
+                      }
+                    </td>
                   </tr>`,
                 )
                 .join("") || '<tr><td colspan="6" class="muted">No holds.</td></tr>'
@@ -493,6 +596,22 @@ async function renderAccountDetailPage(container, id) {
           parentLabel: detail.identifier ?? shortId(id),
           accountId: id,
         });
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-action='release-hold']").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("Release this active hold? (Requires Step-Up MFA)")) return;
+      try {
+        await apiFetch(
+          `/api/v1/accounts/${encodeURIComponent(btn.dataset.accountId)}/holds/${encodeURIComponent(btn.dataset.holdId)}/release`,
+          { method: "POST", idempotent: true, body: JSON.stringify({}) },
+        );
+        showBanner("Hold released.", "info");
+        await renderCurrentTab();
+      } catch (e) {
+        showBanner(e.message);
       }
     });
   });
@@ -670,9 +789,30 @@ function renderHoldDetailPage(container, view) {
           </tbody>
         </table>
       </div>
+      ${
+        h.status === "active" && can("hold_release") && (h.account_id || view.accountId)
+          ? `<div class="form-row" style="margin-top:0.75rem">
+               <button class="btn primary small" id="btn-release-hold-detail">Release Hold (Step-Up)</button>
+             </div>`
+          : ""
+      }
     </div>
   `;
   bindNavBar(crumbs);
+  $("#btn-release-hold-detail")?.addEventListener("click", async () => {
+    const acctId = h.account_id ?? view.accountId;
+    if (!acctId || !confirm("Release this active hold? (Requires Step-Up MFA)")) return;
+    try {
+      await apiFetch(
+        `/api/v1/accounts/${encodeURIComponent(acctId)}/holds/${encodeURIComponent(h.id)}/release`,
+        { method: "POST", idempotent: true, body: JSON.stringify({}) },
+      );
+      showBanner("Hold released.", "info");
+      await navigateBack();
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
 }
 
 function renderAuditDetailPage(container, view) {
@@ -712,11 +852,45 @@ function renderAuditDetailPage(container, view) {
 }
 
 async function renderPayments(container) {
+  const pf = state.filters.payments;
+  const payQs = new URLSearchParams({ limit: "50" });
+  if (pf.status) payQs.set("status", pf.status);
+  if (pf.overdue_only) payQs.set("overdue_only", "true");
+  if (pf.held_only) payQs.set("held_only", "true");
+
   const [payments, breaks, funding] = await Promise.all([
-    apiFetch("/api/v1/payments?limit=50"),
+    apiFetch(`/api/v1/payments?${payQs.toString()}`),
     apiFetch("/api/v1/reconciliation/breaks"),
     apiFetch("/api/v1/funding/positions"),
   ]);
+  const payItems = [...payments.items];
+  let payNextCursor = payments.next_cursor ?? null;
+
+  const renderPaymentRows = (list) =>
+    list
+      .map(
+        (p, idx) => `<tr>
+                  <td>${paymentLink(p.id)}</td>
+                  <td>${accountLink(p.account_id)}</td>
+                  <td class="mono" style="text-align:right">${fmtAmount(p.amount, p.currency)}</td>
+                  <td class="mono">${esc(p.currency)}</td>
+                  <td>
+                    <span class="badge ${p.status === "completed" ? "ok" : p.status === "failed" ? "danger" : "warn"}">${esc(p.status)}</span>
+                    ${isPaymentOverdue(p) ? '<span class="badge danger">Overdue</span>' : ""}
+                  </td>
+                  <td>${p.has_active_hold ? '<span class="badge warn">Held</span>' : "-"}</td>
+                  <td>${fmtDateTime(p.expected_by)}</td>
+                  <td style="white-space:nowrap;">
+                    <button class="btn small" data-action="inspect-payment" data-idx="${idx}" data-id="${esc(p.id)}">Inspect</button>
+                    ${
+                      can("payment_recall")
+                        ? `<button class="btn small" data-action="recall" data-id="${esc(p.id)}">Recall</button>`
+                        : ""
+                    }
+                  </td>
+                </tr>`,
+      )
+      .join("") || '<tr><td colspan="8" class="muted">No payments found.</td></tr>';
 
   container.innerHTML = `
     <h2>Payment Operations &amp; Reconciliation</h2>
@@ -742,47 +916,42 @@ async function renderPayments(container) {
       </div>
     </div>
     <div class="card">
-      <h3>Payments Queue (${payments.items.length})</h3>
+      <div class="form-row" style="margin-bottom:0.75rem">
+        <label>Status
+          <select id="pay-filter-status">
+            <option value="" ${pf.status === "" ? "selected" : ""}>All</option>
+            <option value="pending" ${pf.status === "pending" ? "selected" : ""}>pending</option>
+            <option value="completed" ${pf.status === "completed" ? "selected" : ""}>completed</option>
+            <option value="failed" ${pf.status === "failed" ? "selected" : ""}>failed</option>
+          </select>
+        </label>
+        <label><input id="pay-filter-overdue" type="checkbox" ${pf.overdue_only ? "checked" : ""} /> Overdue Only</label>
+        <label><input id="pay-filter-held" type="checkbox" ${pf.held_only ? "checked" : ""} /> Held Only</label>
+        <button id="pay-filter-apply" class="btn small primary">Filter</button>
+        <button id="pay-filter-clear" class="btn small">Reset</button>
+      </div>
+      <h3>Payments Queue (<span id="pay-count">${payItems.length}</span>)</h3>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Payment ID</th><th>Account</th><th style="text-align:right">Amount</th><th>Currency</th><th>Status</th><th>Held</th><th>Expected By</th><th>Action</th></tr></thead>
-          <tbody>${
-            payments.items
-              .map(
-                (p, idx) => `<tr>
-                  <td>${paymentLink(p.id)}</td>
-                  <td>${accountLink(p.account_id)}</td>
-                  <td class="mono" style="text-align:right">${fmtAmount(p.amount, p.currency)}</td>
-                  <td class="mono">${esc(p.currency)}</td>
-                  <td><span class="badge ${p.status === "completed" ? "ok" : p.status === "failed" ? "danger" : "warn"}">${esc(p.status)}</span></td>
-                  <td>${p.has_active_hold ? '<span class="badge warn">Held</span>' : "-"}</td>
-                  <td>${fmtDateTime(p.expected_by)}</td>
-                  <td style="white-space:nowrap;">
-                    <button class="btn small" data-action="inspect-payment" data-idx="${idx}" data-id="${esc(p.id)}">Inspect</button>
-                    ${
-                      can("payment_recall")
-                        ? `<button class="btn small" data-action="recall" data-id="${esc(p.id)}">Recall</button>`
-                        : ""
-                    }
-                  </td>
-                </tr>`,
-              )
-              .join("") || '<tr><td colspan="8" class="muted">No payments found.</td></tr>'
-          }</tbody>
+          <tbody id="pay-tbody">${renderPaymentRows(payItems)}</tbody>
         </table>
       </div>
+      <div style="margin-top:0.75rem" id="pay-more-wrap">${
+        payNextCursor ? `<button id="pay-load-more" class="btn small">Load More</button>` : ""
+      }</div>
     </div>
     <div class="card">
       <h3>Funding Positions (${funding.items.length})</h3>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Currency</th><th>Available</th><th>Route Confirmed</th><th>Partner</th></tr></thead>
+          <thead><tr><th>Currency</th><th style="text-align:right">Available</th><th>Route Confirmed</th><th>Partner</th></tr></thead>
           <tbody>${
             funding.items
               .map(
                 (f) => `<tr>
-                  <td>${esc(f.currency)}</td>
-                  <td class="mono">${esc(f.available)}</td>
+                  <td class="mono">${esc(f.currency)}</td>
+                  <td class="mono" style="text-align:right">${fmtAmount(f.available, f.currency)}</td>
                   <td>${f.route_confirmed ? "Yes" : "No"}</td>
                   <td>${esc(f.partner ?? "-")}</td>
                 </tr>`,
@@ -794,28 +963,67 @@ async function renderPayments(container) {
     </div>
   `;
 
-  container.querySelectorAll("[data-action='inspect-payment']").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const p = payments.items[Number(btn.dataset.idx)];
-      if (p) navigateTo("payments", { type: "payment", id: p.id, data: p });
+  const bindPaymentActions = () => {
+    container.querySelectorAll("[data-action='inspect-payment']").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = payItems[Number(btn.dataset.idx)];
+        if (p) navigateTo("payments", { type: "payment", id: p.id, data: p });
+      });
     });
+
+    container.querySelectorAll("[data-action='recall']").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const reason = prompt("Reason for payment recall:");
+        if (!reason) return;
+        try {
+          await apiFetch(`/api/v1/payments/${btn.dataset.id}/recall`, {
+            method: "POST",
+            body: JSON.stringify({ reason }),
+          });
+          showBanner("Recall requested.", "info");
+        } catch (e) {
+          showBanner(e.message);
+        }
+      });
+    });
+  };
+  bindPaymentActions();
+
+  $("#pay-filter-apply")?.addEventListener("click", async () => {
+    state.filters.payments = {
+      status: $("#pay-filter-status").value,
+      overdue_only: $("#pay-filter-overdue").checked,
+      held_only: $("#pay-filter-held").checked,
+    };
+    await renderPayments(container);
+  });
+  $("#pay-filter-clear")?.addEventListener("click", async () => {
+    state.filters.payments = { status: "", overdue_only: false, held_only: false };
+    await renderPayments(container);
   });
 
-  container.querySelectorAll("[data-action='recall']").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const reason = prompt("Reason for payment recall:");
-      if (!reason) return;
+  const bindPayLoadMore = () => {
+    $("#pay-load-more")?.addEventListener("click", async () => {
+      if (!payNextCursor) return;
+      const moreQs = new URLSearchParams(payQs);
+      moreQs.set("cursor", payNextCursor);
       try {
-        await apiFetch(`/api/v1/payments/${btn.dataset.id}/recall`, {
-          method: "POST",
-          body: JSON.stringify({ reason }),
-        });
-        showBanner("Recall requested.", "info");
+        const more = await apiFetch(`/api/v1/payments?${moreQs.toString()}`);
+        payItems.push(...more.items);
+        payNextCursor = more.next_cursor ?? null;
+        $("#pay-tbody").innerHTML = renderPaymentRows(payItems);
+        $("#pay-count").textContent = String(payItems.length);
+        $("#pay-more-wrap").innerHTML = payNextCursor
+          ? `<button id="pay-load-more" class="btn small">Load More</button>`
+          : "";
+        bindPaymentActions();
+        bindPayLoadMore();
       } catch (e) {
         showBanner(e.message);
       }
     });
-  });
+  };
+  bindPayLoadMore();
 
   // Extended Payment Ops: Batches (FE-301) & Schedules (FE-302)
   const extDiv = document.createElement("div");
@@ -878,12 +1086,13 @@ async function renderPayments(container) {
         host.textContent = "No schedules for this account.";
         return;
       }
-      host.innerHTML = `<table><thead><tr><th>Amount</th><th>Freq</th><th>Next Run</th><th>Status</th><th>Action</th></tr></thead><tbody>${data.items
+      host.innerHTML = `<table><thead><tr><th style="text-align:right">Amount</th><th>Currency</th><th>Freq</th><th>Next Run</th><th>Status</th><th>Action</th></tr></thead><tbody>${data.items
         .map(
           (s) => `<tr>
-            <td class="mono">${esc(s.amount)} ${esc(s.currency)}</td>
+            <td class="mono" style="text-align:right">${fmtAmount(s.amount, s.currency)}</td>
+            <td class="mono">${esc(s.currency)}</td>
             <td>${esc(s.frequency)}</td>
-            <td>${esc(s.next_run_date)}</td>
+            <td>${fmtDate(s.next_run_date)}</td>
             <td>${esc(s.status)}</td>
             <td>${
               can("schedule_manage")
@@ -972,7 +1181,14 @@ async function renderAml(container) {
                     <td class="mono">${esc(h.currency)}</td>
                     <td><span class="badge ${h.status === "released" ? "ok" : "warn"}">${esc(h.status)}</span></td>
                     <td>${fmtDateTime(h.expires_at)}</td>
-                    <td><button class="btn small" data-action="inspect-hold" data-idx="${idx}">Inspect</button></td>
+                    <td style="white-space:nowrap;">
+                      <button class="btn small" data-action="inspect-hold" data-idx="${idx}">Inspect</button>
+                      ${
+                        h.status === "active" && can("hold_release") && h.account_id
+                          ? `<button class="btn small primary" data-action="release-aml-hold" data-account-id="${esc(h.account_id)}" data-hold-id="${esc(h.id)}">Release (Step-Up)</button>`
+                          : ""
+                      }
+                    </td>
                   </tr>`,
                 )
                 .join("") || '<tr><td colspan="6" class="muted">No holds.</td></tr>'
@@ -981,7 +1197,34 @@ async function renderAml(container) {
         </div>
       </div>
       <div class="card">
-        <h3>Active Freezes (${freezes.items.length}) &amp; Fraud Rules</h3>
+        <h3>Active Freezes Register (${freezes.items.length})</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Account</th><th>Scope</th><th>Reason</th><th>Requested By</th><th>Expires</th><th>Action</th></tr></thead>
+            <tbody>${
+              freezes.items
+                .map(
+                  (fr) => `<tr>
+                    <td>${accountLink(fr.account_id)}</td>
+                    <td><span class="badge danger">${esc(fr.scope)}</span></td>
+                    <td>${esc(fr.reason)}</td>
+                    <td>${esc(fr.requested_by)}</td>
+                    <td>${fmtDateTime(fr.expires_at)}</td>
+                    <td>${
+                      can("account_unfreeze")
+                        ? `<button class="btn small primary" data-action="unfreeze-from-register" data-account-id="${esc(fr.account_id)}">Unfreeze (Step-Up)</button>`
+                        : `<span class="muted small">Checker required</span>`
+                    }</td>
+                  </tr>`,
+                )
+                .join("") || '<tr><td colspan="6" class="muted">No active freezes.</td></tr>'
+            }</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Fraud Rules &amp; Controls</h3>
         ${
           settings.items.length === 0
             ? '<p class="badge warn">Controls are inert until configured.</p>'
@@ -1003,7 +1246,6 @@ async function renderAml(container) {
                </div>`
             : `<p class="muted small">Read-only view for your role.</p>`
         }
-      </div>
     </div>
   `;
 
@@ -1011,6 +1253,39 @@ async function renderAml(container) {
     btn.addEventListener("click", () => {
       const h = holds.items[Number(btn.dataset.idx)];
       if (h) navigateTo("aml", { type: "hold", id: h.id, data: h });
+    });
+  });
+
+  container.querySelectorAll("[data-action='release-aml-hold']").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("Release this active hold? (Requires Step-Up MFA)")) return;
+      try {
+        await apiFetch(
+          `/api/v1/accounts/${encodeURIComponent(btn.dataset.accountId)}/holds/${encodeURIComponent(btn.dataset.holdId)}/release`,
+          { method: "POST", idempotent: true, body: JSON.stringify({}) },
+        );
+        showBanner("Hold released.", "info");
+        await renderCurrentTab();
+      } catch (e) {
+        showBanner(e.message);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-action='unfreeze-from-register']").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const reason = prompt("Reason for unfreezing account:");
+      if (!reason) return;
+      try {
+        await apiFetch(`/api/v1/accounts/${encodeURIComponent(btn.dataset.accountId)}/unfreeze`, {
+          method: "POST",
+          body: JSON.stringify({ reason }),
+        });
+        showBanner("Account unfrozen.", "info");
+        await renderCurrentTab();
+      } catch (e) {
+        showBanner(e.message);
+      }
     });
   });
 
@@ -1053,12 +1328,34 @@ async function renderAml(container) {
 }
 
 async function renderAudit(container) {
-  const [audit, changes, disputes, claims] = await Promise.all([
-    apiFetch("/api/v1/audit-trail?limit=50"),
+  const af = state.filters.audit;
+  const auditQs = new URLSearchParams({ limit: "50" });
+  if (af.action) auditQs.set("action", af.action);
+  if (af.actor) auditQs.set("actor", af.actor);
+
+  const [audit, changes, disputes, claims, deadLetters] = await Promise.all([
+    apiFetch(`/api/v1/audit-trail?${auditQs.toString()}`),
     apiFetch("/api/v1/change-authority/requests?limit=50"),
     apiFetch("/api/v1/disputes?limit=25"),
     apiFetch("/api/v1/reimbursement/claims?limit=25"),
+    apiFetch("/api/v1/ops/dead-letters?limit=50").catch(() => ({ items: [] })),
   ]);
+  const auditItems = [...audit.items];
+  let auditNextCursor = audit.next_cursor ?? null;
+
+  const renderAuditRows = (list) =>
+    list
+      .map(
+        (e, idx) => `<tr>
+                  <td class="small">${fmtDateTime(e.occurred_at)}</td>
+                  <td>${esc(e.actor)}</td>
+                  <td><span class="badge">${esc(e.action)}</span></td>
+                  <td>${entityLink(e.entity_type, e.entity_id)}</td>
+                  <td>${esc(e.reason ?? "-")}</td>
+                  <td><button class="btn small" data-action="inspect-audit" data-idx="${idx}">Inspect</button></td>
+                </tr>`,
+      )
+      .join("") || '<tr><td colspan="6" class="muted">No audit entries.</td></tr>';
 
   const today = new Date().toISOString().slice(0, 10);
   container.innerHTML = `
@@ -1077,6 +1374,39 @@ async function renderAudit(container) {
            </div>`
         : ""
     }
+    <div class="card">
+      <h3>Dead-Letter Command Queue (${deadLetters.items.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Command</th><th>Account</th><th>Error</th><th>Retries</th><th>Age</th><th>Owner</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>${
+            deadLetters.items
+              .map(
+                (d) => `<tr>
+                  <td><span class="badge">${esc(d.command_type)}</span><div class="mono small muted">${esc(shortId(d.command_id))}</div></td>
+                  <td>${d.account_id ? accountLink(d.account_id, shortId(d.account_id)) : "-"}</td>
+                  <td class="small">${esc(d.error_reason)}</td>
+                  <td class="mono">${esc(d.retry_count)}</td>
+                  <td class="mono small">${esc(fmtAge(d.age_seconds))}</td>
+                  <td>${esc(d.owner ?? "-")}</td>
+                  <td><span class="badge ${d.status === "resolved" ? "ok" : d.status === "acknowledged" ? "warn" : "danger"}">${esc(d.status)}</span></td>
+                  <td style="white-space:nowrap;">${
+                    d.status !== "resolved" && can("dead_letter_resolve")
+                      ? `${
+                          d.status === "open"
+                            ? `<button class="btn small" data-dlq-action="acknowledge" data-id="${esc(d.id)}">Ack</button>`
+                            : ""
+                        }
+                         <button class="btn small primary" data-dlq-action="resolve" data-id="${esc(d.id)}">Resolve (Step-Up)</button>`
+                      : `<span class="muted small">${d.status === "resolved" ? esc(d.resolved_by ?? "Resolved") : "Read-only"}</span>`
+                  }</td>
+                </tr>`,
+              )
+              .join("") || '<tr><td colspan="8" class="muted">No dead-lettered commands.</td></tr>'
+          }</tbody>
+        </table>
+      </div>
+    </div>
     <div class="card">
       <h3>Change Authority Requests (${changes.items.length})</h3>
       <div class="table-wrap">
@@ -1150,35 +1480,86 @@ async function renderAudit(container) {
       </div>
     </div>
     <div class="card">
-      <h3>Audit Trail (${audit.items.length})</h3>
+      <div class="form-row" style="margin-bottom:0.75rem">
+        <label>Action <input id="audit-filter-action" type="text" value="${esc(af.action)}" placeholder="e.g. account_frozen" style="width:170px" /></label>
+        <label>Actor <input id="audit-filter-actor" type="text" value="${esc(af.actor)}" placeholder="e.g. ops-1" style="width:150px" /></label>
+        <button id="audit-filter-apply" class="btn small primary">Filter</button>
+        <button id="audit-filter-clear" class="btn small">Reset</button>
+      </div>
+      <h3>Audit Trail (<span id="audit-count">${auditItems.length}</span>)</h3>
       <div class="table-wrap">
         <table>
           <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Entity</th><th>Reason</th><th>Action</th></tr></thead>
-          <tbody>${
-            audit.items
-              .map(
-                (e, idx) => `<tr>
-                  <td class="small">${fmtDateTime(e.occurred_at)}</td>
-                  <td>${esc(e.actor)}</td>
-                  <td>${esc(e.action)}</td>
-                  <td>${entityLink(e.entity_type, e.entity_id)}</td>
-                  <td>${esc(e.reason ?? "-")}</td>
-                  <td><button class="btn small" data-action="inspect-audit" data-idx="${idx}">Inspect</button></td>
-                </tr>`,
-              )
-              .join("") || '<tr><td colspan="6" class="muted">No audit entries.</td></tr>'
-          }</tbody>
+          <tbody id="audit-tbody">${renderAuditRows(auditItems)}</tbody>
         </table>
       </div>
+      <div style="margin-top:0.75rem" id="audit-more-wrap">${
+        auditNextCursor ? `<button id="audit-load-more" class="btn small">Load More</button>` : ""
+      }</div>
     </div>
   `;
 
-  container.querySelectorAll("[data-action='inspect-audit']").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const e = audit.items[Number(btn.dataset.idx)];
-      if (e) navigateTo("audit", { type: "audit", id: e.id, data: e, parentTab: "audit" });
+  const bindAuditInspect = () => {
+    container.querySelectorAll("[data-action='inspect-audit']").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const e = auditItems[Number(btn.dataset.idx)];
+        if (e) navigateTo("audit", { type: "audit", id: e.id, data: e, parentTab: "audit" });
+      });
+    });
+  };
+  bindAuditInspect();
+
+  container.querySelectorAll("[data-dlq-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const action = btn.dataset.dlqAction;
+      const note = prompt(`Resolution note for ${action} (optional):`) ?? "";
+      try {
+        await apiFetch(`/api/v1/ops/dead-letters/${encodeURIComponent(btn.dataset.id)}/resolve`, {
+          method: "POST",
+          body: JSON.stringify({ action, note: note.trim() || undefined }),
+        });
+        showBanner(`Dead letter ${action}d.`, "info");
+        await renderCurrentTab();
+      } catch (e) {
+        showBanner(e.message);
+      }
     });
   });
+
+  $("#audit-filter-apply")?.addEventListener("click", async () => {
+    state.filters.audit = {
+      action: $("#audit-filter-action").value.trim(),
+      actor: $("#audit-filter-actor").value.trim(),
+    };
+    await renderAudit(container);
+  });
+  $("#audit-filter-clear")?.addEventListener("click", async () => {
+    state.filters.audit = { action: "", actor: "" };
+    await renderAudit(container);
+  });
+
+  const bindAuditLoadMore = () => {
+    $("#audit-load-more")?.addEventListener("click", async () => {
+      if (!auditNextCursor) return;
+      const moreQs = new URLSearchParams(auditQs);
+      moreQs.set("cursor", auditNextCursor);
+      try {
+        const more = await apiFetch(`/api/v1/audit-trail?${moreQs.toString()}`);
+        auditItems.push(...more.items);
+        auditNextCursor = more.next_cursor ?? null;
+        $("#audit-tbody").innerHTML = renderAuditRows(auditItems);
+        $("#audit-count").textContent = String(auditItems.length);
+        $("#audit-more-wrap").innerHTML = auditNextCursor
+          ? `<button id="audit-load-more" class="btn small">Load More</button>`
+          : "";
+        bindAuditInspect();
+        bindAuditLoadMore();
+      } catch (e) {
+        showBanner(e.message);
+      }
+    });
+  };
+  bindAuditLoadMore();
 
   container.querySelectorAll("[data-action='approve-change']").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1200,9 +1581,12 @@ async function renderAudit(container) {
     const to = $("#exp-to").value;
     const fmt = $("#exp-fmt").value;
     try {
-      const out = await apiFetch(`/api/v1/audit-trail/export?format=${fmt}&from=${from}&to=${to}`);
-      const content = typeof out === "string" ? out : out.text ?? JSON.stringify(out, null, 2);
-      const blob = new Blob([content], { type: fmt === "csv" ? "text/csv" : "application/json" });
+      // DOM-08: request raw bytes verbatim so JSON exports preserve exact X-Content-SHA256 digest.
+      const out = await apiFetch(
+        `/api/v1/audit-trail/export?format=${fmt}&from=${from}&to=${to}`,
+        { raw: true },
+      );
+      const blob = new Blob([out.text], { type: fmt === "csv" ? "text/csv" : "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -1406,7 +1790,17 @@ $("#tenant-switch-btn").addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({ tenant_key: $("#tenant-switch-input").value }),
     });
+    // SEC-06: clear all cached view/detail payloads, filters, and navigation history on tenant switch.
+    state.view = null;
+    state.history = [];
     state.selectedAccountId = null;
+    state.selectedPaymentId = null;
+    state.filters = {
+      accounts: { status: "", identifier: "" },
+      payments: { status: "", overdue_only: false, held_only: false },
+      audit: { action: "", actor: "" },
+    };
+    window.history.replaceState({ tab: state.tab, view: null }, "", routeHash(state.tab, null));
     renderSessionChrome();
     await renderCurrentTab();
   } catch (e) {

@@ -219,7 +219,9 @@ async fn backoffice_phase1_rbac_pagination_and_tenant_isolation() {
                 .header("x-principal", "aml-1")
                 .header("x-tenant-key", "platform")
                 .header("x-role", "aml_analyst")
-                .body(Body::from(json!({ "reason": "cleared review" }).to_string()))
+                .body(Body::from(
+                    json!({ "reason": "cleared review" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -238,7 +240,9 @@ async fn backoffice_phase1_rbac_pagination_and_tenant_isolation() {
                 .header("x-tenant-key", "platform")
                 .header("x-role", "aml_analyst")
                 .header("x-step-up", "verified")
-                .body(Body::from(json!({ "reason": "cleared review" }).to_string()))
+                .body(Body::from(
+                    json!({ "reason": "cleared review" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await

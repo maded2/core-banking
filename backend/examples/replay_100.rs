@@ -118,7 +118,9 @@ impl LatencyStats {
             0.0
         };
         let pct = |p: f64| -> f64 {
-            let idx = ((count as f64 * p).ceil() as usize).saturating_sub(1).min(count - 1);
+            let idx = ((count as f64 * p).ceil() as usize)
+                .saturating_sub(1)
+                .min(count - 1);
             samples[idx].as_secs_f64() * 1000.0
         };
         Self {
@@ -141,7 +143,9 @@ fn round2(v: f64) -> f64 {
 fn parse_csv(path: &PathBuf) -> Vec<HashMap<String, String>> {
     let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let mut lines = raw.lines();
-    let header_line = lines.next().unwrap_or_else(|| panic!("empty CSV: {}", path.display()));
+    let header_line = lines
+        .next()
+        .unwrap_or_else(|| panic!("empty CSV: {}", path.display()));
     let headers = split_csv_line(header_line);
     lines
         .filter(|l| !l.trim().is_empty())
@@ -369,7 +373,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Fixtures : {}", fixtures_dir.display());
     println!(
         "Schema   : {schema}{}",
-        if using_existing_schema { " (existing, persistent)" } else { " (isolated)" }
+        if using_existing_schema {
+            " (existing, persistent)"
+        } else {
+            " (isolated)"
+        }
     );
 
     let mut admin_conn = PgConnection::connect(&db_url).await?;
@@ -488,7 +496,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut kind_failures: HashMap<String, usize> = HashMap::new();
     let mut txn_latencies = Vec::with_capacity(txns_data.len());
     let mut fx_sample_account: Option<Uuid> = None;
-    let mut first_deposit_key: Option<(Uuid, Currency, Decimal, NaiveDate, String, String, Option<String>, Option<String>)> = None;
+    type DepositReplayKey = (
+        Uuid,
+        Currency,
+        Decimal,
+        NaiveDate,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    let mut first_deposit_key: Option<DepositReplayKey> = None;
     let mut first_transfer_key: Option<(Uuid, Uuid, Currency, Decimal, NaiveDate, String, String)> =
         None;
     let mut first_funded_account: Option<Uuid> = None;
@@ -502,185 +520,185 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         let res: Result<(), Box<dyn std::error::Error>> = async {
             match t.kind.as_str() {
-            "deposit_cleared" => {
-                let mv = deposits::deposit(
-                    &pool,
-                    DepositRequest {
-                        account_id: acc_id,
-                        money: Money::new(t.amount, t.currency)?,
-                        channel: t.channel.clone(),
-                        counterparty: Some(t.counterparty.clone()),
-                        value_date: t.value_date,
-                        booking_date: t.value_date,
-                        source_of_funds: Some(t.note.clone()),
-                        idempotency_key: t.idempotency_key.clone(),
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                deposits::clear_deposit(&pool, mv.id, ACTOR).await?;
-                if first_deposit_key.is_none() {
-                    first_deposit_key = Some((
-                        acc_id,
-                        t.currency,
-                        t.amount,
-                        t.value_date,
-                        t.idempotency_key.clone(),
-                        t.channel.clone(),
-                        Some(t.counterparty.clone()),
-                        Some(t.note.clone()),
-                    ));
-                }
-                Ok(())
-            }
-            "deposit_hold_release" => {
-                let mv = deposits::deposit(
-                    &pool,
-                    DepositRequest {
-                        account_id: acc_id,
-                        money: Money::new(t.amount, t.currency)?,
-                        channel: t.channel.clone(),
-                        counterparty: Some(t.counterparty.clone()),
-                        value_date: t.value_date,
-                        booking_date: t.value_date,
-                        source_of_funds: Some(t.note.clone()),
-                        idempotency_key: t.idempotency_key.clone(),
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                deposits::hold_deposit(&pool, mv.id, "compliance_review", ACTOR).await?;
-                deposits::release_hold(&pool, mv.id, ACTOR).await?;
-                Ok(())
-            }
-            "deposit_reversal" => {
-                let mv = deposits::deposit(
-                    &pool,
-                    DepositRequest {
-                        account_id: acc_id,
-                        money: Money::new(t.amount, t.currency)?,
-                        channel: t.channel.clone(),
-                        counterparty: Some(t.counterparty.clone()),
-                        value_date: t.value_date,
-                        booking_date: t.value_date,
-                        source_of_funds: Some(t.note.clone()),
-                        idempotency_key: t.idempotency_key.clone(),
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                deposits::clear_deposit(&pool, mv.id, ACTOR).await?;
-                deposits::reverse_deposit(
-                    &pool,
-                    ReverseRequest {
-                        movement_id: mv.id,
-                        amount: Money::new(t.amount, t.currency)?,
-                        reason: "Sender recalled deposit".into(),
-                        value_date: t.value_date,
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                Ok(())
-            }
-            "internal_transfer" => {
-                let to_id = ref_to_id[&t.counterparty_account_ref];
-                let tr = transfers::transfer(
-                    &pool,
-                    TransferRequest {
-                        from_account: acc_id,
-                        to_account: to_id,
-                        money: Money::new(t.amount, t.currency)?,
-                        reference: Some(t.txn_id.clone()),
-                        idempotency_key: t.idempotency_key.clone(),
-                        value_date: t.value_date,
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                assert!(!tr.duplicated);
-                if first_transfer_key.is_none() {
-                    first_transfer_key = Some((
-                        acc_id,
-                        to_id,
-                        t.currency,
-                        t.amount,
-                        t.value_date,
-                        t.idempotency_key.clone(),
-                        t.txn_id.clone(),
-                    ));
-                }
-                Ok(())
-            }
-            "fx_conversion" => {
-                let to_ccy = t.target_currency.expect("fx target_currency");
-                let quote = conversion::quote_conversion(
-                    &pool,
-                    QuoteRequest {
-                        account_id: acc_id,
-                        from_currency: t.currency,
-                        to_currency: to_ccy,
-                        amount_from: t.amount,
-                        ttl_seconds: 300,
-                        spread: dec("0.0025"),
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                conversion::execute_conversion(
-                    &pool,
-                    ExecuteRequest {
-                        quote_id: quote.id,
-                        idempotency_key: t.idempotency_key.clone(),
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                if fx_sample_account.is_none() {
-                    fx_sample_account = Some(acc_id);
-                }
-                Ok(())
-            }
-            "payment_completed" | "payment_failed" => {
-                let bene_id = ref_to_bene[&t.account_ref];
-                let sub = payments::submit_payment(
-                    &pool,
-                    SubmitPaymentRequest {
-                        account_id: acc_id,
-                        beneficiary_id: bene_id,
-                        currency: t.currency.code().into(),
-                        amount: t.amount,
-                        reference: Some(format!("{} {}", t.txn_id, t.counterparty)),
-                        instant_requested: false,
-                        accept_post_funding: true,
-                        idempotency_key: t.idempotency_key.clone(),
-                        actor: ACTOR.into(),
-                    },
-                )
-                .await?;
-                let code = if t.kind == "payment_completed" {
-                    "ACSC"
-                } else {
-                    "RJCT"
-                };
-                payments::record_scheme_status(
-                    &pool,
-                    RecordSchemeStatusRequest {
-                        payment_id: sub.payment_id,
-                        scheme: "replay_scheme".into(),
-                        scheme_code: code.into(),
-                        occurred_at: Utc::now(),
-                        reason: if code == "RJCT" {
-                            Some("Beneficiary bank rejected payment".into())
-                        } else {
-                            None
+                "deposit_cleared" => {
+                    let mv = deposits::deposit(
+                        &pool,
+                        DepositRequest {
+                            account_id: acc_id,
+                            money: Money::new(t.amount, t.currency)?,
+                            channel: t.channel.clone(),
+                            counterparty: Some(t.counterparty.clone()),
+                            value_date: t.value_date,
+                            booking_date: t.value_date,
+                            source_of_funds: Some(t.note.clone()),
+                            idempotency_key: t.idempotency_key.clone(),
+                            actor: ACTOR.into(),
                         },
-                    },
-                )
-                .await?;
-                Ok(())
-            }
-            other => Err(format!("unknown txn kind: {other}").into()),
+                    )
+                    .await?;
+                    deposits::clear_deposit(&pool, mv.id, ACTOR).await?;
+                    if first_deposit_key.is_none() {
+                        first_deposit_key = Some((
+                            acc_id,
+                            t.currency,
+                            t.amount,
+                            t.value_date,
+                            t.idempotency_key.clone(),
+                            t.channel.clone(),
+                            Some(t.counterparty.clone()),
+                            Some(t.note.clone()),
+                        ));
+                    }
+                    Ok(())
+                }
+                "deposit_hold_release" => {
+                    let mv = deposits::deposit(
+                        &pool,
+                        DepositRequest {
+                            account_id: acc_id,
+                            money: Money::new(t.amount, t.currency)?,
+                            channel: t.channel.clone(),
+                            counterparty: Some(t.counterparty.clone()),
+                            value_date: t.value_date,
+                            booking_date: t.value_date,
+                            source_of_funds: Some(t.note.clone()),
+                            idempotency_key: t.idempotency_key.clone(),
+                            actor: ACTOR.into(),
+                        },
+                    )
+                    .await?;
+                    deposits::hold_deposit(&pool, mv.id, "compliance_review", ACTOR).await?;
+                    deposits::release_hold(&pool, mv.id, ACTOR).await?;
+                    Ok(())
+                }
+                "deposit_reversal" => {
+                    let mv = deposits::deposit(
+                        &pool,
+                        DepositRequest {
+                            account_id: acc_id,
+                            money: Money::new(t.amount, t.currency)?,
+                            channel: t.channel.clone(),
+                            counterparty: Some(t.counterparty.clone()),
+                            value_date: t.value_date,
+                            booking_date: t.value_date,
+                            source_of_funds: Some(t.note.clone()),
+                            idempotency_key: t.idempotency_key.clone(),
+                            actor: ACTOR.into(),
+                        },
+                    )
+                    .await?;
+                    deposits::clear_deposit(&pool, mv.id, ACTOR).await?;
+                    deposits::reverse_deposit(
+                        &pool,
+                        ReverseRequest {
+                            movement_id: mv.id,
+                            amount: Money::new(t.amount, t.currency)?,
+                            reason: "Sender recalled deposit".into(),
+                            value_date: t.value_date,
+                            actor: ACTOR.into(),
+                        },
+                    )
+                    .await?;
+                    Ok(())
+                }
+                "internal_transfer" => {
+                    let to_id = ref_to_id[&t.counterparty_account_ref];
+                    let tr = transfers::transfer(
+                        &pool,
+                        TransferRequest {
+                            from_account: acc_id,
+                            to_account: to_id,
+                            money: Money::new(t.amount, t.currency)?,
+                            reference: Some(t.txn_id.clone()),
+                            idempotency_key: t.idempotency_key.clone(),
+                            value_date: t.value_date,
+                            actor: ACTOR.into(),
+                        },
+                    )
+                    .await?;
+                    assert!(!tr.duplicated);
+                    if first_transfer_key.is_none() {
+                        first_transfer_key = Some((
+                            acc_id,
+                            to_id,
+                            t.currency,
+                            t.amount,
+                            t.value_date,
+                            t.idempotency_key.clone(),
+                            t.txn_id.clone(),
+                        ));
+                    }
+                    Ok(())
+                }
+                "fx_conversion" => {
+                    let to_ccy = t.target_currency.expect("fx target_currency");
+                    let quote = conversion::quote_conversion(
+                        &pool,
+                        QuoteRequest {
+                            account_id: acc_id,
+                            from_currency: t.currency,
+                            to_currency: to_ccy,
+                            amount_from: t.amount,
+                            ttl_seconds: 300,
+                            spread: dec("0.0025"),
+                            actor: ACTOR.into(),
+                        },
+                    )
+                    .await?;
+                    conversion::execute_conversion(
+                        &pool,
+                        ExecuteRequest {
+                            quote_id: quote.id,
+                            idempotency_key: t.idempotency_key.clone(),
+                            actor: ACTOR.into(),
+                        },
+                    )
+                    .await?;
+                    if fx_sample_account.is_none() {
+                        fx_sample_account = Some(acc_id);
+                    }
+                    Ok(())
+                }
+                "payment_completed" | "payment_failed" => {
+                    let bene_id = ref_to_bene[&t.account_ref];
+                    let sub = payments::submit_payment(
+                        &pool,
+                        SubmitPaymentRequest {
+                            account_id: acc_id,
+                            beneficiary_id: bene_id,
+                            currency: t.currency.code().into(),
+                            amount: t.amount,
+                            reference: Some(format!("{} {}", t.txn_id, t.counterparty)),
+                            instant_requested: false,
+                            accept_post_funding: true,
+                            idempotency_key: t.idempotency_key.clone(),
+                            actor: ACTOR.into(),
+                        },
+                    )
+                    .await?;
+                    let code = if t.kind == "payment_completed" {
+                        "ACSC"
+                    } else {
+                        "RJCT"
+                    };
+                    payments::record_scheme_status(
+                        &pool,
+                        RecordSchemeStatusRequest {
+                            payment_id: sub.payment_id,
+                            scheme: "replay_scheme".into(),
+                            scheme_code: code.into(),
+                            occurred_at: Utc::now(),
+                            reason: if code == "RJCT" {
+                                Some("Beneficiary bank rejected payment".into())
+                            } else {
+                                None
+                            },
+                        },
+                    )
+                    .await?;
+                    Ok(())
+                }
+                other => Err(format!("unknown txn kind: {other}").into()),
             }
         }
         .await;
@@ -721,11 +739,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-        let after: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM movements WHERE account_id = $1")
-                .bind(acc_id)
-                .fetch_one(&pool)
-                .await?;
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM movements WHERE account_id = $1")
+            .bind(acc_id)
+            .fetch_one(&pool)
+            .await?;
         idempotency_deposit_ok = before == after;
 
         // Same key with mutated payload MUST be refused (TR-14)
@@ -780,14 +797,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await
     .is_err();
 
-    let closure_refused_with_balance = lifecycle::closure_preview(
+    let closure_refused_with_balance = lifecycle::close_account(
         &pool,
-        first_funded_account.unwrap(),
-        NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+        lifecycle::CloseAccountRequest {
+            account_id: first_funded_account.unwrap(),
+            residual_account: None,
+            on_date: NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            actor: ACTOR.into(),
+        },
     )
     .await
-    .map(|p| p.per_currency.iter().any(|c| c.booked > Decimal::ZERO))
-    .unwrap_or(false);
+    .is_err();
 
     // -----------------------------------------------------------------------
     // 2) AUDIT & INTEGRITY
@@ -828,13 +848,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .execute(&pool)
         .await
         .is_err();
+    let audit_wall_ms = round2(t_audit.elapsed().as_secs_f64() * 1000.0);
 
     let t_hmac = Instant::now();
     let tamper_violations = integrity::verify_all_chains(&pool, &ledger_key).await?;
     let hmac_scan_ms = round2(t_hmac.elapsed().as_secs_f64() * 1000.0);
 
     let divergence = outbox::detect_divergence(&pool).await?;
-    let audit_wall_ms = round2(t_audit.elapsed().as_secs_f64() * 1000.0);
 
     // -----------------------------------------------------------------------
     // 3) END OF DAY (EOD) — daily accrual, monthly capitalisation, scheduler
@@ -906,7 +926,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Periodic worker pass (schedules, dormancy scan, fee sweep, reconciliation)
     let mut watermarks = JobWatermarks::default();
-    let periodic = scheduler::run_periodic_jobs_once(&pool, eod_date, ACTOR, &mut watermarks).await?;
+    let periodic =
+        scheduler::run_periodic_jobs_once(&pool, eod_date, ACTOR, &mut watermarks).await?;
     let dormant_candidates = accounts_data
         .iter()
         .filter(|a| a.dormancy_candidate)

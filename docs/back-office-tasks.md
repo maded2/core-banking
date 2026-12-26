@@ -32,7 +32,7 @@ Related docs:
 - [x] **BFF-102:** Implement length-prefixed HMAC-SHA256 request signer attaching `x-principal`, `x-tenant-key`, `x-role`, `x-auth-timestamp`, `x-auth-nonce`, `x-auth-signature`, and `Idempotency-Key` (never expose `AUTH_HMAC_SECRET` to browser).
 - [x] **BFF-103:** Implement step-up MFA challenge endpoint issuing a short-lived (5 min) server-side grant before forwarding `x-step-up: verified`.
 - [x] **BFF-104:** Configure CSRF protection, strict security headers (CSP `default-src 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`), and `x-request-id` propagation.
-- [x] **BFF-105:** Add typed API client matching `docs/back-office-openapi.yaml` (`backoffice/public/api-client.js`).
+- [x] **BFF-105:** Wire typed/standardized BFF fetch helper (`apiFetch` in `backoffice/public/app.js`, matching `docs/back-office-openapi.yaml`; unused standalone `api-client.js` removed in `DOM-11`).
 
 ### 1.4 Web SPA — Phase 1 Screens
 - [x] **FE-101:** Global shell: navigation sidebar, tenant switcher (clears client cache on switch), environment badge (`PROD`/`STAGING`/`SANDBOX`). *(global ID search & async `202` drawer deferred)*

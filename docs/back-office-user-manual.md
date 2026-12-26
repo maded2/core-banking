@@ -42,9 +42,9 @@ Related documentation: [back-office-spec.md](back-office-spec.md) · [back-offic
 | **Settings** | Top bar | Opens the **Account & Settings** page (operator profile, active tenant switch, step-up MFA, role permissions table, and **Log Out**). |
 | **Refresh** | Top bar | Reloads the active page or tab from `corebank-backend`. |
 | **Log Out / Sign Out** | Top bar, Settings & sidebar | Ends your session, clears navigation history, and removes session cookies immediately. |
-| **← Back & Breadcrumb Bar** | Detail pages | Shows your current path (e.g., `Accounts / CB-… / Movement …`). Both the **← Back** button and your **web browser Back/Forward buttons** navigate through history; deep-link URL hashes (e.g., `#accounts/account/<id>`) reload directly. |
+| **← Back & Breadcrumb Bar** | Detail pages | Shows your current path (e.g., `Accounts / CB-… / Movement …`). Both the **← Back** button and your **web browser Back/Forward buttons** navigate through history; deep-link URL hashes reload directly for Account (`#accounts/account/<id>`), Payment (`#payments/payment/<id>`), and Settings (`#accounts/settings/me`). |
 
-> **Display conventions:** Dates and times are formatted for readability (e.g., `26 Dec 2026, 11:04:38`); hover over any date/time to view the exact raw ISO timestamp. Monetary amounts appear right-aligned (`2` dp, or `0` dp for `JPY`) with **Currency** in a dedicated column.
+> **Display conventions:** Dates and times are formatted in **UTC** (e.g., `26 Dec 2026, 11:04:38`); hover over any date/time to view the exact raw ISO timestamp. Monetary amounts are rendered via exact decimal string formatting (never floats), right-aligned (`2` dp, or `0` dp for `JPY`) with **Currency** in a dedicated column.
 
 ### When Is Step-Up MFA Required?
 Click **Verify Step-Up MFA** in the sidebar and enter your 6-digit MFA code (in local dev mode, any value is accepted) before performing any of these actions:
@@ -54,6 +54,7 @@ Click **Verify Step-Up MFA** in the sidebar and enter your 6-digit MFA code (in 
 - **Requesting** a payment recall
 - **Updating** fraud control settings
 - **Approving** a Change Authority (maker-checker) request
+- **Acknowledging or Resolving** a dead-lettered async command (`ops_approver` / `platform_admin`)
 - **Committing** a migration batch
 
 ---
@@ -61,14 +62,14 @@ Click **Verify Step-Up MFA** in the sidebar and enter your 6-digit MFA code (in 
 ## 3. Account Management (`Accounts` tab)
 
 ### 3.1 Viewing Accounts
-- The **Accounts** table lists tenant-scoped accounts with clickable **Account ID** and **Identifier** links, Product Code, Status (`open`, `frozen`, `dormant`, `closed`), Active Holds count, and Opened Date.
+- The **Accounts** table lists tenant-scoped accounts with **Status** (`open`, `frozen`, `dormant`, `closed`) and **Identifier** filters, cursor-paginated **Load More**, clickable **Account ID** and **Identifier** links, Product Code, Status, Active Holds count, and Opened Date.
 - Click an **Account ID**, **Identifier**, or **Inspect** to open the dedicated **Account Detail** page (`Accounts / <identifier>`).
 
 ### 3.2 Account Detail Page
 - **Summary:** Account ID, status badge, product code, operating instructions (`any` vs. `all` joint approval), Freeze/Unfreeze, and Verify Integrity controls.
 - **Customer PII:** Displays Full Name, Customer Ref, Email, Date of Birth, Address, City, Postcode, Locale, Segment, and Party ID when available from the customer directory.
 - **Recent Movements / Deposits:** Lists `chain_seq`, clickable **Transaction ID**, right-aligned **Amount**, separate **Currency**, direction (`credit`/`debit`), channel, status, and booking date. Click any **Transaction ID** or **Inspect** to open the dedicated **Movement / Deposit Detail** page (`Accounts / <identifier> / Movement <id>`).
-- **Holds & Freezes:** Displays active/historical holds (kind, amount, currency, status, expiry timestamp) and freeze count. Click **Inspect** on any hold to open the dedicated **Hold Detail** page.
+- **Holds & Freezes:** Displays active/historical holds (kind, amount, currency, status, expiry timestamp) and freeze count. Click **Inspect** on any hold to open the dedicated **Hold Detail** page, or (after verifying Step-Up MFA) click **Release (Step-Up)** on an active hold to release it directly.
 - **Account Audit Trail:** Displays every audited change affecting the account (`occurred_at`, `actor`, `action`, clickable `entity_type:entity_id`, `reason`). Click **Inspect** to view the full JSON `detail` payload on the **Audit Event Detail** page.
 
 ### 3.3 Freezing & Unfreezing an Account
@@ -93,7 +94,7 @@ Displays read-only discrepancies detected between scheme/payment state and the l
 - **`overdue_pending`:** Payment is still `pending` past its `expected_by` timestamp.
 
 ### 4.2 Payments Queue, Detail Page & Recalls
-- Inspect payment status (`pending`, `completed`, `failed`), separate **Amount** / **Currency** columns, active hold badge, and `expected_by` timestamp.
+- Filter by **Status** (`pending`, `completed`, `failed`), **Overdue Only**, and **Held Only**, and paginate via **Load More**. Pending payments past `expected_by` display a red **Overdue** badge alongside separate **Amount** / **Currency** columns and active hold badges.
 - Click any **Payment ID** or **Inspect** to open the dedicated **Payment Detail** page (`Payments / Payment <id>`) with live `GET /api/v1/payments/{id}` status, beneficiary ID, timestamps, failure reason, and a clickable **Account ID** link to jump straight to Account Detail.
 - To request a recall: verify **Step-Up MFA**, click **Recall**, and enter a justification. (A recall records a `recall_request` event; it does not directly reverse finalized scheme settlement.)
 
@@ -118,11 +119,12 @@ Shows per-currency available liquidity, whether the route is confirmed, and the 
 
 ### 5.1 Screening Decisions Queue
 Every screening decision displays its **Origin** (`ours`, `scheme`, or `funding_partner`), **Decision** (`block` / `allow`), and **Reason Code**:
-- **`ours` / `scheme` blocks:** Clearable by authorized roles (`aml_analyst`, `ops_approver`, `platform_admin`). Verify **Step-Up MFA**, click **Override (Step-Up)**, and enter a mandatory justification. Overrides are permanently recorded in `screening_overrides` and `audit_log`.
+- **`ours` / `scheme` blocks:** Clearable by authorized roles (`aml_analyst`, `ops_approver`, `compliance_officer`, `platform_admin`). Verify **Step-Up MFA**, click **Override (Step-Up)**, and enter a mandatory justification. Overrides are permanently recorded in `screening_overrides` and `audit_log`.
 - **`funding_partner` blocks:** **Hard stop (Non-Overridable).** The override button is disabled in the UI and refused with `409 Conflict` by the backend. Do not attempt to bypass; escalate to Compliance / MLRO.
 
-### 5.2 Fraud Holds Queue
-Displays cross-account holds (`first_time_beneficiary`, `velocity`, `unusual_amount`, `deposit_hold`, `migration_hold`) with separate **Amount** and **Currency** columns, status, and expiry timestamp. Click **Inspect** on any row to open the dedicated **Hold Detail** page (`AML & Fraud / Hold <id>`) with clickable **Account ID** and **Payment ID** links. Holds automatically lapse after their disclosed expiry cap (default `72` hours).
+### 5.2 Fraud Holds Queue & Active Freezes Register
+- **Fraud Holds Queue:** Displays cross-account holds (`first_time_beneficiary`, `velocity`, `unusual_amount`, `deposit_hold`, `migration_hold`) with separate **Amount** and **Currency** columns, status, and expiry timestamp. Click **Inspect** to open the **Hold Detail** page (`AML & Fraud / Hold <id>`) or **Release (Step-Up)** on an active hold (requires Step-Up MFA and `hold_release` permission). Holds automatically lapse after their disclosed expiry cap (default `72` hours).
+- **Active Freezes Register:** Displays all currently active account freezes (`Account`, `Scope`, `Reason`, `Requested By`, `Expires`) with a direct **Unfreeze (Step-Up)** action for authorized roles.
 
 ### 5.3 Fraud Control Settings
 - If no settings exist, the console displays: **"Controls are inert until configured."**
@@ -133,22 +135,26 @@ Displays cross-account holds (`first_time_beneficiary`, `velocity`, `unusual_amo
 ## 6. Audit Trail & Governance (`Audit & Governance` tab)
 
 ### 6.1 Searching, Inspecting & Exporting the Audit Trail
-- The **Audit Trail** table displays immutable records (`When`, `Actor`, `Action`, clickable `Entity`, `Reason`). Click any `account:<id>` or `payment:<id>` entity link to jump directly to its detail page, or click **Inspect** to open the dedicated **Audit Event Detail** page (`Audit Trail / Event #<id>`) with the full JSON payload.
+- The **Audit Trail** table displays immutable records (`When`, `Actor`, `Action`, clickable `Entity`, `Reason`) with **Action** and **Actor** filters and **Load More** cursor pagination. Click any `account:<id>` or `payment:<id>` entity link to jump directly to its detail page, or click **Inspect** to open the dedicated **Audit Event Detail** page (`Audit Trail / Event #<id>`) with the full JSON payload.
 - To export: choose **From** and **To** dates (max 366-day range) and **Format** (`CSV` or `JSON`), then click **Download Export**.
-- The console displays the **`X-Content-SHA256`** checksum returned by the backend. Save this checksum alongside the downloaded file for auditor evidence. Every export automatically records an `audit_log_exported` entry in `audit_log`.
+- The console displays the **`X-Content-SHA256`** checksum returned by the backend (both CSV and JSON are downloaded verbatim as raw bytes so the checksum matches byte-for-byte). Save this checksum alongside the downloaded file for auditor evidence. Every export automatically records an `audit_log_exported` entry in `audit_log`.
 
-### 6.2 Change Authority (Maker-Checker)
+### 6.2 Dead-Letter Command Queue (`TR-24`)
+- Displays async commands that failed permanently or exhausted retries (`command_type`, `command_id`, `account_id`, `error_reason`, `retry_count`, `age`, `owner`, `status`).
+- Authorized approvers (`ops_approver`, `platform_admin`) can verify **Step-Up MFA** and click **Ack** (assigns ownership & marks `acknowledged`) or **Resolve (Step-Up)** (marks `resolved` with an optional resolution note; every transition is audited).
+
+### 6.3 Change Authority (Maker-Checker)
 - Displays pending, applied, and rejected `tenant_change_requests`.
 - Authorized approvers can verify **Step-Up MFA** and click **Approve (Step-Up)** on pending requests. Self-approval (`approver == maker`) is blocked by the backend.
 
-### 6.3 Disputes & Reimbursement Claims
+### 6.4 Disputes & Reimbursement Claims
 - Read-only operational queues showing open transaction disputes and reimbursement claims for the active tenant.
 
 ---
 
 ## 7. Migration Cut-Over (`Migration` tab)
 
-Restricted to **`migration_admin`**:
+Restricted to **`migration_admin`** and **`platform_admin`**:
 1. Enter the **Batch ID**.
 2. Click **Run Dry-Run Parity Gate** to verify staged openings, control totals, and tolerances. Inspect the JSON output for any variance.
 3. Once parity passes, verify **Step-Up MFA** and click **Commit Batch (Step-Up)** to atomically commit the migration batch.
@@ -166,4 +172,5 @@ Errors display in the red banner at the top of the screen with a **`req <id>`** 
 | `403 Forbidden: role '...' is not permitted` | Your role cannot perform this action. | Request a colleague with the required role or contact your admin. |
 | `404 Not Found` | Resource does not exist or belongs to another tenant. | Verify the active **Tenant** in the top bar and the resource UUID. |
 | `409 Conflict` | Domain refusal (e.g., `funding_partner` hard stop, already frozen, expired hold). | Read the detail message; hard stops cannot be overridden. |
+| `422 Unprocessable Entity` | Business or schema validation error (e.g., invalid currency precision or malformed payload). | Check the highlighted field/format in the error banner and retry. |
 | `502 Upstream error` | BFF could not reach `corebank-backend`. | Contact your administrator to verify backend connectivity. |

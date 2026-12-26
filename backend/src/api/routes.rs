@@ -127,6 +127,10 @@ impl AppState {
 /// M-4: dedicated internal ops router (`/healthz`, `/readyz`, `/metrics`)
 /// for binding on `INTERNAL_LISTEN_ADDR` separate from public `/v1/**` traffic.
 pub fn internal_router(shards: ShardRouter) -> Router {
+    internal_router_with_metrics(shards, Arc::new(ApiMetrics::default()))
+}
+
+fn internal_router_with_metrics(shards: ShardRouter, api_metrics: Arc<ApiMetrics>) -> Router {
     let pool = shards.default_pool().clone();
     let state = AppState {
         pool,
@@ -135,13 +139,41 @@ pub fn internal_router(shards: ShardRouter) -> Router {
         replay_cache: crate::api::auth::ReplayCache::new(),
         command_bus: None,
         command_topic_prefix: DEFAULT_COMMAND_TOPIC_PREFIX.to_string(),
-        metrics: Arc::new(ApiMetrics::default()),
+        metrics: api_metrics,
     };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .layer(middleware::from_fn(set_security_headers))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
         .with_state(state)
+}
+
+/// OPS-01: Build both the public `/v1/**` router and the dedicated internal
+/// ops router (`/healthz`, `/readyz`, `/metrics`) sharing one [`ApiMetrics`]
+/// counter instance so Prometheus scrapes on `INTERNAL_LISTEN_ADDR` report live
+/// public HTTP traffic counters.
+pub fn split_routers_with_shards(
+    shards: ShardRouter,
+    cfg: ApiConfig,
+    command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
+    command_topic_prefix: String,
+) -> (Router, Router) {
+    let shared_metrics = Arc::new(ApiMetrics::default());
+    let internal = internal_router_with_metrics(shards.clone(), shared_metrics.clone());
+    let public = build_router(
+        shards,
+        cfg,
+        command_bus,
+        command_topic_prefix,
+        false,
+        shared_metrics,
+    );
+    (public, internal)
 }
 
 /// Build the versioned HTTP router with default configuration.
@@ -164,6 +196,7 @@ pub fn router_with_shards(shards: ShardRouter, cfg: ApiConfig) -> Router {
         None,
         DEFAULT_COMMAND_TOPIC_PREFIX.to_string(),
         true,
+        Arc::new(ApiMetrics::default()),
     )
 }
 
@@ -175,7 +208,14 @@ pub fn router_with_shards_and_commands(
     command_bus: Arc<dyn AsyncCommandPublisher>,
     command_topic_prefix: String,
 ) -> Router {
-    build_router(shards, cfg, Some(command_bus), command_topic_prefix, true)
+    build_router(
+        shards,
+        cfg,
+        Some(command_bus),
+        command_topic_prefix,
+        true,
+        Arc::new(ApiMetrics::default()),
+    )
 }
 
 /// L-2: Build the public `/v1/**` router without `/healthz`, `/readyz`, or
@@ -186,7 +226,14 @@ pub fn public_router_with_shards(
     command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
     command_topic_prefix: String,
 ) -> Router {
-    build_router(shards, cfg, command_bus, command_topic_prefix, false)
+    build_router(
+        shards,
+        cfg,
+        command_bus,
+        command_topic_prefix,
+        false,
+        Arc::new(ApiMetrics::default()),
+    )
 }
 
 fn build_router(
@@ -195,6 +242,7 @@ fn build_router(
     command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
     command_topic_prefix: String,
     include_ops: bool,
+    api_metrics: Arc<ApiMetrics>,
 ) -> Router {
     let pool = shards.default_pool().clone();
     let state = AppState {
@@ -204,7 +252,7 @@ fn build_router(
         replay_cache: crate::api::auth::ReplayCache::new(),
         command_bus,
         command_topic_prefix,
-        metrics: Arc::new(ApiMetrics::default()),
+        metrics: api_metrics,
     };
     let router = if include_ops {
         Router::new()
@@ -242,7 +290,10 @@ fn build_router(
         )
         .route("/v1/accounts/{id}/balances/{currency}", get(get_balance))
         .route("/v1/accounts/{id}/audit-trail", get(get_audit_trail))
-        .route("/v1/audit-trail", get(crate::api::backoffice::search_audit_trail))
+        .route(
+            "/v1/audit-trail",
+            get(crate::api::backoffice::search_audit_trail),
+        )
         .route(
             "/v1/audit-trail/export",
             get(crate::api::backoffice::export_audit_trail),
@@ -259,6 +310,14 @@ fn build_router(
         .route(
             "/v1/reconciliation/breaks",
             get(crate::api::backoffice::list_reconciliation_breaks),
+        )
+        .route(
+            "/v1/ops/dead-letters",
+            get(crate::api::backoffice::list_dead_letters),
+        )
+        .route(
+            "/v1/ops/dead-letters/{id}/resolve",
+            post(crate::api::backoffice::resolve_dead_letter),
         )
         .route(
             "/v1/funding/positions",
@@ -293,7 +352,7 @@ fn build_router(
         .route("/v1/payments/{id}/return", post(record_payment_return))
         .route("/v1/accounts/{id}/freeze", post(freeze_account))
         .route(
-            "/v1/accounts/{id}/holds/{movement_id}/release",
+            "/v1/accounts/{id}/holds/{hold_id}/release",
             post(release_hold),
         )
         .route(
@@ -582,18 +641,44 @@ struct OpenAccountResponse {
     status: String,
 }
 
+/// SEC-02: roles permitted to initiate customer/ops account & money mutations.
+/// Read-only / specialist roles (`auditor`, `aml_analyst`, `fraud_analyst`,
+/// `reconciliation_analyst`, `compliance_officer`, `migration_admin`,
+/// `scheme_webhook`) are explicitly excluded.
+const MONEY_OPS_ROLES: &[Role] = &[
+    Role::Customer,
+    Role::OpsAgent,
+    Role::OpsApprover,
+    Role::PlatformAdmin,
+];
+
+/// SEC-02: roles permitted to read per-account audit trails (customer on own
+/// account, plus the audit/compliance/ops-approver back-office roles).
+const ACCOUNT_AUDIT_ROLES: &[Role] = &[
+    Role::Customer,
+    Role::OpsApprover,
+    Role::AmlAnalyst,
+    Role::FraudAnalyst,
+    Role::ComplianceOfficer,
+    Role::Auditor,
+    Role::PlatformAdmin,
+];
+
 async fn open_account(
     State(state): State<AppState>,
     auth: AuthContext,
     header_key: IdempotencyKey,
     Json(body): Json<OpenAccountPayload>,
 ) -> Result<Response, ApiError> {
-    // H-1: only privileged ops/admin roles may supply initial funding at opening.
+    // H-1 / SEC-02: only privileged ops/admin roles may supply initial funding
+    // at opening; unfunded account opening is restricted to customer/ops roles.
     if body.initial_funding.is_some() {
         auth.require_role(
             &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
             "initial funding on account opening",
         )?;
+    } else {
+        auth.require_role(MONEY_OPS_ROLES, "account opening")?;
     }
     let initial_funding = match body.initial_funding {
         Some(m) => {
@@ -661,6 +746,12 @@ struct BalanceResponse {
     booked: Decimal,
     available: Decimal,
     held: Decimal,
+    pending: Decimal,
+    pending_debits: Decimal,
+    debit_policy: String,
+    negative_cause: Option<String>,
+    negative_since: Option<DateTime<Utc>>,
+    negative_debt: Option<String>,
 }
 
 async fn get_balance(
@@ -677,6 +768,12 @@ async fn get_balance(
         booked: view.booked,
         available: view.available,
         held: view.held,
+        pending: view.pending,
+        pending_debits: view.pending_debits,
+        debit_policy: view.debit_policy,
+        negative_cause: view.negative_cause,
+        negative_since: view.negative_since,
+        negative_debt: view.negative_debt,
     }))
 }
 
@@ -703,9 +800,11 @@ async fn get_audit_trail(
     Path(account_id): Path<Uuid>,
     Query(q): Query<DateRangeQuery>,
 ) -> Result<Json<Vec<AuditEntryResponse>>, ApiError> {
+    auth.require_role(ACCOUNT_AUDIT_ROLES, "reading account audit trail")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
-    let entries = audit::trail(
+    let entries = audit::trail_in_tenant(
         state.pool_for(&auth.tenant_key),
+        &auth.tenant_key,
         TrailRequest {
             account_id,
             from: q.from,
@@ -910,6 +1009,7 @@ async fn add_beneficiary(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     check_max_len("name", &body.name, MAX_SHORT_TEXT_LEN)?;
     check_json_limits("scheme_details", &body.scheme_details)?;
+    auth.require_role(MONEY_OPS_ROLES, "beneficiary creation")?;
     auth.require_step_up("beneficiary creation")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let benef = payments::add_beneficiary(
@@ -953,9 +1053,30 @@ async fn submit_payment(
     if let Some(ref r) = body.reference {
         check_max_len("reference", r, MAX_SHORT_TEXT_LEN)?;
     }
+    auth.require_role(MONEY_OPS_ROLES, "payment submission")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     if let Some(bus) = &state.command_bus {
+        // DOM-02 / TR-22: pre-acceptance balance and limit check before
+        // returning 202 Accepted so under-funded or over-limit submissions
+        // fail closed at the HTTP edge.
+        let pool = state.pool_for(&auth.tenant_key);
+        let ccy = Currency::parse(&body.currency)?;
+        let money = Money::new(body.amount.normalize(), ccy)?;
+        let view = deposits::balance_view(pool, account_id, ccy).await?;
+        if view.available < money.amount {
+            return Err(crate::error::Error::refused(format!(
+                "insufficient available {} balance for payment: available {}, required {}",
+                ccy, view.available, money.amount
+            ))
+            .into());
+        }
+        let today = Utc::now().date_naive();
+        let owners = limits::legal_owners(pool, account_id).await?;
+        for customer in owners {
+            limits::check_outflow(pool, customer, ccy, money.amount, today, &auth.tenant_key)
+                .await?;
+        }
         return state
             .publish_command(
                 bus.as_ref(),
@@ -1032,6 +1153,7 @@ async fn submit_batch(
             "batch exceeds maximum synchronous size of {MAX_BATCH_ITEMS} items"
         )));
     }
+    auth.require_role(MONEY_OPS_ROLES, "batch submission")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let res = batches::submit_batch(
@@ -1084,6 +1206,7 @@ async fn create_schedule(
     if let Some(ref r) = body.reference {
         check_max_len("reference", r, MAX_SHORT_TEXT_LEN)?;
     }
+    auth.require_role(MONEY_OPS_ROLES, "schedule creation")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let sched = payments::create_schedule(
         state.pool_for(&auth.tenant_key),
@@ -1307,6 +1430,9 @@ async fn close_account(
         &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
         "account closure",
     )?;
+    if body.residual_account.is_some() {
+        auth.require_step_up("account closure with residual sweep")?;
+    }
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     if let Some(residual) = body.residual_account {
         verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, residual).await?;
@@ -1367,6 +1493,7 @@ async fn quote_conversion(
     Path(account_id): Path<Uuid>,
     Json(body): Json<QuoteConversionPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    auth.require_role(MONEY_OPS_ROLES, "FX conversion quote")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
     let from_currency = Currency::parse(&body.from_currency)?;
     let to_currency = Currency::parse(&body.to_currency)?;
@@ -1407,19 +1534,45 @@ async fn execute_conversion(
     auth: AuthContext,
     header_key: IdempotencyKey,
     Json(body): Json<ExecuteConversionPayload>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
+    auth.require_role(MONEY_OPS_ROLES, "FX conversion execution")?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
-    let quote_account: Option<Uuid> =
-        sqlx::query_scalar("SELECT account_id FROM fx_quotes WHERE id = $1")
+    let pool = state.pool_for(&auth.tenant_key);
+    let quote_row: Option<(Uuid, String, Decimal)> =
+        sqlx::query_as("SELECT account_id, from_ccy, amount_from FROM fx_quotes WHERE id = $1")
             .bind(body.quote_id)
-            .fetch_optional(state.pool_for(&auth.tenant_key))
+            .fetch_optional(pool)
             .await
             .map_err(crate::error::Error::from)?;
-    if let Some(acct_id) = quote_account {
-        verify_account_access(state.pool_for(&auth.tenant_key), &auth, acct_id).await?;
+    if let Some((acct_id, ref from_ccy_code, amount_from)) = quote_row {
+        verify_account_access(pool, &auth, acct_id).await?;
+        if let Some(bus) = &state.command_bus {
+            // DOM-02 / TR-22: pre-acceptance available-balance check before 202.
+            let from_ccy = Currency::parse(from_ccy_code)?;
+            let view = deposits::balance_view(pool, acct_id, from_ccy).await?;
+            if view.available < amount_from {
+                return Err(crate::error::Error::refused(format!(
+                    "insufficient available {} balance for conversion: available {}, required {}",
+                    from_ccy, view.available, amount_from
+                ))
+                .into());
+            }
+            return state
+                .publish_command(
+                    bus.as_ref(),
+                    &auth.tenant_key,
+                    idempotency_key,
+                    auth.principal,
+                    Some(acct_id),
+                    LedgerCommand::ExecuteConversion {
+                        quote_id: body.quote_id,
+                    },
+                )
+                .await;
+        }
     }
     let res = conversion::execute_conversion(
-        state.pool_for(&auth.tenant_key),
+        pool,
         ExecuteRequest {
             quote_id: body.quote_id,
             idempotency_key,
@@ -1433,7 +1586,8 @@ async fn execute_conversion(
         "amount_from": res.amount_from,
         "amount_to": res.amount_to,
         "duplicated": res.duplicated,
-    })))
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1457,6 +1611,7 @@ async fn execute_transfer(
     if let Some(ref r) = body.reference {
         check_max_len("reference", r, MAX_SHORT_TEXT_LEN)?;
     }
+    auth.require_role(MONEY_OPS_ROLES, "internal transfer")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, body.from_account).await?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, body.to_account).await?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
@@ -1468,6 +1623,27 @@ async fn execute_transfer(
     let _ = body.value_date;
     let value_date = Utc::now().date_naive();
     if let Some(bus) = &state.command_bus {
+        // DOM-02 / TR-22: pre-acceptance balance and limit check before
+        // returning 202 Accepted so under-funded or over-limit transfers
+        // fail closed at the HTTP edge.
+        let pool = state.pool_for(&auth.tenant_key);
+        let view = deposits::balance_view(pool, body.from_account, money.currency).await?;
+        if view.available < money.amount {
+            return Err(crate::error::Error::refused(format!(
+                "insufficient available {} balance for transfer: available {}, required {}",
+                money.currency, view.available, money.amount
+            ))
+            .into());
+        }
+        limits::check_transfer_outflow(
+            pool,
+            body.from_account,
+            body.to_account,
+            money.currency,
+            money.amount,
+            value_date,
+        )
+        .await?;
         return state
             .publish_command(
                 bus.as_ref(),
@@ -1705,6 +1881,7 @@ async fn raise_dispute(
     Json(body): Json<RaiseDisputePayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     check_max_len("reason", &body.reason, MAX_LONG_TEXT_LEN)?;
+    auth.require_role(MONEY_OPS_ROLES, "raising a dispute")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
     // C-3: customer callers cannot backdate/forward-date dispute SLA clocks.
     let on_date = if auth.role == Role::Customer {
@@ -1745,6 +1922,7 @@ async fn file_reimbursement_claim(
     auth: AuthContext,
     Json(body): Json<FileClaimPayload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    auth.require_role(MONEY_OPS_ROLES, "filing a reimbursement claim")?;
     verify_account_access(state.pool_for(&auth.tenant_key), &auth, body.account_id).await?;
     // C-3: customer callers cannot backdate/forward-date claim deadline clocks.
     let on_date = if auth.role == Role::Customer {

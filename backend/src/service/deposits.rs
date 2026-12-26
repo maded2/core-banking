@@ -61,6 +61,12 @@ pub struct BalanceView {
     pub pending: Decimal,
     /// FR-701: pending debits — money committed out but not yet final.
     pub pending_debits: Decimal,
+    /// DR-14 Rule 1: per-currency debit policy ('transient_only' at launch).
+    pub debit_policy: String,
+    /// DR-14 Rule 2: cause of an active transient negative balance, if any.
+    pub negative_cause: Option<String>,
+    /// DR-14 Rule 2: timestamp since which the balance has been negative, if any.
+    pub negative_since: Option<chrono::DateTime<chrono::Utc>>,
     /// FR-211 / FR-303: a transient negative balance is disclosed as a debt.
     pub negative_debt: Option<String>,
 }
@@ -475,6 +481,14 @@ async fn transition(
         .await?;
     }
 
+    // DR-14: clearing a deposit or releasing a hold may bring a transient
+    // negative balance back to >= 0; sync negative_cause / negative_since.
+    if to == "cleared" {
+        let ccy = Currency::parse(&currency)?;
+        balance::sync_negative_balance_tracking(&mut tx, account_id, ccy, "deposit_cleared")
+            .await?;
+    }
+
     // WS 2.6 (TR-08): the state flip rides the stream too — the GL sees
     // the movement's lifecycle, not just its creation.
     outbox::record(&mut *tx, movement_id, "movement", serde_json::json!({})).await?;
@@ -624,6 +638,15 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     .execute(&mut *tx)
     .await?;
 
+    // DOM-05 (DR-14): update negative balance cause & age on reversal.
+    balance::sync_negative_balance_tracking(
+        &mut tx,
+        original.account_id,
+        original.currency,
+        "deposit_reversal",
+    )
+    .await?;
+
     tx.commit().await?;
 
     let row = sqlx::query(&format!(
@@ -635,8 +658,9 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     fetch_movement(&row)
 }
 
-/// FR-302 / FR-701: what the customer can distinguish — booked, available,
-/// held, pending — plus the FR-211 debt disclosure when booked goes negative.
+/// FR-302 / FR-701 / DR-14: what the customer can distinguish — booked,
+/// available, held, pending, debit_policy, negative cause & age — plus the
+/// FR-211 debt disclosure when booked goes negative.
 pub async fn balance_view(
     pool: &PgPool,
     account_id: Uuid,
@@ -649,19 +673,41 @@ pub async fn balance_view(
     let pending_debits = figs.pending_debits;
 
     let booked = figs.booked.normalize();
-    // Available: cleared money, minus what is held, minus what is still
-    // pending — each bucket subtracted exactly once (the old inline SQL
-    // double-counted held reservation debits against available).
-    // Display values are normalised to the value's natural scale
-    // (FR-206: computed unrounded, rounded for display) — whole yen for
-    // JPY, for example.
     let available = figs.available.normalize();
 
-    let negative_debt = (booked < Decimal::ZERO).then(|| {
-        format!(
+    let meta: Option<(
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )> = sqlx::query_as(
+        "SELECT debit_policy, negative_cause, negative_since \
+             FROM balances WHERE account_id = $1 AND currency = $2",
+    )
+    .bind(account_id)
+    .bind(currency.code())
+    .fetch_optional(pool)
+    .await?;
+    let (debit_policy, negative_cause, negative_since) = match meta {
+        Some((p, c, s)) => (p, c, s),
+        None => ("transient_only".to_string(), None, None),
+    };
+
+    let negative_debt = (booked < Decimal::ZERO).then(|| match (&negative_cause, negative_since) {
+        (Some(cause), Some(since)) => format!(
+            "your {currency} balance is negative ({booked} {currency}): \
+             this is a debt you owe the bank, disclosed as a transient negative balance \
+             (cause: {cause}, since: {})",
+            since.to_rfc3339()
+        ),
+        (Some(cause), None) => format!(
+            "your {currency} balance is negative ({booked} {currency}): \
+             this is a debt you owe the bank, disclosed as a transient negative balance \
+             (cause: {cause})"
+        ),
+        _ => format!(
             "your {currency} balance is negative ({booked} {currency}): \
              this is a debt you owe the bank, disclosed as a transient negative balance"
-        )
+        ),
     });
 
     Ok(BalanceView {
@@ -671,6 +717,9 @@ pub async fn balance_view(
         held,
         pending,
         pending_debits,
+        debit_policy,
+        negative_cause,
+        negative_since,
         negative_debt,
     })
 }

@@ -18,19 +18,68 @@ const DEFAULT_CUSTOMERS_CSV = path.resolve(
   "customers.csv",
 );
 
+const CUSTOMER_PII_FIELDS = [
+  "customer_id",
+  "customer_ref",
+  "locale",
+  "first_name",
+  "last_name",
+  "email",
+  "dob",
+  "address",
+  "city",
+  "postcode",
+  "segment",
+];
+
+function parseCsvLine(line) {
+  const out = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      out.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
 function loadCustomerDirectory(csvPath = DEFAULT_CUSTOMERS_CSV) {
   const map = new Map();
   if (!fs.existsSync(csvPath)) return map;
   const lines = fs.readFileSync(csvPath, "utf8").split(/\r?\n/).filter(Boolean);
   if (lines.length < 2) return map;
-  const headers = lines[0].split(",").map((h) => h.trim());
+  const headers = parseCsvLine(lines[0]);
   for (let i = 1; i < lines.length; i += 1) {
-    const cols = lines[i].split(",");
-    const rec = {};
+    const cols = parseCsvLine(lines[i]);
+    const raw = {};
     for (let j = 0; j < headers.length; j += 1) {
-      rec[headers[j]] = (cols[j] ?? "").trim();
+      raw[headers[j]] = cols[j] ?? "";
     }
-    if (rec.customer_id) map.set(rec.customer_id, rec);
+    if (raw.customer_id) {
+      // SEC-04: expose only CustomerPii OpenAPI fields (omit salary/rent/payday).
+      const sanitized = {};
+      for (const field of CUSTOMER_PII_FIELDS) {
+        if (field in raw) sanitized[field] = raw[field];
+      }
+      map.set(raw.customer_id, sanitized);
+    }
   }
   return map;
 }
@@ -119,6 +168,20 @@ export function createBffServer(config = {}) {
     config.allowDevLogin ?? (process.env.ALLOW_DEV_LOGIN === "true");
   const cookieSecure = config.cookieSecure ?? (process.env.COOKIE_SECURE === "true");
   const fetchImpl = config.fetchImpl ?? fetch;
+  // SEC-06: explicit tenant allowlist for tenant switching (comma-separated env or config array).
+  const allowedTenantsRaw =
+    config.allowedTenants ??
+    (process.env.ALLOWED_TENANTS
+      ? process.env.ALLOWED_TENANTS.split(",").map((s) => s.trim()).filter(Boolean)
+      : null);
+  const allowedTenants = allowedTenantsRaw ? new Set(allowedTenantsRaw) : null;
+
+  // SEC-07: fail closed at startup when production mode lacks a strong AUTH_HMAC_SECRET.
+  if (!allowDevLogin && authSecret.length < 32) {
+    throw new Error(
+      "AUTH_HMAC_SECRET (>= 32 bytes) is required when ALLOW_DEV_LOGIN is disabled.",
+    );
+  }
 
   const sessions = new Map();
 
@@ -198,6 +261,13 @@ export function createBffServer(config = {}) {
           })}\n\n`,
         );
         const timer = setInterval(() => {
+          const cur = sessions.get(active.sid);
+          const now = Date.now();
+          if (!cur || now - cur.createdAt > ABSOLUTE_TTL_MS || now - cur.lastSeenAt > IDLE_TTL_MS) {
+            clearInterval(timer);
+            res.end();
+            return;
+          }
           res.write(`event: heartbeat\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
         }, 15000);
         req.on("close", () => clearInterval(timer));
@@ -259,10 +329,15 @@ export function createBffServer(config = {}) {
         );
       }
 
-      // Logout
+      // Logout (SEC-07: enforce CSRF when an active session is present)
       if (method === "POST" && pathname === "/api/auth/logout") {
         const active = getActiveSession(req);
-        if (active) sessions.delete(active.sid);
+        if (active) {
+          if (req.headers["x-csrf-token"] !== active.session.csrfToken) {
+            return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId);
+          }
+          sessions.delete(active.sid);
+        }
         return sendJson(
           res,
           200,
@@ -271,7 +346,7 @@ export function createBffServer(config = {}) {
         );
       }
 
-      // Tenant switch
+      // Tenant switch (SEC-06: require explicit tenant allowlist authorization)
       if (method === "POST" && pathname === "/api/auth/tenant") {
         const active = getActiveSession(req);
         if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
@@ -283,30 +358,66 @@ export function createBffServer(config = {}) {
         if (!tenantKey) {
           return sendProblem(res, 400, "Bad request", "tenant_key is required.", requestId);
         }
+        if (allowedTenants && !allowedTenants.has(tenantKey)) {
+          return sendProblem(
+            res,
+            403,
+            "Forbidden",
+            `Tenant '${tenantKey}' is not authorized for this operator session.`,
+            requestId,
+          );
+        }
+        if (!allowedTenants && !allowDevLogin && tenantKey !== active.session.tenantKey) {
+          return sendProblem(
+            res,
+            403,
+            "Forbidden",
+            "Cross-tenant switching requires explicit ALLOWED_TENANTS / IdP tenant entitlements.",
+            requestId,
+          );
+        }
         active.session.tenantKey = tenantKey;
         active.session.stepUpUntil = 0;
         return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) });
       }
 
-      // Step-up MFA grant (5 minutes)
+      // Step-up MFA grant (5 minutes) — SEC-05: fail closed when ALLOW_DEV_LOGIN=false
       if (method === "POST" && pathname === "/api/auth/step-up") {
         const active = getActiveSession(req);
         if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
         if (req.headers["x-csrf-token"] !== active.session.csrfToken) {
           return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId);
         }
+        if (!allowDevLogin) {
+          return sendProblem(
+            res,
+            501,
+            "Step-up MFA provider required",
+            "ALLOW_DEV_LOGIN is disabled; configure OIDC/WebAuthn/TOTP step-up verification.",
+            requestId,
+          );
+        }
         const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-        if (allowDevLogin || (typeof body.code === "string" && /^\d{6}$/.test(body.code.trim()))) {
+        if (typeof body.code === "string" && body.code.trim().length > 0) {
           active.session.stepUpUntil = Date.now() + STEP_UP_TTL_MS;
           return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) });
         }
-        return sendProblem(res, 400, "Bad request", "Valid 6-digit MFA code required.", requestId);
+        return sendProblem(res, 400, "Bad request", "MFA verification code required.", requestId);
       }
 
-      // Customer PII directory lookup (authenticated, backed by local replay fixtures)
+      // Customer PII directory lookup (SEC-04: dev-fixture only; fail closed in prod)
       if (method === "GET" && pathname.startsWith("/api/customers/")) {
         const active = getActiveSession(req);
         if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
+        if (!allowDevLogin) {
+          return sendProblem(
+            res,
+            501,
+            "Customer directory API required",
+            "Local replay CSV PII lookup is disabled when ALLOW_DEV_LOGIN=false.",
+            requestId,
+          );
+        }
         const partyId = decodeURIComponent(pathname.slice("/api/customers/".length)).trim();
         const directory = loadCustomerDirectory(process.env.CUSTOMERS_CSV_PATH || DEFAULT_CUSTOMERS_CSV);
         const customer = directory.get(partyId);
@@ -386,7 +497,7 @@ export function createBffServer(config = {}) {
       if (method === "GET") {
         const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
         const candidate = path.resolve(PUBLIC_DIR, rel);
-        if (!candidate.startsWith(PUBLIC_DIR)) {
+        if (candidate !== PUBLIC_DIR && !candidate.startsWith(PUBLIC_DIR + path.sep)) {
           return sendProblem(res, 403, "Forbidden", "Invalid path.", requestId);
         }
         const filePath =
@@ -417,8 +528,9 @@ export function createBffServer(config = {}) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.LISTEN_PORT ?? 4000);
+  const host = process.env.LISTEN_HOST || "127.0.0.1";
   const server = createBffServer();
-  server.listen(port, "127.0.0.1", () => {
-    console.log(`corebank-backoffice listening on http://127.0.0.1:${port}`);
+  server.listen(port, host, () => {
+    console.log(`corebank-backoffice listening on http://${host}:${port}`);
   });
 }

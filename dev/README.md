@@ -1,73 +1,72 @@
 # Local dev environment
 
-Infrastructure runs on two emulators/containers, all local:
+## Default local stack (Docker Compose)
 
-| What | How | Endpoint |
+| Component | How | Endpoint |
 |---|---|---|
-| **EKS cluster** `corebank-dev` | [localemu](https://github.com/localemu/localemu) emulating EKS on a real **k3d/k3s** cluster | `kubectl` context `k3d-localemu-eks-corebank-dev` |
-| **RDS PostgreSQL** `corebank` | localemu emulating RDS running a **real PostgreSQL engine** in container `localemu-rds-corebank` | `postgres://corebank:corebank_dev@localhost:33449/corebank` |
-| **Pulsar** | plain Docker Compose (localemu does not emulate Pulsar) | `pulsar://localhost:6650`, admin `http://localhost:8080` |
+| **PostgreSQL 16** (`cb-postgres`) | Docker Compose (`make up`) | `postgres://corebank:corebank_dev@localhost:5432/corebank` |
+| **Apache Pulsar 3.3.6** (`cb-pulsar`) | Docker Compose (`make up`) | Broker `pulsar://localhost:6650`, Admin/WS `http://localhost:8080` |
+| **Core Banking API** (`corebank-backend`) | `cargo run` (`make run`) | `http://127.0.0.1:3000` (optional internal ops via `INTERNAL_LISTEN_ADDR=127.0.0.1:9090`) |
+| **Back Office BFF & SPA** (`backoffice/`) | `cd backoffice && npm start` | `http://127.0.0.1:4000` |
 
-Dev credentials only: `test`/`test` for AWS, `corebank`/`corebank_dev` for Postgres.
+Dev credentials only: `corebank` / `corebank_dev` for Postgres.
 
-## Prerequisites
+### Prerequisites
 
-- Docker (running), `k3d`, `kubectl`, `aws` CLI, `localemu` — installed via:
-  ```bash
-  curl -sL https://github.com/k3d-io/k3d/releases/latest/download/k3d-linux-amd64 -o ~/.local/bin/k3d && chmod +x ~/.local/bin/k3d
-  uv tool install localemu
-  uv tool install awscli
-  ```
+- Docker (running)
+- Rust toolchain (see `rust-toolchain.toml`)
+- Node.js >= 20 (for `backoffice/`)
+- Optional: `sqlx-cli` (only if running `make migrate` manually instead of `RUN_MIGRATIONS=true`)
 
-## Start
+### Start & verify
 
 ```bash
-# 1. AWS emulation (EKS via k3d + real-engine RDS)
-RDS_DOCKER_BACKEND=1 EKS_K8S_PROVIDER=k3d localemu start -d
+# 1. Start PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env from dev/.env.example)
+make up
 
-# 2. Pulsar
-docker compose -f dev/docker-compose.yml --env-file dev/.env up -d
+# 2. Run the full Rust backend test suite + Back Office BFF tests
+make test
+make test-backoffice
 
-# 3. Create the resources (once per localemu restart — state is in-memory)
-source dev/.env
-export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION AWS_ENDPOINT_URL
+# 3. Bootstrap least-privilege DB roles and verify immutability + fail-closed RLS
+make db-security-verify
 
-aws eks create-cluster --name corebank-dev --role-arn \
-  arn:aws:iam::000000000000:role/fake --resources-vpc-config '{}'
-aws rds create-db-instance --db-instance-identifier corebank \
-  --allocated-storage 20 --db-instance-class db.t3.micro --engine postgres \
-  --master-username corebank --master-user-password corebank_dev
+# 4. Run the Rust API server locally (loopback dev mode)
+DATABASE_URL=postgres://corebank:corebank_dev@localhost:5432/corebank \
+ALLOW_INSECURE_DEV_AUTH=true \
+RUN_MIGRATIONS=true \
+  make run
+
+# 5. Run the Back Office BFF + Web SPA (in another terminal)
+cd backoffice && ALLOW_DEV_LOGIN=true npm start
 ```
 
-> The RDS host port is assigned at instance creation and can change between
-> restarts. Re-read it with
-> `aws rds describe-db-instances --query 'DBInstances[].Endpoint'` and update
-> `dev/.env` (`RDS_PORT`, `DATABASE_URL`) if it moved.
-
-## kubectl access
-
-`aws eks update-kubeconfig` writes a context whose credentials localemu's
-emulator does not serve; the working kubeconfig is the k3d one. Merge it:
+### Everyday commands
 
 ```bash
+make up                  # start cb-postgres (5432) + cb-pulsar (6650/8080)
+make psql                # open psql into cb-postgres
+make check               # cargo fmt --check + cargo clippy --all-targets -- -D warnings
+make test                # Rust unit + PostgreSQL integration tests
+make test-backoffice     # Node.js Back Office BFF tests
+make db-security-verify  # verify 3-role DB separation + append-only triggers + RLS
+make down                # stop containers (volumes kept)
+```
+
+---
+
+## Optional: Cloud-emulated stack (`localemu` EKS + RDS)
+
+If you want to exercise Kubernetes manifests (`deploy/k8s-example.yaml`) locally:
+
+```bash
+make emu-start           # starts k3d EKS + emulated RDS container
+# Check the dynamically assigned RDS endpoint and update DATABASE_URL:
+aws rds describe-db-instances --query 'DBInstances[].Endpoint'
 k3d kubeconfig get localemu-eks-corebank-dev > /tmp/k3d-kubeconfig.yaml
 KUBECONFIG=~/.kube/config:/tmp/k3d-kubeconfig.yaml kubectl config view --flatten > /tmp/m.yaml \
   && mv /tmp/m.yaml ~/.kube/config
 kubectl config use-context k3d-localemu-eks-corebank-dev
 kubectl get nodes
-```
-
-## Use
-
-```bash
-make up            # pulsar
-make psql          # psql into the emulated RDS instance
-make build run     # rust backend
-```
-
-## Stop
-
-```bash
-docker compose -f dev/docker-compose.yml --env-file dev/.env down
-localemu stop      # also tears down the k3d cluster + RDS container
+make emu-stop            # tears down k3d cluster + RDS container
 ```

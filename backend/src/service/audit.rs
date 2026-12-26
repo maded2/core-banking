@@ -84,6 +84,30 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
     .await?
     .ok_or_else(|| crate::error::Error::NotFound(format!("account {}", req.account_id)))?;
 
+    trail_in_tenant(pool, &tenant_key, req).await
+}
+
+/// SEC-09: read an account's audit trail inside a tenant-scoped transaction
+/// (`app.tenant_key`) so fail-closed RLS applies cleanly under `corebank_app`.
+pub async fn trail_in_tenant(
+    pool: &PgPool,
+    tenant_key: &str,
+    req: TrailRequest,
+) -> Result<Vec<TrailEntry>> {
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
+    let owner_tenant: Option<String> = sqlx::query_scalar(
+        "SELECT p.tenant_key FROM accounts a JOIN products p ON p.id = a.product_id WHERE a.id = $1",
+    )
+    .bind(req.account_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if owner_tenant.as_deref() != Some(tenant_key) {
+        return Err(crate::error::Error::NotFound(format!(
+            "account {}",
+            req.account_id
+        )));
+    }
+
     // Period bounds apply to the recording date (when the change happened),
     // not the value date (which business day it affects).
     let base = "SELECT occurred_at, actor, action, entity_type, entity_id, detail, reason \
@@ -115,7 +139,7 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
     // Binds are positional: $1 account, $2 tenant_key, then from, then to.
     let mut q = sqlx::query(&sql)
         .bind(req.account_id.to_string())
-        .bind(&tenant_key);
+        .bind(tenant_key);
     if let Some(from) = req.from {
         q = q.bind(from);
     }
@@ -123,7 +147,7 @@ pub async fn trail(pool: &PgPool, req: TrailRequest) -> Result<Vec<TrailEntry>> 
         q = q.bind(to);
     }
 
-    let rows = q.fetch_all(pool).await?;
+    let rows = q.fetch_all(&mut *tx).await?;
 
     let mut entries: Vec<TrailEntry> = rows
         .iter()

@@ -76,8 +76,8 @@ pub async fn set_fraud_setting_in_tenant(
     value: serde_json::Value,
     actor: &str,
 ) -> Result<()> {
-    // WS 2.3: the setting and its record commit together.
-    let mut tx = pool.begin().await?;
+    // WS 2.3 / SEC-11: the setting and its tenant-scoped audit record commit together.
+    let mut tx = crate::db::begin_tenant_tx(pool, tenant_key).await?;
     crate::service::tenancy::require_active_tenant(&mut *tx, tenant_key).await?;
     sqlx::query(
         "INSERT INTO fraud_control_settings (tenant_key, setting, value, updated_at, actor) \
@@ -92,14 +92,15 @@ pub async fn set_fraud_setting_in_tenant(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, tenant_key) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(actor)
     .bind("fraud_setting_set")
     .bind("fraud_control")
     .bind(setting)
     .bind(serde_json::json!({ "tenant_key": tenant_key, "setting": setting, "value": value }))
+    .bind(tenant_key)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -542,13 +543,26 @@ pub async fn clear_screening_block(
     actor: &str,
     reason: &str,
 ) -> Result<()> {
-    let row = sqlx::query("SELECT origin, decision FROM screening_decisions WHERE id = $1")
-        .bind(decision_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("screening decision {decision_id}")))?;
+    let row = sqlx::query(
+        "SELECT sd.origin, sd.decision, \
+                COALESCE(sd.account_id, b.account_id) AS resolved_account_id, \
+                COALESCE(p.tenant_key, pb.tenant_key) AS resolved_tenant_key \
+         FROM screening_decisions sd \
+         LEFT JOIN accounts a ON a.id = sd.account_id \
+         LEFT JOIN products p ON p.id = a.product_id \
+         LEFT JOIN beneficiaries b ON b.id = sd.beneficiary_id \
+         LEFT JOIN accounts ab ON ab.id = b.account_id \
+         LEFT JOIN products pb ON pb.id = ab.product_id \
+         WHERE sd.id = $1",
+    )
+    .bind(decision_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("screening decision {decision_id}")))?;
     let origin: String = row.try_get("origin")?;
     let decision: String = row.try_get("decision")?;
+    let resolved_account_id: Option<Uuid> = row.try_get("resolved_account_id")?;
+    let resolved_tenant_key: Option<String> = row.try_get("resolved_tenant_key")?;
     if decision != "block" {
         return Err(Error::validation("only block decisions can be overridden"));
     }
@@ -560,8 +574,9 @@ pub async fn clear_screening_block(
     if reason.trim().is_empty() {
         return Err(Error::validation("an override needs a reason"));
     }
-    // WS 2.3: the override and its record commit together.
-    let mut tx = pool.begin().await?;
+    let tenant_key = resolved_tenant_key.unwrap_or_else(|| "platform".to_string());
+    // WS 2.3 / SEC-11: the override and its tenant-scoped audit record commit together.
+    let mut tx = crate::db::begin_tenant_tx(pool, &tenant_key).await?;
     sqlx::query(
         "INSERT INTO screening_overrides (id, decision_id, overridden_by, reason) \
          VALUES ($1, $2, $3, $4)",
@@ -573,14 +588,20 @@ pub async fn clear_screening_block(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO audit_log (actor, action, entity_type, entity_id, detail, tenant_key, account_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(actor)
     .bind("screening_block_overridden")
     .bind("screening_decision")
     .bind(decision_id.to_string())
-    .bind(serde_json::json!({ "origin": origin, "reason": reason.trim() }))
+    .bind(serde_json::json!({
+        "origin": origin,
+        "reason": reason.trim(),
+        "account_id": resolved_account_id.map(|u| u.to_string()),
+    }))
+    .bind(&tenant_key)
+    .bind(resolved_account_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

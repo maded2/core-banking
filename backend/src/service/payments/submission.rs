@@ -320,34 +320,50 @@ pub async fn submit_payment(pool: &PgPool, req: SubmitPaymentRequest) -> Result<
     };
 
     let mut post_funding_accepted = false;
-    // WS 2.4 / DR-18: confirmed funding is reserved at acceptance. The
+    // WS 2.4 / DR-18 / DOM-01: confirmed funding is reserved at acceptance. The
     // gate SELECT above is only the fast refusal — the reservation is
     // claimed atomically inside the submit transaction, so concurrent
-    // submissions cannot overcommit the position.
+    // submissions cannot overcommit the position. When `tenants.require_funding_route`
+    // is enabled, an absent `funding_positions` row fails closed (FR-422).
     let mut funding_reserved: Option<Decimal> = None;
-    if let Some((route_confirmed, funded)) = funding {
-        let shortfall = !route_confirmed || funded < total_cost;
-        if shortfall && !req.accept_post_funding {
-            let reason = if route_confirmed {
-                format!(
-                    "funding for {} is short: confirmed position {}, required {} \
-                     — the payment was not submitted; accept post-funding \
-                     explicitly to submit anyway",
-                    req.currency, funded, total_cost
-                )
-            } else {
-                format!(
-                    "funding for {} cannot be confirmed: no confirmed funding \
-                     route — the payment was not submitted; accept post-funding \
-                     explicitly to submit anyway",
-                    req.currency
-                )
-            };
-            return Err(Error::refused(reason));
+    match funding {
+        Some((route_confirmed, funded)) => {
+            let shortfall = !route_confirmed || funded < total_cost;
+            if shortfall && !req.accept_post_funding {
+                let reason = if route_confirmed {
+                    format!(
+                        "funding for {} is short: confirmed position {}, required {} \
+                         — the payment was not submitted; accept post-funding \
+                         explicitly to submit anyway",
+                        req.currency, funded, total_cost
+                    )
+                } else {
+                    format!(
+                        "funding for {} cannot be confirmed: no confirmed funding \
+                         route — the payment was not submitted; accept post-funding \
+                         explicitly to submit anyway",
+                        req.currency
+                    )
+                };
+                return Err(Error::refused(reason));
+            }
+            post_funding_accepted = shortfall && req.accept_post_funding;
+            if !shortfall {
+                funding_reserved = Some(total_cost);
+            }
         }
-        post_funding_accepted = shortfall && req.accept_post_funding;
-        if !shortfall {
-            funding_reserved = Some(total_cost);
+        None => {
+            if tenancy::require_funding_route(pool, &tenant).await? {
+                if !req.accept_post_funding {
+                    return Err(Error::refused(format!(
+                        "funding for {} cannot be confirmed: no confirmed funding \
+                         route is configured for tenant '{}' — the payment was not \
+                         submitted; accept post-funding explicitly to submit anyway (FR-422, DR-18)",
+                        req.currency, tenant
+                    )));
+                }
+                post_funding_accepted = true;
+            }
         }
     }
 

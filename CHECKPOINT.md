@@ -1,24 +1,37 @@
-# Checkpoint — 2026-11-29
+# Checkpoint — 2026-12-26
 
-**State:** requirements baseline **v0.3** complete, all blocking questions closed, 19 decisions recorded.
-**Not yet:** options refresh against the vendor model, and three contract-stage verifications.
+**State:** requirements baseline **v0.3** complete, all blocking requirement questions closed, **25** decisions recorded (`DR-01 … DR-25`; `DR-20` confirmed **Decided**).
+**Not yet:** options refresh against the vendor model, downstream GL consumer, and three contract-stage verifications.
 
 ---
 
-## Current state — 2026-12-25
+## Current state — 2026-12-26
 
 Implementation delivered and hardened: 37 stories across 10 epics, Part 2
 remediation (WS 2.1–2.6), Phases 1–4 production-readiness remediation,
-R1–R13 remediation series, and 2026-12-25 security/performance/test-quality
-hardening (`sqlx::migrate!` `0001..0014`, fail-closed RLS across 27 tables
-incl. `audit_log` with denormalized `tenant_key` on `balances`/`movements`/
-`payments`, 3-role DB separation `corebank_migrator`/`corebank_app`/
-`corebank_worker`, hash-chained ledger MACs with `key_id` rotation, 16-shard
-`ReplayCache` + `ReplayStore` trait, per-job scheduler advisory locks,
-reference K8s manifests, `docs/architecture.md`, `docs/security.md`, 11 new
-pure unit tests, and 3 oversized test suites split into 7 focused suites).
-Suite: **435 tests** (84 suites), `cargo fmt --check` clean, clippy 0 warnings.
-The open questions below remain open — none blocks delivery.
+R1–R13 remediation series, Back Office API + zero-dependency Node.js BFF/SPA
+(`backoffice/`), 100-account synthetic replay harness (`backend/replay/`,
+`backend/examples/replay_100.rs`), and 2026-12-26 security/RLS/observability
+hardening (`sqlx::migrate!` `0001..0017`, fail-closed RLS across 28 tables
+incl. `audit_log` and `command_dead_letters` + full `backoffice.rs` tenant-tx plumbing, 3-role DB
+separation `corebank_migrator`/`corebank_app`/`corebank_worker` with
+`WORKER_DATABASE_URL` + `RUN_MIGRATIONS_ONLY=true`, wired `MacKeyRing` key
+rotation + frozen `movements.key_id`/`tenant_key`, fail-closed BFF & backend
+RBAC, shared `ApiMetrics` on `INTERNAL_LISTEN_ADDR`, 16-shard `ReplayCache`
+with `256,000` capacity / `10,000` per-tenant cap, per-job scheduler advisory
+locks incl. daily interest accrual & month-end capitalisation, DR-13/DR-14/DR-16
+domain completeness, TR-22 async pre-acceptance checks, and TR-24 DB-backed
+dead-letter queue with Back Office UI controls).
+Suite: **444 tests** (**87 suites**; 428 integration + 16 unit) + **4** Back
+Office BFF tests, `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings`
+0 warnings, `make db-security-verify` 12/12 checks passing.
+Coverage (`2026-12-26`): Rust workspace **80.45%** lines (`14,828 / 18,432`),
+**75.04%** regions, **72.45%** functions (`cargo llvm-cov --workspace --all-targets`,
+gate `>= 80%`) — domain `service/` **90.73%** (`11,316 / 12,472` lines), `api/`
+**66.12%** (`auth.rs` `90.91%`), `workers/` **44.14%** (`scheduler.rs` `78.19%`);
+Back Office BFF **78.82%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `97.92%`,
+`server.mjs` `64.93%`).
+The open questions below remain open — none blocks core delivery.
 
 **R1–R13 remediation series (ATDD, RED→GREEN→REFACTOR):** completed after the
 Phases 1–4 hardening — concurrent idempotency serialisation (R1), outbox
@@ -28,7 +41,7 @@ auth (R5), FR-417 plain-language errors (R6), schema/migrations single source
 of truth (R7), injectable domain Clock (R8), migration-policy/scheduler/metrics
 hardening (R9), tenant FX pricing bounds (R10), `Idempotency-Key` header +
 core lifecycle API surface (R11), hold-uniqueness/integrity guards (R12),
-and doc-count/coverage CI gates (R13). Migrations now `0001..0005`.
+and doc-count/coverage CI gates (R13). Migrations now span `0001..0017`.
 
 ---
 
@@ -36,7 +49,7 @@ and doc-count/coverage CI gates (R13). Migrations now `0001..0005`.
 
 | | Count |
 |---|---|
-| Decisions recorded (DR-01 … DR-21) | **21** (DR-20 provisional) |
+| Decisions recorded (DR-01 … DR-25) | **25** (DR-05 superseded by DR-06; DR-10 superseded by DR-11; DR-20 Decided) |
 | Requirements (FR) | 158 |
 | Business rules (BR) | 30 |
 | Non-functional requirements (NFR) | 21 |
@@ -54,14 +67,14 @@ and doc-count/coverage CI gates (R13). Migrations now `0001..0005`.
 |---|---|
 | **Structure** | DR-01 one identity + N balances · DR-03 currency from message · DR-04 auto-create balance |
 | **Ownership** | DR-02 KYC graph + registry, fail-closed |
-| **Currency** | DR-05/06 eight currencies (no NZD) · DR-11 offshore CNH |
+| **Currency** | DR-05/06 eight currencies (no NZD) · DR-10→DR-11 offshore CNH |
 | **Scope** | DR-09 deposits + internal transfers + outbound payments; no investments, cards, credit |
 | **Delivery** | DR-07 three modes + M4 migration · DR-08 source-agnostic migration, standardise at the seam |
 | **Interest** | DR-12 closing balance, value-dated · DR-15 Act/365 fixed · DR-13 monthly capitalisation · DR-16 round once at month end |
 | **Credit** | DR-14 zero floor + transient negative; overdraft is a later module |
 | **Payments** | DR-17 vendor ≠ clearing ≠ funding · DR-18 funding with partner banks · DR-19 three states |
-| **Events** | DR-21 message-driven movement · DR-22 transactional outbox, pluggable publisher |
-| **S-series** | DR-23 migration opt-in · DR-24 tenant FX pricing bounds · DR-25 API surface + step-up matrix |
+| **Sharding & Events** | DR-20 tenant-keyed sharding + `HASH (account_id)` outbox · DR-21 message-driven movement · DR-22 transactional outbox, pluggable publisher |
+| **S-series** | DR-23 migration opt-in & fail-closed auth · DR-24 tenant FX pricing bounds · DR-25 API surface + step-up matrix |
 
 ---
 

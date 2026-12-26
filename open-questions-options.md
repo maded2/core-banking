@@ -756,8 +756,8 @@ Q-01 (context) ──→ migration requirements ──→ Q-33 (reopen) and FR-7
 | Q-11 | Reversal loss | A customer / B bank / C insurance / D prevent | A + grace | B (E5, E6) analog |
 | Q-12 | Hold maxima | A statutory / B risk-based / C instruments only / D none | B | A (E5) |
 | **Q-13** | **Rails at launch** | **A domestic / B +regional / C +SWIFT / D instant-only** | **B** | B (E18, E20) |
-| Q-14 | Return fee bearer | A customer / B bank / C customer-caused / D primary-ccy | C | None |
-| Q-15 | Status vocabulary | A rail-native / B 5-state / C two-level / D 3-state | C | A (E9, E10) |
+| Q-14 | Return fee bearer | A customer / B bank / C bank absorbs / D customer-caused | D | None |
+| Q-15 | Status vocabulary | A rail-native / B 5-state / C two-level / D 3-state / E 3-state + events *(DECIDED: DR-19)* | E + D *(DR-19)* | A (E9, E10) |
 | **Q-16** | **Same-owner evidence** | **A self-declare / B KYC graph / C registry / D per-transfer / E record match** | **B + C** | A (E13) |
 | Q-17 | Own-account policy | A free unlimited / B free+caps / C free slow / D priced | B | B (E20, by contrast) |
 | Q-18 | Misdirection liability | A customer / B bank guarantee / C verify at entry / D hold | A + C | B (E20) analog |

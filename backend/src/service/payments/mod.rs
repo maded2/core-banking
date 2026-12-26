@@ -20,7 +20,7 @@ pub use schedules::{
 pub use settlement::{
     PaymentStatusView, RecallRequest, RecordReturnRequest, RecordSchemeStatusRequest, ReturnResult,
     fail_payment_for_funding, payment_status, record_payment_return, record_scheme_status,
-    request_recall,
+    request_recall, request_recall_with_reason,
 };
 pub use submission::{PaymentSubmission, SubmitPaymentRequest, submit_payment};
 

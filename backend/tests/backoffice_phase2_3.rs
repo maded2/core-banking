@@ -68,9 +68,15 @@ async fn backoffice_phase2_aml_fraud_and_governance() {
     let list = json_body(res).await;
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
-    let partner_item = items.iter().find(|i| i["id"] == partner_block.to_string()).unwrap();
+    let partner_item = items
+        .iter()
+        .find(|i| i["id"] == partner_block.to_string())
+        .unwrap();
     assert_eq!(partner_item["overridable"], false);
-    let our_item = items.iter().find(|i| i["id"] == our_block.to_string()).unwrap();
+    let our_item = items
+        .iter()
+        .find(|i| i["id"] == our_block.to_string())
+        .unwrap();
     assert_eq!(our_item["overridable"], true);
 
     // Cross-tenant override -> 404.
@@ -85,7 +91,9 @@ async fn backoffice_phase2_aml_fraud_and_governance() {
                 .header("x-tenant-key", "other")
                 .header("x-role", "aml_analyst")
                 .header("x-step-up", "verified")
-                .body(Body::from(json!({ "reason": "false positive" }).to_string()))
+                .body(Body::from(
+                    json!({ "reason": "false positive" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -103,7 +111,9 @@ async fn backoffice_phase2_aml_fraud_and_governance() {
                 .header("x-principal", "aml-1")
                 .header("x-tenant-key", "platform")
                 .header("x-role", "aml_analyst")
-                .body(Body::from(json!({ "reason": "false positive" }).to_string()))
+                .body(Body::from(
+                    json!({ "reason": "false positive" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -116,7 +126,9 @@ async fn backoffice_phase2_aml_fraud_and_governance() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/v1/aml/screening-decisions/{partner_block}/override"))
+                .uri(format!(
+                    "/v1/aml/screening-decisions/{partner_block}/override"
+                ))
                 .header("content-type", "application/json")
                 .header("x-principal", "aml-1")
                 .header("x-tenant-key", "platform")
@@ -141,7 +153,9 @@ async fn backoffice_phase2_aml_fraud_and_governance() {
                 .header("x-tenant-key", "platform")
                 .header("x-role", "aml_analyst")
                 .header("x-step-up", "verified")
-                .body(Body::from(json!({ "reason": "verified false positive" }).to_string()))
+                .body(Body::from(
+                    json!({ "reason": "verified false positive" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -166,6 +180,17 @@ async fn backoffice_phase2_aml_fraud_and_governance() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+
+    // SEC-11: fraud_setting_set and screening_block_overridden must populate tenant_key in audit_log.
+    let tagged_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM audit_log \
+         WHERE action IN ('fraud_setting_set', 'screening_block_overridden') \
+           AND tenant_key = 'platform'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(tagged_audits, 2);
 
     for uri in [
         "/v1/fraud/settings",
@@ -252,6 +277,99 @@ async fn backoffice_phase3_export_integrity_and_queues() {
     let report = json_body(res).await;
     assert_eq!(report["verified"], true);
     assert_eq!(report["checked_movements"], 1);
+    assert_eq!(report["key_id"], 1);
+
+    // SEC-01: fraud_analyst cannot invoke integrity/verify (aligned with ROLE_PERMISSIONS).
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/accounts/{acct}/integrity/verify"))
+                .header("content-type", "application/json")
+                .header("x-principal", "fraud-1")
+                .header("x-tenant-key", "platform")
+                .header("x-role", "fraud_analyst")
+                .body(Body::from(json!({ "currency": "USD" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // SEC-02: strictly read-only auditor is denied on money-movement endpoints.
+    let acct2 = db.open_account("CURRENT").await;
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/transfers")
+                .header("content-type", "application/json")
+                .header("x-principal", "auditor-1")
+                .header("x-tenant-key", "platform")
+                .header("x-role", "auditor")
+                .header("Idempotency-Key", "aud-xfer-denied")
+                .body(Body::from(
+                    json!({
+                        "from_account": acct,
+                        "to_account": acct2,
+                        "amount": "10.00",
+                        "currency": "USD",
+                        "value_date": "2026-06-01"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // OPS-01: split_routers_with_shards shares ApiMetrics between public and internal /metrics.
+    let (pub_app, int_app) = api::split_routers_with_shards(
+        corebank_backend::db::ShardRouter::single(db.pool.clone()),
+        ApiConfig {
+            auth_hmac_secret: None,
+        },
+        None,
+        "public/default/ledger-commands".to_string(),
+    );
+    let _ = pub_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/accounts")
+                .header("x-principal", "auditor-1")
+                .header("x-tenant-key", "platform")
+                .header("x-role", "auditor")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_res = int_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        to_bytes(metrics_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_text.contains("corebank_http_requests_total 1"),
+        "expected shared counter >= 1 on internal /metrics, got:\n{metrics_text}"
+    );
 
     // Audit trail CSV export includes X-Content-SHA256 header and logs itself.
     let res = app
@@ -271,7 +389,11 @@ async fn backoffice_phase3_export_integrity_and_queues() {
     assert_eq!(res.status(), StatusCode::OK);
     assert!(res.headers().contains_key("x-content-sha256"));
     let csv = to_bytes(res.into_body(), usize::MAX).await.unwrap();
-    assert!(std::str::from_utf8(&csv).unwrap().starts_with("id,occurred_at,actor,"));
+    assert!(
+        std::str::from_utf8(&csv)
+            .unwrap()
+            .starts_with("id,occurred_at,actor,")
+    );
 
     let export_audits: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM audit_log WHERE action = 'audit_log_exported'",

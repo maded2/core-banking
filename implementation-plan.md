@@ -35,14 +35,14 @@
 - **Line 48 (Interest):**
   - Change *"Savings interest settles on closure; accrued interest includes migrated opening figures"* to:
     *"Savings interest settles on closure; reported accrued interest includes migrated opening figures from the cut-over date (post-cutover accruals capitalise automatically; payout of pre-migration opening accrual is held open as a documented product boundary)."* *(Superseded by WS 2.2: the migrated opening figure is reported from the cut-over date and paid exactly once, at the first posting — SALES.md carries the closed wording.)*
-  - Why: Matches [`backend/src/service/interest.rs`](./backend/src/service/interest.rs#L326-L353) vs [`interest.rs`](./backend/src/service/interest.rs#L532-L549) and the documented boundary in [`backend/src/service/migration.rs`](./backend/src/service/migration.rs#L28-L30).
+  - Why: Matches [`backend/src/service/interest.rs`](./backend/src/service/interest.rs) and the documented boundary in [`backend/src/service/migration/`](./backend/src/service/migration/mod.rs).
 - **Line 56 (Evidence & disputes):**
   - Change *"time-travel balances as of any past date (FR-706 — reproducing what the customer saw)"* to:
     *"value-dated temporal balance snapshots as of any date from cut-over onward (FR-706 — computed over movements by value date)"*.
   - Why: Matches [`backend/src/service/statements.rs`](./backend/src/service/statements.rs#L10-L13) (movements use current lifecycle `status`, and pre-cutover `migration_history` rows are retrieved separately via `migration_history_for`).
 - **Line 66 & Line 68 (Migration):**
   - Clarify on Line 66 that a carried hold reduces availability while keeping `deposits::balance_view` booked balance unchanged.
-  - Clarify on Line 68 that when control totals are supplied (without an `A-14` declared exception), the parity gate blocks commitment until differences beyond tolerance are explained; books without control totals record the `A-14` scoping note in the seam disclosure ([`backend/src/service/migration.rs`](./backend/src/service/migration.rs#L627-L659)).
+  - Clarify on Line 68 that when control totals are supplied (without an `A-14` declared exception), the parity gate blocks commitment until differences beyond tolerance are explained; books without control totals record the `A-14` scoping note in the seam disclosure ([`backend/src/service/migration/parity.rs`](./backend/src/service/migration/parity.rs)).
 
 ### Step 1.4 — Update "What ships today — and what's wired next" with Downstream Pulsar GL Architecture ([`SALES.md`](./SALES.md#L123-L135))
 - Expand **"Today"** to state clearly that `corebank-backend` is the **customer sub-ledger domain library**, verified sequentially across 239 acceptance and unit tests against PostgreSQL.
@@ -65,7 +65,7 @@
 
 ---
 
-## Part 2 — `backend/` Engineering Remediation Plan (Customer Sub-Ledger Blueprint) `[ ] Pending`
+## Part 2 — `backend/` Engineering Remediation Plan (Customer Sub-Ledger Blueprint) `[x] Completed`
 
 Execute the following six workstreams in strict ATDD order (`Red → Green → Refactor`), preserving the **customer sub-ledger** scope (no internal double-entry GL tables).
 
@@ -128,7 +128,7 @@ flowchart TD
   - In `credits::resolve_suspense(..., apply: true)`, re-verify `eligible_currencies` and ensure the `balances` row exists before crediting.
 
 ### Workstream 2.5 — Transactional & Tenant-Aware Migration Engine
-- [x] **1. Atomic cut-over commit:** Wrap `migration::commit_batch` ([`migration.rs`](./backend/src/service/migration.rs#L587-L1098)) in a single database transaction (passing `&mut tx` into internal account-opening, beneficiary, schedule, hold, shadow, and document helpers) so mid-batch failures roll back cleanly (`TR-14`).
+- [x] **1. Atomic cut-over commit:** Wrap `migration::commit_batch` ([`migration/commit.rs`](./backend/src/service/migration/commit.rs)) in a single database transaction (passing `&mut tx` into internal account-opening, beneficiary, schedule, hold, shadow, and document helpers) so mid-batch failures roll back cleanly (`TR-14`).
 - [x] **2. Tenant isolation:** Scope `products` lookups in `stage_account_opening` / `stage_open_item` by `tenant_key = batch.tenant` and open migrated accounts via `open_account_in_tenant` (`FR-1109`).
 - [x] **3. Zero & negative opening balances:** Handle `opening_balance == 0` (open balance row with zero movement, matching `open_account`) and `opening_balance < 0` (`direction = 'debit', amount = abs(opening_balance)` per `DR-14`).
 - [x] **4. Per-account beneficiary keys:** Key `beneficiary_map` by `(source_account_id, source_beneficiary_id)`.

@@ -67,6 +67,14 @@ const AUDIT_READ_ROLES: &[Role] = &[
     Role::PlatformAdmin,
 ];
 
+/// SEC-01: aligned with `ROLE_PERMISSIONS.actions.integrity_verify` in BFF/UI.
+const INTEGRITY_VERIFY_ROLES: &[Role] = &[
+    Role::OpsApprover,
+    Role::ComplianceOfficer,
+    Role::Auditor,
+    Role::PlatformAdmin,
+];
+
 const UNFREEZE_ROLES: &[Role] = &[
     Role::OpsApprover,
     Role::AmlAnalyst,
@@ -90,8 +98,7 @@ fn encode_uuid_cursor(id: Uuid) -> String {
 }
 
 fn decode_uuid_cursor(raw: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(raw.trim())
-        .map_err(|_| ApiError::bad_request("invalid cursor: expected UUID"))
+    Uuid::parse_str(raw.trim()).map_err(|_| ApiError::bad_request("invalid cursor: expected UUID"))
 }
 
 fn encode_i64_cursor(id: i64) -> String {
@@ -144,11 +151,7 @@ pub async fn list_accounts(
 ) -> Result<Json<Page<AccountSummary>>, ApiError> {
     auth.require_role(BACKOFFICE_READ_ROLES, "listing accounts")?;
     let limit = clamp_limit(q.limit)?;
-    let cursor_id = q
-        .cursor
-        .as_deref()
-        .map(decode_uuid_cursor)
-        .transpose()?;
+    let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
 
     if let Some(ref st) = q.status
         && !matches!(st.as_str(), "open" | "frozen" | "dormant" | "closed")
@@ -159,6 +162,7 @@ pub async fn list_accounts(
     }
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT a.id, a.identifier, p.code AS product_code, a.status, a.dormant_since, a.opened_on, \
                 (SELECT ao.party_id FROM account_owners ao \
@@ -195,7 +199,11 @@ pub async fn list_accounts(
 
     qb.push(" ORDER BY a.id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -204,13 +212,23 @@ pub async fn list_accounts(
         let status: String = row.try_get("status").map_err(crate::error::Error::from)?;
         items.push(AccountSummary {
             account_id: row.try_get("id").map_err(crate::error::Error::from)?,
-            identifier: row.try_get("identifier").map_err(crate::error::Error::from)?,
-            product_code: row.try_get("product_code").map_err(crate::error::Error::from)?,
+            identifier: row
+                .try_get("identifier")
+                .map_err(crate::error::Error::from)?,
+            product_code: row
+                .try_get("product_code")
+                .map_err(crate::error::Error::from)?,
             is_frozen: status == "frozen",
             status,
-            dormant_since: row.try_get("dormant_since").map_err(crate::error::Error::from)?,
-            legal_owner: row.try_get("legal_owner").map_err(crate::error::Error::from)?,
-            opened_on: row.try_get("opened_on").map_err(crate::error::Error::from)?,
+            dormant_since: row
+                .try_get("dormant_since")
+                .map_err(crate::error::Error::from)?,
+            legal_owner: row
+                .try_get("legal_owner")
+                .map_err(crate::error::Error::from)?,
+            opened_on: row
+                .try_get("opened_on")
+                .map_err(crate::error::Error::from)?,
             active_holds_count: row
                 .try_get("active_holds_count")
                 .map_err(crate::error::Error::from)?,
@@ -270,6 +288,7 @@ pub async fn get_account_detail(
     auth.require_role(BACKOFFICE_READ_ROLES, "viewing account detail")?;
     let pool = state.pool_for(&auth.tenant_key);
     verify_account_tenant(pool, &auth, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let row = sqlx::query(
         "SELECT a.id, a.identifier, p.code AS product_code, a.status, a.dormant_since, \
@@ -282,7 +301,7 @@ pub async fn get_account_detail(
     )
     .bind(account_id)
     .bind(&auth.tenant_key)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?
     .ok_or_else(|| crate::error::Error::NotFound(format!("account {account_id}")))?;
@@ -291,7 +310,7 @@ pub async fn get_account_detail(
         "SELECT party_id, role FROM account_owners WHERE account_id = $1 ORDER BY role, party_id",
     )
     .bind(account_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
     let mut owners = Vec::with_capacity(owner_rows.len());
@@ -307,7 +326,7 @@ pub async fn get_account_detail(
          FROM account_mandates WHERE account_id = $1 ORDER BY granted_on DESC, id DESC",
     )
     .bind(account_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
     let mut mandates = Vec::with_capacity(mandate_rows.len());
@@ -326,16 +345,26 @@ pub async fn get_account_detail(
     let status: String = row.try_get("status").map_err(crate::error::Error::from)?;
     Ok(Json(AccountDetail {
         account_id: row.try_get("id").map_err(crate::error::Error::from)?,
-        identifier: row.try_get("identifier").map_err(crate::error::Error::from)?,
-        product_code: row.try_get("product_code").map_err(crate::error::Error::from)?,
+        identifier: row
+            .try_get("identifier")
+            .map_err(crate::error::Error::from)?,
+        product_code: row
+            .try_get("product_code")
+            .map_err(crate::error::Error::from)?,
         is_frozen: status == "frozen",
         status,
-        dormant_since: row.try_get("dormant_since").map_err(crate::error::Error::from)?,
-        reactivated_on: row.try_get("reactivated_on").map_err(crate::error::Error::from)?,
+        dormant_since: row
+            .try_get("dormant_since")
+            .map_err(crate::error::Error::from)?,
+        reactivated_on: row
+            .try_get("reactivated_on")
+            .map_err(crate::error::Error::from)?,
         operating_instructions: row
             .try_get("operating_instructions")
             .map_err(crate::error::Error::from)?,
-        opened_on: row.try_get("opened_on").map_err(crate::error::Error::from)?,
+        opened_on: row
+            .try_get("opened_on")
+            .map_err(crate::error::Error::from)?,
         active_holds_count: row
             .try_get("active_holds_count")
             .map_err(crate::error::Error::from)?,
@@ -385,11 +414,7 @@ pub async fn list_account_movements(
 ) -> Result<Json<Page<MovementView>>, ApiError> {
     auth.require_role(BACKOFFICE_READ_ROLES, "listing account movements")?;
     let limit = clamp_limit(q.limit)?;
-    let cursor_id = q
-        .cursor
-        .as_deref()
-        .map(decode_uuid_cursor)
-        .transpose()?;
+    let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
 
     if let Some(ref st) = q.status
         && !matches!(
@@ -404,6 +429,7 @@ pub async fn list_account_movements(
 
     let pool = state.pool_for(&auth.tenant_key);
     verify_account_tenant(pool, &auth, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, currency, amount, direction, status, value_date, booking_date, \
@@ -413,7 +439,8 @@ pub async fn list_account_movements(
     qb.push_bind(account_id);
 
     if let Some(ref ccy) = q.currency {
-        qb.push(" AND currency = ").push_bind(ccy.to_ascii_uppercase());
+        qb.push(" AND currency = ")
+            .push_bind(ccy.to_ascii_uppercase());
     }
     if let Some(ref status) = q.status {
         qb.push(" AND status = ").push_bind(status);
@@ -429,7 +456,11 @@ pub async fn list_account_movements(
     }
     qb.push(" ORDER BY id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -439,17 +470,33 @@ pub async fn list_account_movements(
             id: row.try_get("id").map_err(crate::error::Error::from)?,
             currency: row.try_get("currency").map_err(crate::error::Error::from)?,
             amount: row.try_get("amount").map_err(crate::error::Error::from)?,
-            direction: row.try_get("direction").map_err(crate::error::Error::from)?,
+            direction: row
+                .try_get("direction")
+                .map_err(crate::error::Error::from)?,
             status: row.try_get("status").map_err(crate::error::Error::from)?,
-            value_date: row.try_get("value_date").map_err(crate::error::Error::from)?,
-            booking_date: row.try_get("booking_date").map_err(crate::error::Error::from)?,
+            value_date: row
+                .try_get("value_date")
+                .map_err(crate::error::Error::from)?,
+            booking_date: row
+                .try_get("booking_date")
+                .map_err(crate::error::Error::from)?,
             channel: row.try_get("channel").map_err(crate::error::Error::from)?,
-            reference: row.try_get("reference").map_err(crate::error::Error::from)?,
+            reference: row
+                .try_get("reference")
+                .map_err(crate::error::Error::from)?,
             reason: row.try_get("reason").map_err(crate::error::Error::from)?,
-            initiated_by: row.try_get("initiated_by").map_err(crate::error::Error::from)?,
-            approved_by: row.try_get("approved_by").map_err(crate::error::Error::from)?,
-            chain_seq: row.try_get("chain_seq").map_err(crate::error::Error::from)?,
-            recorded_at: row.try_get("recorded_at").map_err(crate::error::Error::from)?,
+            initiated_by: row
+                .try_get("initiated_by")
+                .map_err(crate::error::Error::from)?,
+            approved_by: row
+                .try_get("approved_by")
+                .map_err(crate::error::Error::from)?,
+            chain_seq: row
+                .try_get("chain_seq")
+                .map_err(crate::error::Error::from)?,
+            recorded_at: row
+                .try_get("recorded_at")
+                .map_err(crate::error::Error::from)?,
         });
     }
     let next_cursor = if has_more {
@@ -503,6 +550,7 @@ pub async fn list_account_holds(
     auth.require_role(BACKOFFICE_READ_ROLES, "listing account holds")?;
     let pool = state.pool_for(&auth.tenant_key);
     verify_account_tenant(pool, &auth, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, account_id, payment_id, movement_id, kind, reason, amount, currency, \
@@ -511,7 +559,10 @@ pub async fn list_account_holds(
     );
     qb.push_bind(account_id);
     if let Some(ref status) = q.status {
-        if !matches!(status.as_str(), "active" | "released" | "expired" | "cancelled") {
+        if !matches!(
+            status.as_str(),
+            "active" | "released" | "expired" | "cancelled"
+        ) {
             return Err(ApiError::bad_request(
                 "status must be one of: active, released, expired, cancelled",
             ));
@@ -520,14 +571,20 @@ pub async fn list_account_holds(
     }
     qb.push(" ORDER BY created_at DESC, id DESC LIMIT 200");
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let mut items = Vec::with_capacity(rows.len());
     for r in rows {
         items.push(HoldView {
             id: r.try_get("id").map_err(crate::error::Error::from)?,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             payment_id: r.try_get("payment_id").map_err(crate::error::Error::from)?,
-            movement_id: r.try_get("movement_id").map_err(crate::error::Error::from)?,
+            movement_id: r
+                .try_get("movement_id")
+                .map_err(crate::error::Error::from)?,
             kind: r.try_get("kind").map_err(crate::error::Error::from)?,
             reason: r.try_get("reason").map_err(crate::error::Error::from)?,
             amount: r.try_get("amount").map_err(crate::error::Error::from)?,
@@ -537,8 +594,12 @@ pub async fn list_account_holds(
             authorising_party: r
                 .try_get("authorising_party")
                 .map_err(crate::error::Error::from)?,
-            released_by: r.try_get("released_by").map_err(crate::error::Error::from)?,
-            released_at: r.try_get("released_at").map_err(crate::error::Error::from)?,
+            released_by: r
+                .try_get("released_by")
+                .map_err(crate::error::Error::from)?,
+            released_at: r
+                .try_get("released_at")
+                .map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
         });
     }
@@ -570,13 +631,14 @@ pub async fn list_account_freezes(
     auth.require_role(BACKOFFICE_READ_ROLES, "listing account freezes")?;
     let pool = state.pool_for(&auth.tenant_key);
     verify_account_tenant(pool, &auth, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let rows = sqlx::query(
         "SELECT id, account_id, reason, scope, requested_by, created_at, expires_at, ended_at, end_reason \
          FROM account_freezes WHERE account_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200",
     )
     .bind(account_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
 
@@ -587,7 +649,9 @@ pub async fn list_account_freezes(
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             reason: r.try_get("reason").map_err(crate::error::Error::from)?,
             scope: r.try_get("scope").map_err(crate::error::Error::from)?,
-            requested_by: r.try_get("requested_by").map_err(crate::error::Error::from)?,
+            requested_by: r
+                .try_get("requested_by")
+                .map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
             expires_at: r.try_get("expires_at").map_err(crate::error::Error::from)?,
             ended_at: r.try_get("ended_at").map_err(crate::error::Error::from)?,
@@ -669,11 +733,7 @@ pub async fn list_payments(
 ) -> Result<Json<Page<PaymentSummary>>, ApiError> {
     auth.require_role(PAYMENT_READ_ROLES, "listing payments")?;
     let limit = clamp_limit(q.limit)?;
-    let cursor_id = q
-        .cursor
-        .as_deref()
-        .map(decode_uuid_cursor)
-        .transpose()?;
+    let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
 
     if let Some(ref st) = q.status
         && !matches!(st.as_str(), "pending" | "completed" | "failed")
@@ -684,6 +744,7 @@ pub async fn list_payments(
     }
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT pm.id, pm.account_id, pm.beneficiary_id, pm.currency, pm.amount, pm.status, \
                 pm.instant, pm.expected_by, pm.submitted_at, pm.completed_at, pm.failed_at, \
@@ -700,13 +761,16 @@ pub async fn list_payments(
         qb.push(" AND pm.status = ").push_bind(status);
     }
     if let Some(ref ccy) = q.currency {
-        qb.push(" AND pm.currency = ").push_bind(ccy.to_ascii_uppercase());
+        qb.push(" AND pm.currency = ")
+            .push_bind(ccy.to_ascii_uppercase());
     }
     if let Some(aid) = q.account_id {
         qb.push(" AND pm.account_id = ").push_bind(aid);
     }
     if q.overdue_only == Some(true) {
-        qb.push(" AND pm.status = 'pending' AND pm.expected_by IS NOT NULL AND pm.expected_by < now()");
+        qb.push(
+            " AND pm.status = 'pending' AND pm.expected_by IS NOT NULL AND pm.expected_by < now()",
+        );
     }
     if q.held_only == Some(true) {
         qb.push(
@@ -725,7 +789,11 @@ pub async fn list_payments(
     }
     qb.push(" ORDER BY pm.id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -734,16 +802,26 @@ pub async fn list_payments(
         items.push(PaymentSummary {
             id: r.try_get("id").map_err(crate::error::Error::from)?,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
-            beneficiary_id: r.try_get("beneficiary_id").map_err(crate::error::Error::from)?,
+            beneficiary_id: r
+                .try_get("beneficiary_id")
+                .map_err(crate::error::Error::from)?,
             currency: r.try_get("currency").map_err(crate::error::Error::from)?,
             amount: r.try_get("amount").map_err(crate::error::Error::from)?,
             status: r.try_get("status").map_err(crate::error::Error::from)?,
             instant_requested: r.try_get("instant").map_err(crate::error::Error::from)?,
-            expected_by: r.try_get("expected_by").map_err(crate::error::Error::from)?,
-            submitted_at: r.try_get("submitted_at").map_err(crate::error::Error::from)?,
-            completed_at: r.try_get("completed_at").map_err(crate::error::Error::from)?,
+            expected_by: r
+                .try_get("expected_by")
+                .map_err(crate::error::Error::from)?,
+            submitted_at: r
+                .try_get("submitted_at")
+                .map_err(crate::error::Error::from)?,
+            completed_at: r
+                .try_get("completed_at")
+                .map_err(crate::error::Error::from)?,
             failed_at: r.try_get("failed_at").map_err(crate::error::Error::from)?,
-            has_active_hold: r.try_get("has_active_hold").map_err(crate::error::Error::from)?,
+            has_active_hold: r
+                .try_get("has_active_hold")
+                .map_err(crate::error::Error::from)?,
         });
     }
     let next_cursor = if has_more {
@@ -801,29 +879,10 @@ pub async fn list_reconciliation_breaks(
         ));
     }
 
-    let breaks = reconciliation::reconcile(pool, as_of).await?;
-
-    // Filter strictly to payments owned by auth.tenant_key.
-    let mut tenant_payment_ids = std::collections::HashSet::new();
-    if !breaks.is_empty() {
-        let ids: Vec<Uuid> = breaks.iter().map(|b| b.payment_id).collect();
-        let owned: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT pm.id FROM payments pm \
-             JOIN accounts a ON a.id = pm.account_id \
-             JOIN products p ON p.id = a.product_id \
-             WHERE p.tenant_key = $1 AND pm.id = ANY($2)",
-        )
-        .bind(&auth.tenant_key)
-        .bind(&ids)
-        .fetch_all(pool)
-        .await
-        .map_err(crate::error::Error::from)?;
-        tenant_payment_ids.extend(owned);
-    }
+    let breaks = reconciliation::reconcile_in_tenant(pool, &auth.tenant_key, as_of).await?;
 
     let items = breaks
         .into_iter()
-        .filter(|b| tenant_payment_ids.contains(&b.payment_id))
         .filter(|b| q.kind.as_deref().is_none_or(|k| k == b.kind))
         .map(|b| ReconciliationBreakView {
             payment_id: b.payment_id,
@@ -858,12 +917,13 @@ pub async fn list_funding_positions(
 ) -> Result<Json<ItemsResponse<FundingPositionView>>, ApiError> {
     auth.require_role(PAYMENT_READ_ROLES, "viewing funding positions")?;
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let rows = sqlx::query(
         "SELECT currency, route_confirmed, partner, available, fallback_currency, updated_at \
          FROM funding_positions WHERE tenant_key = $1 ORDER BY currency ASC",
     )
     .bind(&auth.tenant_key)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
 
@@ -922,13 +982,10 @@ pub async fn search_audit_trail(
 ) -> Result<Json<Page<AuditEntryView>>, ApiError> {
     auth.require_role(AUDIT_READ_ROLES, "searching tenant audit trail")?;
     let limit = clamp_limit(q.limit)?;
-    let cursor_id = q
-        .cursor
-        .as_deref()
-        .map(decode_i64_cursor)
-        .transpose()?;
+    let cursor_id = q.cursor.as_deref().map(decode_i64_cursor).transpose()?;
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, occurred_at, actor, action, entity_type, entity_id, account_id, detail, reason \
          FROM audit_log WHERE tenant_key = ",
@@ -961,7 +1018,11 @@ pub async fn search_audit_trail(
     }
     qb.push(" ORDER BY id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -969,10 +1030,14 @@ pub async fn search_audit_trail(
     for r in &rows[..take] {
         items.push(AuditEntryView {
             id: r.try_get("id").map_err(crate::error::Error::from)?,
-            occurred_at: r.try_get("occurred_at").map_err(crate::error::Error::from)?,
+            occurred_at: r
+                .try_get("occurred_at")
+                .map_err(crate::error::Error::from)?,
             actor: r.try_get("actor").map_err(crate::error::Error::from)?,
             action: r.try_get("action").map_err(crate::error::Error::from)?,
-            entity_type: r.try_get("entity_type").map_err(crate::error::Error::from)?,
+            entity_type: r
+                .try_get("entity_type")
+                .map_err(crate::error::Error::from)?,
             entity_id: r.try_get("entity_id").map_err(crate::error::Error::from)?,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             detail: r.try_get("detail").map_err(crate::error::Error::from)?,
@@ -1075,6 +1140,7 @@ pub async fn list_screening_decisions(
     }
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT sd.id, sd.origin, sd.account_id, sd.beneficiary_id, sd.currency, \
                 sd.decision, sd.reason_code, sd.reason, sd.created_at, \
@@ -1082,13 +1148,16 @@ pub async fn list_screening_decisions(
          FROM screening_decisions sd \
          LEFT JOIN accounts a ON a.id = sd.account_id \
          LEFT JOIN products p ON p.id = a.product_id \
+         LEFT JOIN beneficiaries b ON b.id = sd.beneficiary_id \
+         LEFT JOIN accounts ab ON ab.id = b.account_id \
+         LEFT JOIN products pb ON pb.id = ab.product_id \
          LEFT JOIN LATERAL ( \
              SELECT overridden_by, reason FROM screening_overrides \
              WHERE decision_id = sd.id ORDER BY created_at DESC LIMIT 1 \
          ) so ON true \
-         WHERE (sd.account_id IS NULL OR p.tenant_key = ",
+         WHERE COALESCE(p.tenant_key, pb.tenant_key) = ",
     );
-    qb.push_bind(&auth.tenant_key).push(")");
+    qb.push_bind(&auth.tenant_key);
 
     if let Some(ref d) = q.decision {
         qb.push(" AND sd.decision = ").push_bind(d);
@@ -1104,7 +1173,11 @@ pub async fn list_screening_decisions(
     }
     qb.push(" ORDER BY sd.id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -1117,13 +1190,19 @@ pub async fn list_screening_decisions(
             overridable: decision == "block" && origin != "funding_partner",
             origin,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
-            beneficiary_id: r.try_get("beneficiary_id").map_err(crate::error::Error::from)?,
+            beneficiary_id: r
+                .try_get("beneficiary_id")
+                .map_err(crate::error::Error::from)?,
             currency: r.try_get("currency").map_err(crate::error::Error::from)?,
             decision,
-            reason_code: r.try_get("reason_code").map_err(crate::error::Error::from)?,
+            reason_code: r
+                .try_get("reason_code")
+                .map_err(crate::error::Error::from)?,
             reason: r.try_get("reason").map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
-            overridden_by: r.try_get("overridden_by").map_err(crate::error::Error::from)?,
+            overridden_by: r
+                .try_get("overridden_by")
+                .map_err(crate::error::Error::from)?,
             override_reason: r
                 .try_get("override_reason")
                 .map_err(crate::error::Error::from)?,
@@ -1162,24 +1241,34 @@ pub async fn override_screening_block(
     }
     let pool = state.pool_for(&auth.tenant_key);
 
-    // Tenant ownership check when the decision is bound to an account.
-    let acct: Option<Option<Uuid>> =
-        sqlx::query_scalar("SELECT account_id FROM screening_decisions WHERE id = $1")
-            .bind(decision_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(crate::error::Error::from)?;
-    match acct {
+    // SEC-08 / SEC-09: resolve tenant ownership inside tenant-scoped tx.
+    let target: Option<(Option<Uuid>, Option<Uuid>)> = {
+        let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
+        sqlx::query_as(
+            "SELECT sd.account_id, b.account_id AS benef_account_id \
+             FROM screening_decisions sd \
+             LEFT JOIN beneficiaries b ON b.id = sd.beneficiary_id \
+             WHERE sd.id = $1",
+        )
+        .bind(decision_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?
+    };
+    match target {
         None => {
-            return Err(crate::error::Error::NotFound(format!(
-                "screening decision {decision_id}"
-            ))
-            .into());
+            return Err(
+                crate::error::Error::NotFound(format!("screening decision {decision_id}")).into(),
+            );
         }
-        Some(Some(account_id)) => {
+        Some((Some(account_id), _)) | Some((None, Some(account_id))) => {
             verify_account_tenant(pool, &auth, account_id).await?;
         }
-        Some(None) => {}
+        Some((None, None)) => {
+            return Err(
+                crate::error::Error::NotFound(format!("screening decision {decision_id}")).into(),
+            );
+        }
     }
 
     fraud::clear_screening_block(pool, decision_id, &auth.principal, &body.reason).await?;
@@ -1219,6 +1308,7 @@ pub async fn list_fraud_holds(
     }
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT h.id, h.account_id, h.payment_id, h.movement_id, h.kind, h.reason, \
                 h.amount, h.currency, h.status, h.expires_at, h.authorising_party, \
@@ -1241,7 +1331,11 @@ pub async fn list_fraud_holds(
     }
     qb.push(" ORDER BY h.id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -1251,7 +1345,9 @@ pub async fn list_fraud_holds(
             id: r.try_get("id").map_err(crate::error::Error::from)?,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             payment_id: r.try_get("payment_id").map_err(crate::error::Error::from)?,
-            movement_id: r.try_get("movement_id").map_err(crate::error::Error::from)?,
+            movement_id: r
+                .try_get("movement_id")
+                .map_err(crate::error::Error::from)?,
             kind: r.try_get("kind").map_err(crate::error::Error::from)?,
             reason: r.try_get("reason").map_err(crate::error::Error::from)?,
             amount: r.try_get("amount").map_err(crate::error::Error::from)?,
@@ -1261,8 +1357,12 @@ pub async fn list_fraud_holds(
             authorising_party: r
                 .try_get("authorising_party")
                 .map_err(crate::error::Error::from)?,
-            released_by: r.try_get("released_by").map_err(crate::error::Error::from)?,
-            released_at: r.try_get("released_at").map_err(crate::error::Error::from)?,
+            released_by: r
+                .try_get("released_by")
+                .map_err(crate::error::Error::from)?,
+            released_at: r
+                .try_get("released_at")
+                .map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
         });
     }
@@ -1296,6 +1396,7 @@ pub async fn list_fraud_freezes(
     let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT f.id, f.account_id, f.reason, f.scope, f.requested_by, \
                 f.created_at, f.expires_at, f.ended_at, f.end_reason \
@@ -1314,7 +1415,11 @@ pub async fn list_fraud_freezes(
     }
     qb.push(" ORDER BY f.id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -1325,7 +1430,9 @@ pub async fn list_fraud_freezes(
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             reason: r.try_get("reason").map_err(crate::error::Error::from)?,
             scope: r.try_get("scope").map_err(crate::error::Error::from)?,
-            requested_by: r.try_get("requested_by").map_err(crate::error::Error::from)?,
+            requested_by: r
+                .try_get("requested_by")
+                .map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
             expires_at: r.try_get("expires_at").map_err(crate::error::Error::from)?,
             ended_at: r.try_get("ended_at").map_err(crate::error::Error::from)?,
@@ -1359,12 +1466,13 @@ pub async fn get_fraud_settings(
 ) -> Result<Json<ItemsResponse<FraudSettingView>>, ApiError> {
     auth.require_role(AML_READ_ROLES, "viewing fraud control settings")?;
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let rows = sqlx::query(
         "SELECT setting, value, updated_at, actor FROM fraud_control_settings \
          WHERE tenant_key = $1 ORDER BY setting ASC",
     )
     .bind(&auth.tenant_key)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
 
@@ -1391,7 +1499,10 @@ pub async fn update_fraud_setting(
     Path(setting): Path<String>,
     Json(body): Json<UpdateFraudSettingPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    auth.require_role(FRAUD_SETTINGS_WRITE_ROLES, "updating fraud control settings")?;
+    auth.require_role(
+        FRAUD_SETTINGS_WRITE_ROLES,
+        "updating fraud control settings",
+    )?;
     auth.require_step_up("updating fraud control settings")?;
     if !ALLOWED_FRAUD_SETTINGS.contains(&setting.as_str()) {
         return Err(ApiError::bad_request(format!(
@@ -1457,6 +1568,7 @@ pub async fn list_change_requests(
     }
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, change_class, payload, maker, why, status, created_at, \
                 decided_at, decided_by, reject_reason, applied_at \
@@ -1472,7 +1584,11 @@ pub async fn list_change_requests(
     }
     qb.push(" ORDER BY id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -1480,7 +1596,9 @@ pub async fn list_change_requests(
     for r in &rows[..take] {
         items.push(ChangeRequestSummary {
             id: r.try_get("id").map_err(crate::error::Error::from)?,
-            change_class: r.try_get("change_class").map_err(crate::error::Error::from)?,
+            change_class: r
+                .try_get("change_class")
+                .map_err(crate::error::Error::from)?,
             payload: r.try_get("payload").map_err(crate::error::Error::from)?,
             maker: r.try_get("maker").map_err(crate::error::Error::from)?,
             why: r.try_get("why").map_err(crate::error::Error::from)?,
@@ -1488,7 +1606,9 @@ pub async fn list_change_requests(
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
             decided_at: r.try_get("decided_at").map_err(crate::error::Error::from)?,
             decided_by: r.try_get("decided_by").map_err(crate::error::Error::from)?,
-            reject_reason: r.try_get("reject_reason").map_err(crate::error::Error::from)?,
+            reject_reason: r
+                .try_get("reject_reason")
+                .map_err(crate::error::Error::from)?,
             applied_at: r.try_get("applied_at").map_err(crate::error::Error::from)?,
         });
     }
@@ -1531,23 +1651,26 @@ pub async fn recall_payment(
         )));
     }
     let pool = state.pool_for(&auth.tenant_key);
-    let account_id: Option<Uuid> =
+    let account_id: Option<Uuid> = {
+        let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
         sqlx::query_scalar("SELECT account_id FROM payments WHERE id = $1")
             .bind(payment_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(crate::error::Error::from)?;
-    let account_id = account_id
-        .ok_or_else(|| crate::error::Error::NotFound(format!("payment {payment_id}")))?;
+            .map_err(crate::error::Error::from)?
+    };
+    let account_id =
+        account_id.ok_or_else(|| crate::error::Error::NotFound(format!("payment {payment_id}")))?;
     verify_account_tenant(pool, &auth, account_id).await?;
 
-    let event_id = crate::service::payments::request_recall(
+    let event_id = crate::service::payments::request_recall_with_reason(
         pool,
         crate::service::payments::RecallRequest {
             payment_id,
             occurred_at: Utc::now(),
             actor: auth.principal,
         },
+        Some(body.reason.trim()),
     )
     .await?;
     Ok(Json(serde_json::json!({
@@ -1612,6 +1735,7 @@ pub async fn list_account_batches(
     let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
     let pool = state.pool_for(&auth.tenant_key);
     verify_account_tenant(pool, &auth, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, account_id, currency, status, total_amount, total_fee, item_count, \
@@ -1624,7 +1748,11 @@ pub async fn list_account_batches(
     }
     qb.push(" ORDER BY id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -1635,7 +1763,9 @@ pub async fn list_account_batches(
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             currency: r.try_get("currency").map_err(crate::error::Error::from)?,
             status: r.try_get("status").map_err(crate::error::Error::from)?,
-            total_amount: r.try_get("total_amount").map_err(crate::error::Error::from)?,
+            total_amount: r
+                .try_get("total_amount")
+                .map_err(crate::error::Error::from)?,
             total_fee: r.try_get("total_fee").map_err(crate::error::Error::from)?,
             item_count: r.try_get("item_count").map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
@@ -1658,13 +1788,14 @@ pub async fn get_batch_detail(
 ) -> Result<Json<BatchDetailView>, ApiError> {
     auth.require_role(PAYMENT_READ_ROLES, "viewing payment batch detail")?;
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let r = sqlx::query(
         "SELECT id, account_id, currency, status, total_amount, total_fee, item_count, \
                 created_at, created_by \
          FROM payment_batches WHERE id = $1",
     )
     .bind(batch_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?
     .ok_or_else(|| crate::error::Error::NotFound(format!("batch {batch_id}")))?;
@@ -1676,7 +1807,9 @@ pub async fn get_batch_detail(
         account_id,
         currency: r.try_get("currency").map_err(crate::error::Error::from)?,
         status: r.try_get("status").map_err(crate::error::Error::from)?,
-        total_amount: r.try_get("total_amount").map_err(crate::error::Error::from)?,
+        total_amount: r
+            .try_get("total_amount")
+            .map_err(crate::error::Error::from)?,
         total_fee: r.try_get("total_fee").map_err(crate::error::Error::from)?,
         item_count: r.try_get("item_count").map_err(crate::error::Error::from)?,
         created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
@@ -1688,7 +1821,7 @@ pub async fn get_batch_detail(
          FROM payment_batch_items WHERE batch_id = $1 ORDER BY seq ASC",
     )
     .bind(batch_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
     let mut items = Vec::with_capacity(item_rows.len());
@@ -1696,14 +1829,18 @@ pub async fn get_batch_detail(
         items.push(BatchItemView {
             id: ir.try_get("id").map_err(crate::error::Error::from)?,
             seq: ir.try_get("seq").map_err(crate::error::Error::from)?,
-            beneficiary_id: ir.try_get("beneficiary_id").map_err(crate::error::Error::from)?,
+            beneficiary_id: ir
+                .try_get("beneficiary_id")
+                .map_err(crate::error::Error::from)?,
             amount: ir.try_get("amount").map_err(crate::error::Error::from)?,
             reference: ir.try_get("reference").map_err(crate::error::Error::from)?,
             outcome: ir.try_get("outcome").map_err(crate::error::Error::from)?,
             rejection_reason: ir
                 .try_get("rejection_reason")
                 .map_err(crate::error::Error::from)?,
-            payment_id: ir.try_get("payment_id").map_err(crate::error::Error::from)?,
+            payment_id: ir
+                .try_get("payment_id")
+                .map_err(crate::error::Error::from)?,
         });
     }
 
@@ -1740,6 +1877,7 @@ pub async fn list_account_schedules(
     auth.require_role(PAYMENT_READ_ROLES, "listing payment schedules")?;
     let pool = state.pool_for(&auth.tenant_key);
     verify_account_tenant(pool, &auth, account_id).await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let rows = sqlx::query(
         "SELECT id, account_id, kind, beneficiary_id, to_account, currency, amount, \
@@ -1747,7 +1885,7 @@ pub async fn list_account_schedules(
          FROM payment_schedules WHERE account_id = $1 ORDER BY next_run_date ASC, id DESC",
     )
     .bind(account_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(crate::error::Error::from)?;
 
@@ -1757,13 +1895,17 @@ pub async fn list_account_schedules(
             id: r.try_get("id").map_err(crate::error::Error::from)?,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             kind: r.try_get("kind").map_err(crate::error::Error::from)?,
-            beneficiary_id: r.try_get("beneficiary_id").map_err(crate::error::Error::from)?,
+            beneficiary_id: r
+                .try_get("beneficiary_id")
+                .map_err(crate::error::Error::from)?,
             to_account: r.try_get("to_account").map_err(crate::error::Error::from)?,
             currency: r.try_get("currency").map_err(crate::error::Error::from)?,
             amount: r.try_get("amount").map_err(crate::error::Error::from)?,
             frequency: r.try_get("frequency").map_err(crate::error::Error::from)?,
             reference: r.try_get("reference").map_err(crate::error::Error::from)?,
-            next_run_date: r.try_get("next_run_date").map_err(crate::error::Error::from)?,
+            next_run_date: r
+                .try_get("next_run_date")
+                .map_err(crate::error::Error::from)?,
             status: r.try_get("status").map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
             created_by: r.try_get("created_by").map_err(crate::error::Error::from)?,
@@ -1791,12 +1933,14 @@ pub async fn update_schedule(
         "updating payment schedule",
     )?;
     let pool = state.pool_for(&auth.tenant_key);
-    let account_id: Option<Uuid> =
+    let account_id: Option<Uuid> = {
+        let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
         sqlx::query_scalar("SELECT account_id FROM payment_schedules WHERE id = $1")
             .bind(schedule_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(crate::error::Error::from)?;
+            .map_err(crate::error::Error::from)?
+    };
     let account_id = account_id
         .ok_or_else(|| crate::error::Error::NotFound(format!("schedule {schedule_id}")))?;
     verify_account_tenant(pool, &auth, account_id).await?;
@@ -1881,6 +2025,7 @@ pub async fn export_audit_trail(
     }
 
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, occurred_at, actor, action, entity_type, entity_id, account_id, detail, reason \
          FROM audit_log WHERE tenant_key = ",
@@ -1895,15 +2040,23 @@ pub async fn export_audit_trail(
         .push_bind(q.to)
         .push(" ORDER BY id ASC LIMIT 10000");
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let mut entries = Vec::with_capacity(rows.len());
     for r in rows {
         entries.push(AuditEntryView {
             id: r.try_get("id").map_err(crate::error::Error::from)?,
-            occurred_at: r.try_get("occurred_at").map_err(crate::error::Error::from)?,
+            occurred_at: r
+                .try_get("occurred_at")
+                .map_err(crate::error::Error::from)?,
             actor: r.try_get("actor").map_err(crate::error::Error::from)?,
             action: r.try_get("action").map_err(crate::error::Error::from)?,
-            entity_type: r.try_get("entity_type").map_err(crate::error::Error::from)?,
+            entity_type: r
+                .try_get("entity_type")
+                .map_err(crate::error::Error::from)?,
             entity_id: r.try_get("entity_id").map_err(crate::error::Error::from)?,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             detail: r.try_get("detail").map_err(crate::error::Error::from)?,
@@ -1940,11 +2093,14 @@ pub async fn export_audit_trail(
     };
 
     let digest = Sha256::digest(body.as_bytes());
-    let sha_hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let sha_hex = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
 
-    // Record the export itself in the append-only audit log.
+    // Record the export itself in the append-only audit log inside the tenant tx.
     crate::service::audit::record(
-        pool,
+        &mut *tx,
         &auth.principal,
         "audit_log_exported",
         "audit_export",
@@ -1961,14 +2117,12 @@ pub async fn export_audit_trail(
         None,
     )
     .await?;
+    tx.commit().await.map_err(crate::error::Error::from)?;
 
     Ok((
         [
             (header::CONTENT_TYPE, content_type.to_string()),
-            (
-                header::HeaderName::from_static("x-content-sha256"),
-                sha_hex,
-            ),
+            (header::HeaderName::from_static("x-content-sha256"), sha_hex),
         ],
         body,
     )
@@ -1990,15 +2144,18 @@ pub async fn verify_account_integrity(
     Path(account_id): Path<Uuid>,
     Json(body): Json<VerifyIntegrityPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    auth.require_role(AUDIT_READ_ROLES, "verifying ledger hash chain integrity")?;
+    auth.require_role(
+        INTEGRITY_VERIFY_ROLES,
+        "verifying ledger hash chain integrity",
+    )?;
     let ccy = crate::money::Currency::parse(&body.currency)?;
     let pool = state.pool_for(&auth.tenant_key);
     verify_account_tenant(pool, &auth, account_id).await?;
 
-    let key = crate::service::integrity::signing_key_from_env();
-    let keyring = crate::service::integrity::MacKeyRing::single(1, key);
-    let report = crate::service::integrity::verify_account_chain_with_keyring(
-        pool,
+    let keyring = crate::service::integrity::active_keyring();
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
+    let report = crate::service::integrity::verify_account_chain_with_keyring_conn(
+        &mut tx,
         account_id,
         ccy.code(),
         &keyring,
@@ -2007,6 +2164,22 @@ pub async fn verify_account_integrity(
 
     let verified = report.violations.is_empty();
     let first_violation = report.violations.first().map(|v| format!("{:?}", v.kind));
+    let (broken_movement_id, broken_chain_seq) = match report.violations.first().map(|v| &v.kind) {
+        Some(crate::service::integrity::TamperKind::InvalidMac {
+            movement_id,
+            chain_seq,
+        }) => (Some(*movement_id), Some(*chain_seq)),
+        Some(crate::service::integrity::TamperKind::UnsignedMovement { movement_id }) => {
+            (Some(*movement_id), None)
+        }
+        Some(crate::service::integrity::TamperKind::MissingChainSeq { expected_seq }) => {
+            (None, Some(*expected_seq))
+        }
+        Some(crate::service::integrity::TamperKind::TailMismatch {
+            expected_last_seq, ..
+        }) => (None, Some(*expected_last_seq)),
+        None => (None, None),
+    };
 
     Ok(Json(serde_json::json!({
         "account_id": report.account_id,
@@ -2014,6 +2187,9 @@ pub async fn verify_account_integrity(
         "verified": verified,
         "checked_movements": report.verified_rows,
         "tip_seq": report.last_seq,
+        "key_id": report.key_id,
+        "broken_movement_id": broken_movement_id,
+        "broken_chain_seq": broken_chain_seq,
         "violation_count": report.violations.len(),
         "failure_reason": first_violation,
         "verified_at": Utc::now(),
@@ -2056,6 +2232,7 @@ pub async fn list_disputes(
     let limit = clamp_limit(q.limit)?;
     let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT d.id, d.account_id, d.movement_id, d.currency, d.amount, \
@@ -2077,7 +2254,11 @@ pub async fn list_disputes(
     }
     qb.push(" ORDER BY d.id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -2086,14 +2267,18 @@ pub async fn list_disputes(
         items.push(DisputeSummaryView {
             id: r.try_get("id").map_err(crate::error::Error::from)?,
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
-            movement_id: r.try_get("movement_id").map_err(crate::error::Error::from)?,
+            movement_id: r
+                .try_get("movement_id")
+                .map_err(crate::error::Error::from)?,
             currency: r.try_get("currency").map_err(crate::error::Error::from)?,
             amount: r.try_get("amount").map_err(crate::error::Error::from)?,
             raised_by: r.try_get("raised_by").map_err(crate::error::Error::from)?,
             reason: r.try_get("reason").map_err(crate::error::Error::from)?,
             status: r.try_get("status").map_err(crate::error::Error::from)?,
             created_at: r.try_get("created_at").map_err(crate::error::Error::from)?,
-            resolved_at: r.try_get("resolved_at").map_err(crate::error::Error::from)?,
+            resolved_at: r
+                .try_get("resolved_at")
+                .map_err(crate::error::Error::from)?,
         });
     }
     let next_cursor = if has_more {
@@ -2132,6 +2317,7 @@ pub async fn list_reimbursement_claims(
     let limit = clamp_limit(q.limit)?;
     let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
     let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
 
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT id, market, account_id, payment_id, currency, amount_claimed, raised_by, \
@@ -2150,7 +2336,11 @@ pub async fn list_reimbursement_claims(
     }
     qb.push(" ORDER BY id DESC LIMIT ").push_bind(limit + 1);
 
-    let rows = qb.build().fetch_all(pool).await.map_err(crate::error::Error::from)?;
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
     let has_more = rows.len() > limit as usize;
     let take = rows.len().min(limit as usize);
 
@@ -2162,7 +2352,9 @@ pub async fn list_reimbursement_claims(
             account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
             payment_id: r.try_get("payment_id").map_err(crate::error::Error::from)?,
             currency: r.try_get("currency").map_err(crate::error::Error::from)?,
-            amount_claimed: r.try_get("amount_claimed").map_err(crate::error::Error::from)?,
+            amount_claimed: r
+                .try_get("amount_claimed")
+                .map_err(crate::error::Error::from)?,
             raised_by: r.try_get("raised_by").map_err(crate::error::Error::from)?,
             status: r.try_get("status").map_err(crate::error::Error::from)?,
             deadline: r.try_get("deadline").map_err(crate::error::Error::from)?,
@@ -2181,4 +2373,254 @@ pub async fn list_reimbursement_claims(
     };
 
     Ok(Json(Page { items, next_cursor }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /v1/ops/dead-letters & POST /v1/ops/dead-letters/{id}/resolve (TR-24)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ListDeadLettersQuery {
+    pub status: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeadLetterView {
+    pub id: Uuid,
+    pub tenant_key: String,
+    pub topic: String,
+    pub command_id: Uuid,
+    pub idempotency_key: String,
+    pub command_type: String,
+    pub account_id: Option<Uuid>,
+    pub payload: serde_json::Value,
+    pub error_reason: String,
+    pub retry_count: i32,
+    pub status: String,
+    pub owner: Option<String>,
+    pub resolution_note: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub age_seconds: i64,
+}
+
+pub async fn list_dead_letters(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(q): Query<ListDeadLettersQuery>,
+) -> Result<Json<Page<DeadLetterView>>, ApiError> {
+    auth.require_role(AUDIT_READ_ROLES, "listing command dead letters")?;
+    let limit = clamp_limit(q.limit)?;
+    let cursor_id = q.cursor.as_deref().map(decode_uuid_cursor).transpose()?;
+    if let Some(ref st) = q.status
+        && !matches!(st.as_str(), "open" | "acknowledged" | "resolved")
+    {
+        return Err(ApiError::bad_request(
+            "status must be 'open', 'acknowledged', or 'resolved'",
+        ));
+    }
+
+    let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
+
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "SELECT id, tenant_key, topic, command_id, idempotency_key, command_type, \
+                account_id, payload, error_reason, retry_count, status, owner, \
+                resolution_note, resolved_by, resolved_at, created_at, updated_at \
+         FROM command_dead_letters WHERE tenant_key = ",
+    );
+    qb.push_bind(&auth.tenant_key);
+    if let Some(ref st) = q.status {
+        qb.push(" AND status = ").push_bind(st);
+    }
+    if let Some(cid) = cursor_id {
+        qb.push(" AND id < ").push_bind(cid);
+    }
+    qb.push(" ORDER BY id DESC LIMIT ").push_bind(limit + 1);
+
+    let rows = qb
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
+    let has_more = rows.len() > limit as usize;
+    let take = rows.len().min(limit as usize);
+    let now = Utc::now();
+
+    let mut items = Vec::with_capacity(take);
+    for r in &rows[..take] {
+        let created_at: DateTime<Utc> =
+            r.try_get("created_at").map_err(crate::error::Error::from)?;
+        items.push(DeadLetterView {
+            id: r.try_get("id").map_err(crate::error::Error::from)?,
+            tenant_key: r.try_get("tenant_key").map_err(crate::error::Error::from)?,
+            topic: r.try_get("topic").map_err(crate::error::Error::from)?,
+            command_id: r.try_get("command_id").map_err(crate::error::Error::from)?,
+            idempotency_key: r
+                .try_get("idempotency_key")
+                .map_err(crate::error::Error::from)?,
+            command_type: r
+                .try_get("command_type")
+                .map_err(crate::error::Error::from)?,
+            account_id: r.try_get("account_id").map_err(crate::error::Error::from)?,
+            payload: r.try_get("payload").map_err(crate::error::Error::from)?,
+            error_reason: r
+                .try_get("error_reason")
+                .map_err(crate::error::Error::from)?,
+            retry_count: r
+                .try_get("retry_count")
+                .map_err(crate::error::Error::from)?,
+            status: r.try_get("status").map_err(crate::error::Error::from)?,
+            owner: r.try_get("owner").map_err(crate::error::Error::from)?,
+            resolution_note: r
+                .try_get("resolution_note")
+                .map_err(crate::error::Error::from)?,
+            resolved_by: r
+                .try_get("resolved_by")
+                .map_err(crate::error::Error::from)?,
+            resolved_at: r
+                .try_get("resolved_at")
+                .map_err(crate::error::Error::from)?,
+            created_at,
+            updated_at: r.try_get("updated_at").map_err(crate::error::Error::from)?,
+            age_seconds: (now - created_at).num_seconds().max(0),
+        });
+    }
+    let next_cursor = if has_more {
+        items.last().map(|d| encode_uuid_cursor(d.id))
+    } else {
+        None
+    };
+
+    Ok(Json(Page { items, next_cursor }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveDeadLetterPayload {
+    pub action: String,
+    pub owner: Option<String>,
+    pub note: Option<String>,
+}
+
+pub async fn resolve_dead_letter(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(dlq_id): Path<Uuid>,
+    Json(body): Json<ResolveDeadLetterPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_role(
+        &[Role::OpsApprover, Role::PlatformAdmin],
+        "resolving command dead letter",
+    )?;
+    auth.require_step_up("resolving command dead letter")?;
+    let next_status = match body.action.as_str() {
+        "acknowledge" => "acknowledged",
+        "resolve" => "resolved",
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "invalid dead-letter action '{other}'; expected 'acknowledge' or 'resolve'"
+            )));
+        }
+    };
+    if let Some(ref note) = body.note
+        && note.len() > MAX_REASON_LEN
+    {
+        return Err(ApiError::bad_request(format!(
+            "note exceeds maximum length of {MAX_REASON_LEN}"
+        )));
+    }
+
+    let pool = state.pool_for(&auth.tenant_key);
+    let mut tx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
+    let row = sqlx::query(
+        "SELECT account_id, status, command_id, command_type \
+         FROM command_dead_letters WHERE id = $1 AND tenant_key = $2 FOR UPDATE",
+    )
+    .bind(dlq_id)
+    .bind(&auth.tenant_key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::error::Error::from)?
+    .ok_or_else(|| crate::error::Error::NotFound(format!("dead letter {dlq_id}")))?;
+    let account_id: Option<Uuid> = row
+        .try_get("account_id")
+        .map_err(crate::error::Error::from)?;
+    let command_id: Uuid = row
+        .try_get("command_id")
+        .map_err(crate::error::Error::from)?;
+    let command_type: String = row
+        .try_get("command_type")
+        .map_err(crate::error::Error::from)?;
+
+    let owner = body
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&auth.principal);
+
+    if next_status == "resolved" {
+        sqlx::query(
+            "UPDATE command_dead_letters \
+             SET status = 'resolved', owner = $3, resolution_note = coalesce($4, resolution_note), \
+                 resolved_by = $5, resolved_at = now(), updated_at = now() \
+             WHERE id = $1 AND tenant_key = $2",
+        )
+        .bind(dlq_id)
+        .bind(&auth.tenant_key)
+        .bind(owner)
+        .bind(body.note.as_deref())
+        .bind(&auth.principal)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
+    } else {
+        sqlx::query(
+            "UPDATE command_dead_letters \
+             SET status = 'acknowledged', owner = $3, resolution_note = coalesce($4, resolution_note), \
+                 updated_at = now() \
+             WHERE id = $1 AND tenant_key = $2",
+        )
+        .bind(dlq_id)
+        .bind(&auth.tenant_key)
+        .bind(owner)
+        .bind(body.note.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::Error::from)?;
+    }
+
+    crate::service::audit::record(
+        &mut *tx,
+        &auth.principal,
+        if next_status == "resolved" {
+            "command_dead_letter_resolved"
+        } else {
+            "command_dead_letter_acknowledged"
+        },
+        "command_dead_letter",
+        &dlq_id.to_string(),
+        account_id,
+        Some(&auth.tenant_key),
+        serde_json::json!({
+            "command_id": command_id.to_string(),
+            "command_type": command_type,
+            "owner": owner,
+            "status": next_status,
+            "note": body.note,
+        }),
+        body.note.as_deref(),
+    )
+    .await?;
+
+    tx.commit().await.map_err(crate::error::Error::from)?;
+    Ok(Json(serde_json::json!({
+        "id": dlq_id,
+        "status": next_status,
+        "owner": owner,
+    })))
 }

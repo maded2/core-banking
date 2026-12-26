@@ -201,6 +201,109 @@ test("BFF enforces RBAC per route and exposes role permissions in session", asyn
     assert.equal(res.status, 200);
     res = await fetch(`${base}/api/v1/audit-trail`, { headers: { cookie: recCookie } });
     assert.equal(res.status, 403);
+
+    // SEC-01: fail-closed RBAC blocks auditor from unlisted/money-movement routes (e.g., /v1/transfers)
+    res = await fetch(`${base}/api/v1/transfers`, {
+      method: "POST",
+      headers: { cookie: audCookie, "x-csrf-token": audSession.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 403);
+
+    // SEC-01: fraud_analyst blocked from integrity verify (aligned with ROLE_PERMISSIONS)
+    res = await fetch(`${base}/api/v1/accounts/00000000-0000-0000-0000-000000000001/integrity/verify`, {
+      method: "POST",
+      headers: { cookie: frCookie, "x-csrf-token": frSession.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ currency: "GBP" }),
+    });
+    assert.equal(res.status, 403);
+
+    // DOM-03 / DOM-11: dead-letter queue RBAC (auditor can read, blocked from resolving;
+    // ops_approver can read & resolve; reconciliation_analyst blocked from both).
+    res = await fetch(`${base}/api/v1/ops/dead-letters`, { headers: { cookie: audCookie } });
+    assert.equal(res.status, 200);
+    res = await fetch(`${base}/api/v1/ops/dead-letters/00000000-0000-0000-0000-000000000001/resolve`, {
+      method: "POST",
+      headers: { cookie: audCookie, "x-csrf-token": audSession.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ action: "resolve" }),
+    });
+    assert.equal(res.status, 403);
+    res = await fetch(`${base}/api/v1/ops/dead-letters`, { headers: { cookie: recCookie } });
+    assert.equal(res.status, 403);
+
+    res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principal: "app-1", tenant_key: "platform", role: "ops_approver" }),
+    });
+    const appCookie = res.headers.get("set-cookie").split(";")[0];
+    const appSession = await res.json();
+    assert.equal(appSession.permissions.actions.dead_letter_resolve, true);
+    res = await fetch(`${base}/api/v1/ops/dead-letters/00000000-0000-0000-0000-000000000001/resolve`, {
+      method: "POST",
+      headers: { cookie: appCookie, "x-csrf-token": appSession.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ action: "acknowledge" }),
+    });
+    assert.equal(res.status, 200);
+
+    // SEC-07: logout requires CSRF token when session is active
+    res = await fetch(`${base}/api/auth/logout`, {
+      method: "POST",
+      headers: { cookie: audCookie },
+    });
+    assert.equal(res.status, 403);
+    res = await fetch(`${base}/api/auth/logout`, {
+      method: "POST",
+      headers: { cookie: audCookie, "x-csrf-token": audSession.csrf_token },
+    });
+    assert.equal(res.status, 200);
+  } finally {
+    server.close();
+  }
+});
+
+test("BFF fails closed in production mode (missing secret, step-up, tenant switch allowlist)", async () => {
+  // SEC-07: refuses to start when allowDevLogin=false and secret < 32 bytes
+  assert.throws(
+    () => createBffServer({ allowDevLogin: false, authSecret: "too-short" }),
+    /AUTH_HMAC_SECRET/,
+  );
+
+  // SEC-06: tenant switch respects explicit allowedTenants
+  const server = createBffServer({
+    apiUrl: "http://upstream.test",
+    authSecret: "0123456789abcdef0123456789abcdef",
+    allowDevLogin: true,
+    allowedTenants: ["platform", "tenant-a"],
+    fetchImpl: async () => new Response("{}", { status: 200 }),
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principal: "ops-1", tenant_key: "platform", role: "ops_approver" }),
+    });
+    const cookie = res.headers.get("set-cookie").split(";")[0];
+    const session = await res.json();
+
+    // Allowed tenant succeeds
+    res = await fetch(`${base}/api/auth/tenant`, {
+      method: "POST",
+      headers: { cookie, "x-csrf-token": session.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ tenant_key: "tenant-a" }),
+    });
+    assert.equal(res.status, 200);
+
+    // Unauthorized tenant rejected with 403
+    res = await fetch(`${base}/api/auth/tenant`, {
+      method: "POST",
+      headers: { cookie, "x-csrf-token": session.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ tenant_key: "tenant-secret" }),
+    });
+    assert.equal(res.status, 403);
   } finally {
     server.close();
   }

@@ -33,7 +33,7 @@ paths:
   /v1/accounts:
     get:
       tags: [Accounts]
-      summary: List and search accounts (NEW)
+      summary: List and search accounts
       operationId: listAccounts
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -75,7 +75,7 @@ paths:
   /v1/accounts/{id}:
     get:
       tags: [Accounts]
-      summary: Get account detail, owners, and mandates (NEW)
+      summary: Get account detail, owners, and mandates
       operationId: getAccountDetail
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -93,7 +93,7 @@ paths:
   /v1/accounts/{id}/movements:
     get:
       tags: [Accounts]
-      summary: List cursor-paginated ledger movements for an account (NEW)
+      summary: List cursor-paginated ledger movements for an account
       operationId: listAccountMovements
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -135,7 +135,7 @@ paths:
   /v1/accounts/{id}/holds:
     get:
       tags: [Accounts]
-      summary: List active and historical holds on an account (NEW)
+      summary: List active and historical holds on an account
       operationId: listAccountHolds
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -146,7 +146,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [active, released, expired]
+            enum: [active, released, expired, cancelled]
       responses:
         '200':
           description: Account holds
@@ -164,7 +164,7 @@ paths:
   /v1/accounts/{id}/freezes:
     get:
       tags: [Accounts]
-      summary: List active and historical freezes on an account (NEW)
+      summary: List active and historical freezes on an account
       operationId: listAccountFreezes
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -188,7 +188,7 @@ paths:
   /v1/accounts/{id}/unfreeze:
     post:
       tags: [Accounts]
-      summary: Unfreeze a frozen account (NEW - wraps fraud::unfreeze_account)
+      summary: Unfreeze a frozen account (wraps fraud::unfreeze_account)
       operationId: unfreezeAccount
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -224,7 +224,7 @@ paths:
   /v1/payments:
     get:
       tags: [Payments]
-      summary: List outbound payments for back office operations queue (NEW)
+      summary: List outbound payments for back office operations queue
       operationId: listPayments
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -234,7 +234,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [pending, completed, failed, returned]
+            enum: [pending, completed, failed]
         - name: currency
           in: query
           schema: { type: string, minLength: 3, maxLength: 3 }
@@ -273,7 +273,7 @@ paths:
   /v1/payments/{id}/recall:
     post:
       tags: [Payments]
-      summary: Request payment recall (NEW - wraps payments::request_recall)
+      summary: Request payment recall (wraps payments::request_recall_with_reason)
       operationId: requestPaymentRecall
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -297,9 +297,10 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [payment_id, status]
+                required: [payment_id, event_id, status]
                 properties:
                   payment_id: { type: string, format: uuid }
+                  event_id: { type: string, format: uuid }
                   status: { type: string }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -308,7 +309,7 @@ paths:
   /v1/accounts/{id}/batches:
     get:
       tags: [Payments]
-      summary: List bulk payment batches for an account (NEW)
+      summary: List bulk payment batches for an account
       operationId: listAccountBatches
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -335,7 +336,7 @@ paths:
   /v1/batches/{id}:
     get:
       tags: [Payments]
-      summary: Get bulk payment batch detail and item statuses (NEW)
+      summary: Get bulk payment batch detail and item outcomes
       operationId: getBatchDetail
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -353,7 +354,7 @@ paths:
   /v1/accounts/{id}/schedules:
     get:
       tags: [Payments]
-      summary: List recurring payment schedules for an account (NEW)
+      summary: List recurring payment schedules for an account
       operationId: listAccountSchedules
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -376,7 +377,7 @@ paths:
   /v1/schedules/{id}:
     patch:
       tags: [Payments]
-      summary: Amend, skip next occurrence, or cancel a recurring schedule (NEW)
+      summary: Amend, skip next occurrence, or cancel a recurring schedule
       operationId: updateSchedule
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -395,20 +396,28 @@ paths:
                   type: string
                   enum: [amend, skip_next, cancel]
                 amount: { $ref: '#/components/schemas/DecimalString' }
+                reference: { type: string, maxLength: 512 }
                 next_run_date: { type: string, format: date }
-                reason: { type: string, maxLength: 512 }
       responses:
         '200':
-          description: Updated schedule
+          description: Updated schedule summary
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ScheduleView' }
+              schema:
+                type: object
+                required: [id, status, next_run_date, amount]
+                properties:
+                  id: { type: string, format: uuid }
+                  status: { type: string }
+                  next_run_date: { type: string, format: date }
+                  amount: { $ref: '#/components/schemas/DecimalString' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
 
   /v1/reconciliation/breaks:
     get:
       tags: [Reconciliation]
-      summary: Run read-only operational reconciliation and return breaks (NEW)
+      summary: Run read-only operational reconciliation and return breaks
       operationId: listReconciliationBreaks
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -439,7 +448,7 @@ paths:
   /v1/funding/positions:
     get:
       tags: [Reconciliation]
-      summary: Read tenant funding liquidity positions and payment configs (NEW)
+      summary: Read tenant funding liquidity positions
       operationId: listFundingPositions
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -461,7 +470,7 @@ paths:
   /v1/aml/screening-decisions:
     get:
       tags: [AML & Fraud]
-      summary: List sanctions/AML screening decisions queue (NEW)
+      summary: List sanctions/AML screening decisions queue
       operationId: listScreeningDecisions
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -471,12 +480,12 @@ paths:
           in: query
           schema:
             type: string
-            enum: [clear, hit, block]
+            enum: [block, allow]
         - name: origin
           in: query
           schema:
             type: string
-            enum: [internal, scheme, funding_partner]
+            enum: [ours, funding_partner, scheme]
         - name: account_id
           in: query
           schema: { type: string, format: uuid }
@@ -500,10 +509,10 @@ paths:
   /v1/aml/screening-decisions/{id}/override:
     post:
       tags: [AML & Fraud]
-      summary: Override a non-partner screening block (NEW - wraps fraud::clear_screening_block)
+      summary: Override a non-partner screening block (wraps fraud::clear_screening_block)
       operationId: overrideScreeningBlock
       description: |
-        Clears `internal` or `scheme` screening blocks with a mandatory reason.
+        Clears `ours` or `scheme` screening blocks with a mandatory reason.
         `funding_partner` blocks are hard stops and always return `409 Conflict`
         (FR-418, DR-17). Requires `x-step-up: verified`.
       parameters:
@@ -540,7 +549,7 @@ paths:
   /v1/fraud/holds:
     get:
       tags: [AML & Fraud]
-      summary: List cross-account fraud/deposit/migration holds queue (NEW)
+      summary: List cross-account fraud/deposit/migration holds queue
       operationId: listFraudHolds
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -550,7 +559,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [active, released, expired]
+            enum: [active, released, expired, cancelled]
         - name: kind
           in: query
           schema:
@@ -576,7 +585,7 @@ paths:
   /v1/fraud/freezes:
     get:
       tags: [AML & Fraud]
-      summary: List active and historical account freezes (NEW)
+      summary: List active and historical account freezes
       operationId: listFraudFreezes
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -605,7 +614,7 @@ paths:
   /v1/fraud/settings:
     get:
       tags: [AML & Fraud]
-      summary: Read tenant fraud control settings (NEW)
+      summary: Read tenant fraud control settings
       operationId: getFraudSettings
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -624,17 +633,17 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [setting, value, updated_at, actor]
+                      required: [setting, value, updated_at]
                       properties:
                         setting: { type: string }
                         value: {}
                         updated_at: { type: string, format: date-time }
-                        actor: { type: string }
+                        actor: { type: [string, 'null'] }
 
   /v1/fraud/settings/{setting}:
     put:
       tags: [AML & Fraud]
-      summary: Update a tenant fraud control setting (NEW - requires step-up)
+      summary: Update a tenant fraud control setting (requires step-up)
       operationId: updateFraudSetting
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -660,7 +669,6 @@ paths:
               required: [value]
               properties:
                 value: {}
-                reason: { type: string, maxLength: 512 }
       responses:
         '200':
           description: Setting updated and audited
@@ -677,7 +685,7 @@ paths:
   /v1/audit-trail:
     get:
       tags: [Audit & Integrity]
-      summary: Search tenant-wide append-only audit log (NEW)
+      summary: Search tenant-wide append-only audit log
       operationId: searchAuditTrail
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -724,7 +732,7 @@ paths:
   /v1/audit-trail/export:
     get:
       tags: [Audit & Integrity]
-      summary: Export filtered audit trail as CSV or JSON with checksum (NEW)
+      summary: Export filtered audit trail as CSV or JSON with SHA-256 checksum (max 10,000 rows)
       operationId: exportAuditTrail
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -765,7 +773,7 @@ paths:
   /v1/accounts/{id}/integrity/verify:
     post:
       tags: [Audit & Integrity]
-      summary: Verify hash-chained HMAC ledger integrity for an account (NEW)
+      summary: Verify hash-chained HMAC ledger integrity for an account
       operationId: verifyAccountIntegrity
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -792,7 +800,7 @@ paths:
   /v1/change-authority/requests:
     get:
       tags: [Governance]
-      summary: List maker-checker change requests (NEW)
+      summary: List maker-checker change requests
       operationId: listChangeRequests
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -802,7 +810,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [pending, approved, rejected]
+            enum: [pending, applied, rejected]
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -823,7 +831,7 @@ paths:
   /v1/disputes:
     get:
       tags: [Disputes & Reimbursement]
-      summary: List customer transaction disputes queue (NEW)
+      summary: List customer transaction disputes queue
       operationId: listDisputes
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -855,7 +863,7 @@ paths:
   /v1/reimbursement/claims:
     get:
       tags: [Disputes & Reimbursement]
-      summary: List reimbursement claims queue (NEW)
+      summary: List reimbursement claims queue
       operationId: listReimbursementClaims
       parameters:
         - $ref: '#/components/parameters/Principal'
@@ -883,6 +891,74 @@ paths:
                     items: { $ref: '#/components/schemas/ReimbursementClaimSummary' }
                   next_cursor:
                     type: [string, 'null']
+
+  /v1/ops/dead-letters:
+    get:
+      summary: List dead-lettered commands (TR-24)
+      tags: [Audit]
+      parameters:
+        - $ref: '#/components/parameters/Principal'
+        - $ref: '#/components/parameters/TenantKey'
+        - $ref: '#/components/parameters/Role'
+        - name: status
+          in: query
+          schema: { type: string, enum: [open, acknowledged, resolved] }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated tenant-scoped command dead letters
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/DeadLetterView' }
+                  next_cursor:
+                    type: [string, 'null']
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/ops/dead-letters/{id}/resolve:
+    post:
+      summary: Acknowledge or resolve a dead-lettered command (Step-Up MFA)
+      tags: [Audit]
+      parameters:
+        - $ref: '#/components/parameters/Principal'
+        - $ref: '#/components/parameters/TenantKey'
+        - $ref: '#/components/parameters/Role'
+        - $ref: '#/components/parameters/StepUp'
+        - $ref: '#/components/parameters/ResourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [acknowledge, resolve] }
+                owner: { type: string, maxLength: 256 }
+                note: { type: string, maxLength: 512 }
+      responses:
+        '200':
+          description: Dead letter status updated and audited
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, owner]
+                properties:
+                  id: { type: string, format: uuid }
+                  status: { type: string, enum: [acknowledged, resolved] }
+                  owner: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
 components:
   securitySchemes:
@@ -978,6 +1054,11 @@ components:
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/ProblemDetails' }
+    UnprocessableEntity:
+      description: Domain validation error (e.g. invalid currency or amount precision)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ProblemDetails' }
 
   schemas:
     DecimalString:
@@ -993,50 +1074,70 @@ components:
         title: { type: string }
         status: { type: integer }
         detail: { type: string }
-        instance: { type: string }
 
     AccountSummary:
       type: object
-      required: [account_id, identifier, product_code, status, opened_on]
+      required: [account_id, identifier, product_code, status, opened_on, active_holds_count, is_frozen]
       properties:
         account_id: { type: string, format: uuid }
         identifier: { type: string }
         product_code: { type: string }
         status: { type: string, enum: [open, frozen, dormant, closed] }
-        dormancy_status: { type: [string, 'null'] }
+        dormant_since: { type: [string, 'null'], format: date }
         legal_owner: { type: [string, 'null'], format: uuid }
         opened_on: { type: string, format: date }
         active_holds_count: { type: integer }
         is_frozen: { type: boolean }
 
     AccountDetail:
-      allOf:
-        - $ref: '#/components/schemas/AccountSummary'
-        - type: object
-          properties:
-            operating_instructions: { type: [string, 'null'] }
-            closed_on: { type: [string, 'null'], format: date }
-            owners:
-              type: array
-              items:
-                type: object
-                required: [party_id, role]
-                properties:
-                  party_id: { type: string, format: uuid }
-                  role: { type: string }
-            mandates:
-              type: array
-              items:
-                type: object
-                required: [id, actor, role]
-                properties:
-                  id: { type: string, format: uuid }
-                  actor: { type: string }
-                  role: { type: string }
+      type: object
+      required:
+        - account_id
+        - identifier
+        - product_code
+        - status
+        - is_frozen
+        - operating_instructions
+        - opened_on
+        - active_holds_count
+        - owners
+        - mandates
+      properties:
+        account_id: { type: string, format: uuid }
+        identifier: { type: string }
+        product_code: { type: string }
+        status: { type: string, enum: [open, frozen, dormant, closed] }
+        is_frozen: { type: boolean }
+        dormant_since: { type: [string, 'null'], format: date }
+        reactivated_on: { type: [string, 'null'], format: date }
+        operating_instructions: { type: string }
+        opened_on: { type: string, format: date }
+        active_holds_count: { type: integer }
+        owners:
+          type: array
+          items:
+            type: object
+            required: [party_id, role]
+            properties:
+              party_id: { type: string, format: uuid }
+              role: { type: string }
+        mandates:
+          type: array
+          items:
+            type: object
+            required: [id, principal, role, limits, granted_on]
+            properties:
+              id: { type: string, format: uuid }
+              principal: { type: string }
+              role: { type: string }
+              limits: { type: object }
+              granted_on: { type: string, format: date }
+              granted_by: { type: [string, 'null'] }
+              revoked_on: { type: [string, 'null'], format: date }
 
     MovementView:
       type: object
-      required: [id, currency, amount, direction, status, value_date, booking_date, channel, chain_seq]
+      required: [id, currency, amount, direction, status, value_date, booking_date, recorded_at]
       properties:
         id: { type: string, format: uuid }
         currency: { type: string }
@@ -1045,16 +1146,17 @@ components:
         status: { type: string }
         value_date: { type: string, format: date }
         booking_date: { type: string, format: date }
-        channel: { type: string }
+        channel: { type: [string, 'null'] }
         reference: { type: [string, 'null'] }
         reason: { type: [string, 'null'] }
         initiated_by: { type: [string, 'null'] }
         approved_by: { type: [string, 'null'] }
-        chain_seq: { type: integer }
+        chain_seq: { type: [integer, 'null'] }
+        recorded_at: { type: string, format: date-time }
 
     HoldView:
       type: object
-      required: [id, account_id, kind, reason, amount, currency, status, expires_at, authorising_party]
+      required: [id, account_id, kind, reason, amount, currency, status, expires_at, authorising_party, created_at]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
@@ -1064,81 +1166,95 @@ components:
         reason: { type: string }
         amount: { $ref: '#/components/schemas/DecimalString' }
         currency: { type: string }
-        status: { type: string, enum: [active, released, expired] }
+        status: { type: string, enum: [active, released, expired, cancelled] }
         expires_at: { type: string, format: date-time }
         authorising_party: { type: string }
         released_by: { type: [string, 'null'] }
         released_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
 
     FreezeView:
       type: object
-      required: [id, account_id, reason, scope, requested_by, expires_at]
+      required: [id, account_id, reason, scope, requested_by, created_at, expires_at]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
         reason: { type: string }
         scope: { type: string }
         requested_by: { type: string }
+        created_at: { type: string, format: date-time }
         expires_at: { type: string, format: date-time }
         ended_at: { type: [string, 'null'], format: date-time }
         end_reason: { type: [string, 'null'] }
 
     PaymentSummary:
       type: object
-      required: [id, account_id, beneficiary_id, currency, amount, status, submitted_at]
+      required: [id, account_id, beneficiary_id, currency, amount, status, submitted_at, instant_requested, has_active_hold]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
         beneficiary_id: { type: string, format: uuid }
         currency: { type: string }
         amount: { $ref: '#/components/schemas/DecimalString' }
-        status: { type: string }
+        status: { type: string, enum: [pending, completed, failed] }
         instant_requested: { type: boolean }
         expected_by: { type: [string, 'null'], format: date-time }
         submitted_at: { type: string, format: date-time }
         completed_at: { type: [string, 'null'], format: date-time }
+        failed_at: { type: [string, 'null'], format: date-time }
         has_active_hold: { type: boolean }
 
     BatchSummary:
       type: object
-      required: [id, account_id, currency, total_amount, status]
+      required: [id, account_id, currency, status, total_amount, total_fee, item_count, created_at, created_by]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
         currency: { type: string }
-        total_amount: { $ref: '#/components/schemas/DecimalString' }
         status: { type: string }
+        total_amount: { $ref: '#/components/schemas/DecimalString' }
+        total_fee: { $ref: '#/components/schemas/DecimalString' }
         item_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
 
     BatchDetail:
-      allOf:
-        - $ref: '#/components/schemas/BatchSummary'
-        - type: object
-          properties:
-            items:
-              type: array
-              items:
-                type: object
-                required: [id, beneficiary_id, amount, status]
-                properties:
-                  id: { type: string, format: uuid }
-                  beneficiary_id: { type: string, format: uuid }
-                  amount: { $ref: '#/components/schemas/DecimalString' }
-                  payment_id: { type: [string, 'null'], format: uuid }
-                  status: { type: string }
+      type: object
+      required: [batch, items]
+      properties:
+        batch: { $ref: '#/components/schemas/BatchSummary' }
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, seq, beneficiary_id, amount, outcome]
+            properties:
+              id: { type: string, format: uuid }
+              seq: { type: integer }
+              beneficiary_id: { type: string, format: uuid }
+              amount: { $ref: '#/components/schemas/DecimalString' }
+              reference: { type: [string, 'null'] }
+              outcome: { type: string }
+              rejection_reason: { type: [string, 'null'] }
+              payment_id: { type: [string, 'null'], format: uuid }
 
     ScheduleView:
       type: object
-      required: [id, account_id, beneficiary_id, currency, amount, cadence, next_run_date, status]
+      required: [id, account_id, kind, currency, amount, frequency, next_run_date, status, created_at, created_by]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
-        beneficiary_id: { type: string, format: uuid }
+        kind: { type: string }
+        beneficiary_id: { type: [string, 'null'], format: uuid }
+        to_account: { type: [string, 'null'], format: uuid }
         currency: { type: string }
         amount: { $ref: '#/components/schemas/DecimalString' }
-        cadence: { type: string }
+        frequency: { type: string }
+        reference: { type: [string, 'null'] }
         next_run_date: { type: string, format: date }
         status: { type: string }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
 
     ReconciliationBreak:
       type: object
@@ -1154,21 +1270,27 @@ components:
 
     FundingPosition:
       type: object
-      required: [currency, available, updated_at]
+      required: [currency, route_confirmed, available, updated_at]
       properties:
         currency: { type: string }
+        route_confirmed: { type: boolean }
+        partner: { type: [string, 'null'] }
         available: { $ref: '#/components/schemas/DecimalString' }
+        fallback_currency: { type: [string, 'null'] }
         updated_at: { type: string, format: date-time }
 
     ScreeningDecision:
       type: object
-      required: [id, decision, origin, created_at, overridable]
+      required: [id, decision, origin, reason_code, created_at, overridable]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: [string, 'null'], format: uuid }
         beneficiary_id: { type: [string, 'null'], format: uuid }
-        decision: { type: string, enum: [clear, hit, block] }
-        origin: { type: string, enum: [internal, scheme, funding_partner] }
+        currency: { type: [string, 'null'] }
+        decision: { type: string, enum: [block, allow] }
+        origin: { type: string, enum: [ours, funding_partner, scheme] }
+        reason_code: { type: string }
+        reason: { type: [string, 'null'] }
         overridable: { type: boolean }
         created_at: { type: string, format: date-time }
         overridden_by: { type: [string, 'null'] }
@@ -1176,8 +1298,9 @@ components:
 
     AuditEntry:
       type: object
-      required: [occurred_at, actor, action, entity_type, entity_id, detail]
+      required: [id, occurred_at, actor, action, entity_type, entity_id, detail]
       properties:
+        id: { type: integer }
         occurred_at: { type: string, format: date-time }
         actor: { type: string }
         action: { type: string }
@@ -1189,52 +1312,104 @@ components:
 
     IntegrityVerificationResult:
       type: object
-      required: [account_id, currency, verified, checked_movements, verified_at]
+      required: [account_id, currency, verified, checked_movements, tip_seq, key_id, violation_count, verified_at]
       properties:
         account_id: { type: string, format: uuid }
         currency: { type: string }
         verified: { type: boolean }
         checked_movements: { type: integer }
-        tip_seq: { type: [integer, 'null'] }
-        key_id: { type: [integer, 'null'] }
+        tip_seq: { type: integer }
+        key_id: { type: integer }
         broken_movement_id: { type: [string, 'null'], format: uuid }
         broken_chain_seq: { type: [integer, 'null'] }
+        violation_count: { type: integer }
         failure_reason: { type: [string, 'null'] }
         verified_at: { type: string, format: date-time }
 
     ChangeRequestSummary:
       type: object
-      required: [id, kind, status, requested_by, created_at, payload]
+      required: [id, change_class, payload, maker, why, status, created_at]
       properties:
         id: { type: string, format: uuid }
-        kind: { type: string }
-        status: { type: string, enum: [pending, approved, rejected] }
-        requested_by: { type: string }
-        created_at: { type: string, format: date-time }
+        change_class: { type: string }
         payload: { type: object }
+        maker: { type: string }
+        why: { type: string }
+        status: { type: string, enum: [pending, applied, rejected] }
+        created_at: { type: string, format: date-time }
+        decided_at: { type: [string, 'null'], format: date-time }
+        decided_by: { type: [string, 'null'] }
+        reject_reason: { type: [string, 'null'] }
+        applied_at: { type: [string, 'null'], format: date-time }
 
     DisputeSummary:
       type: object
-      required: [id, account_id, movement_id, currency, amount, status]
+      required: [id, account_id, movement_id, currency, amount, raised_by, reason, status, created_at]
       properties:
         id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
         movement_id: { type: string, format: uuid }
         currency: { type: string }
         amount: { $ref: '#/components/schemas/DecimalString' }
+        raised_by: { type: string }
+        reason: { type: string }
         status: { type: string }
+        created_at: { type: string, format: date-time }
+        resolved_at: { type: [string, 'null'], format: date-time }
 
     ReimbursementClaimSummary:
       type: object
-      required: [id, account_id, status, raised_by]
+      required: [id, market, account_id, payment_id, currency, amount_claimed, raised_by, status, deadline, created_at]
       properties:
         id: { type: string, format: uuid }
+        market: { type: string }
         account_id: { type: string, format: uuid }
-        paid_movement_id: { type: [string, 'null'], format: uuid }
-        status: { type: string }
-        decision: { type: [string, 'null'] }
+        payment_id: { type: string, format: uuid }
+        currency: { type: string }
+        amount_claimed: { $ref: '#/components/schemas/DecimalString' }
         raised_by: { type: string }
+        status: { type: string }
+        deadline: { type: string, format: date }
         decided_by: { type: [string, 'null'] }
+        decided_at: { type: [string, 'null'], format: date-time }
+        paid_movement_id: { type: [string, 'null'], format: uuid }
+        created_at: { type: string, format: date-time }
+
+    DeadLetterView:
+      type: object
+      required:
+        - id
+        - tenant_key
+        - topic
+        - command_id
+        - idempotency_key
+        - command_type
+        - payload
+        - error_reason
+        - retry_count
+        - status
+        - created_at
+        - updated_at
+        - age_seconds
+      properties:
+        id: { type: string, format: uuid }
+        tenant_key: { type: string }
+        topic: { type: string }
+        command_id: { type: string, format: uuid }
+        idempotency_key: { type: string }
+        command_type: { type: string }
+        account_id: { type: [string, 'null'], format: uuid }
+        payload: { type: object }
+        error_reason: { type: string }
+        retry_count: { type: integer }
+        status: { type: string, enum: [open, acknowledged, resolved] }
+        owner: { type: [string, 'null'] }
+        resolution_note: { type: [string, 'null'] }
+        resolved_by: { type: [string, 'null'] }
+        resolved_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        age_seconds: { type: integer }
 
     # BFF-only Customer PII lookup served at GET /api/customers/{partyId}
     # (authenticated session cookie required; backed by CUSTOMERS_CSV_PATH
