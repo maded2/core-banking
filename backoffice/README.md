@@ -12,7 +12,7 @@ Zero-dependency Node.js (>=22) Backend-for-Frontend (BFF) and single-page operat
 - **Migration Cut-Over:** `migration_admin` tab for batch dry-run parity gate and step-up commit.
 - **Live Events Hook:** Authenticated `GET /api/events` SSE stream ready to bridge Pulsar `ledger-events`.
 
-Related documentation: [back-office-spec.md](../docs/back-office-spec.md) · [back-office-openapi.yaml](../docs/back-office-openapi.yaml) · [back-office-tasks.md](../docs/back-office-tasks.md)
+Related documentation: [back-office-spec.md](../docs/back-office-spec.md) · [back-office-openapi.yaml](../docs/back-office-openapi.yaml) · [back-office-tasks.md](../docs/back-office-tasks.md) · [replay-test-report.md](../docs/replay-test-report.md)
 
 ## Security Model
 - Browser never receives `AUTH_HMAC_SECRET`.

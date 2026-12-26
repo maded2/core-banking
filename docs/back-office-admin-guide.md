@@ -100,7 +100,7 @@ DATABASE_URL="postgres://corebank:corebank_dev@localhost:5432/corebank" \
 LEDGER_HMAC_SECRET="corebank-local-dev-ledger-hmac-key-32b!!" \
 cargo run --manifest-path backend/Cargo.toml --example replay_100 -- --target-schema public
 ```
-Latest structured metrics are saved to `backend/replay/last_report.json`.
+Latest structured metrics are saved to `backend/replay/last_report.json`. See [replay-test-report.md](replay-test-report.md) for the full test report and benchmark results.
 
 > **Pulsar admin port note:** Before enabling `ENABLE_OUTBOX_RELAY=true` or `ENABLE_COMMAND_BUS=true` locally, verify `cb-pulsar` owns `127.0.0.1:8080` (`lsof -iTCP:8080 -sTCP:LISTEN -P -n`). If another local process shadows loopback port `8080`, keep both flags `false` or free the port first.
 
