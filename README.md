@@ -140,7 +140,7 @@ outboxing.
 | Tests | **435** (across **84 suites**, including P0–P2 hardening, P4 HTTP/worker suites and R1–R13 remediation acceptance suites) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
-| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0010`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; RLS on 17 tenant-scoped tables |
+| Schema & Migrations | 58 tables via `sqlx::migrate!` (`backend/migrations/0001..0015`); migrations are the single source of truth (CI verifies the schema matches `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; RLS on 17 tenant-scoped tables |
 
 ---
 
@@ -235,8 +235,18 @@ per-shard Pulsar WebSocket outbox relay + advisory-locked periodic workers,
 hash-chained tamper-evident movement signing (`LEDGER_HMAC_SECRET` with per-balance
 `chain_seq` + `tip_mac` + constant-time `HMAC-SHA256`), `BEFORE TRUNCATE` triggers,
 tenant RLS policies, automated DB role verification (`make db-security-verify`),
-`sqlx::migrate!` migrations (`0001..0010`), and full test coverage against real PostgreSQL.
-See [System Architecture & Infrastructure](docs/architecture.md), [Security Controls & Hardening](docs/security.md), [API & Pulsar Messaging](docs/api-and-pulsar-messaging.md), and [Database Schema](docs/database-schema.md).
+`sqlx::migrate!` migrations (`0001..0015`, adding fail-closed RLS hardening,
+`audit_log` RLS, denormalized `tenant_key` RLS, `MacKeyRing` `key_id` rotation,
+and Back Office query indexes), the zero-dependency **Back Office BFF + Web SPA**
+([`backoffice/`](./backoffice/): 9-role RBAC, dedicated detail pages with
+breadcrumbs & browser Back/Forward history, cross-linked Account/Payment/Transaction
+IDs, Customer PII lookup, Account Audit Trail, Account & Settings, and Log Out),
+the deterministic **100-account synthetic replay & verification harness**
+(`backend/replay/generate_dataset.py` + `backend/examples/replay_100.rs` verifying
+Functionality, Audit/Integrity, EOD, Statements, and Performance — see
+[Replay Test Report](docs/replay-test-report.md)), and full test coverage against
+real PostgreSQL.
+See [System Architecture & Infrastructure](docs/architecture.md), [Security Controls & Hardening](docs/security.md), [API & Pulsar Messaging](docs/api-and-pulsar-messaging.md), [Database Schema](docs/database-schema.md), [Back Office User Manual](docs/back-office-user-manual.md), and [Back Office Admin Guide](docs/back-office-admin-guide.md).
 All blocking questions are closed; 26 non-blocking questions remain documented with the
 choice made — policy-gated regimes (reimbursement, jurisdiction composition, legal PSP)
 ship inert by configuration until policy sign-off.
