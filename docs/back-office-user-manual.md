@@ -38,8 +38,13 @@ Related documentation: [back-office-spec.md](back-office-spec.md) · [back-offic
 | **Environment Badge** | Top bar | Shows the active environment (`LOCAL`, `STAGING`, `PROD`). Always confirm before making changes. |
 | **Tenant Switcher** | Top bar | Enter a `tenant_key` and click **Switch**. Switching clears your selected account and resets any active Step-Up MFA grant. |
 | **Step-Up Badge / Button** | Top bar & sidebar | High-risk actions require **Step-Up MFA** (`Verify Step-Up MFA`). Once verified, the badge turns green for **5 minutes**. |
-| **Refresh** | Top bar | Reloads the active tab from `corebank-backend`. |
-| **Sign Out** | Sidebar footer | Ends your session and clears session cookies immediately. |
+| **Signed-In Account Pill** | Top bar | Shows your `<principal> (<role>)`. Click to open **Account & Settings**. |
+| **Settings** | Top bar | Opens the **Account & Settings** page (operator profile, active tenant switch, step-up MFA, role permissions table, and **Log Out**). |
+| **Refresh** | Top bar | Reloads the active page or tab from `corebank-backend`. |
+| **Log Out / Sign Out** | Top bar, Settings & sidebar | Ends your session, clears navigation history, and removes session cookies immediately. |
+| **← Back & Breadcrumb Bar** | Detail pages | Shows your current path (e.g., `Accounts / CB-… / Movement …`). Both the **← Back** button and your **web browser Back/Forward buttons** navigate through history; deep-link URL hashes (e.g., `#accounts/account/<id>`) reload directly. |
+
+> **Display conventions:** Dates and times are formatted for readability (e.g., `26 Dec 2026, 11:04:38`); hover over any date/time to view the exact raw ISO timestamp. Monetary amounts appear right-aligned (`2` dp, or `0` dp for `JPY`) with **Currency** in a dedicated column.
 
 ### When Is Step-Up MFA Required?
 Click **Verify Step-Up MFA** in the sidebar and enter your 6-digit MFA code (in local dev mode, any value is accepted) before performing any of these actions:
@@ -56,13 +61,15 @@ Click **Verify Step-Up MFA** in the sidebar and enter your 6-digit MFA code (in 
 ## 3. Account Management (`Accounts` tab)
 
 ### 3.1 Viewing Accounts
-- The **Accounts** table lists tenant-scoped accounts with Account ID, Identifier, Product Code, Status (`open`, `frozen`, `dormant`, `closed`), Active Holds count, and Opened Date.
-- Click **Inspect** on any row to open the **Account Detail** panel below.
+- The **Accounts** table lists tenant-scoped accounts with clickable **Account ID** and **Identifier** links, Product Code, Status (`open`, `frozen`, `dormant`, `closed`), Active Holds count, and Opened Date.
+- Click an **Account ID**, **Identifier**, or **Inspect** to open the dedicated **Account Detail** page (`Accounts / <identifier>`).
 
-### 3.2 Account Detail Panel
-- **Summary:** Status, product code, and operating instructions (`any` vs. `all` joint approval).
-- **Recent Movements:** Shows exact decimal amounts, currency, direction (`credit`/`debit`), lifecycle status, booking date, and immutable `chain_seq`.
-- **Holds & Freezes:** Displays active/historical holds (kind, amount, currency, status, expiry timestamp) and freeze count.
+### 3.2 Account Detail Page
+- **Summary:** Account ID, status badge, product code, operating instructions (`any` vs. `all` joint approval), Freeze/Unfreeze, and Verify Integrity controls.
+- **Customer PII:** Displays Full Name, Customer Ref, Email, Date of Birth, Address, City, Postcode, Locale, Segment, and Party ID when available from the customer directory.
+- **Recent Movements / Deposits:** Lists `chain_seq`, clickable **Transaction ID**, right-aligned **Amount**, separate **Currency**, direction (`credit`/`debit`), channel, status, and booking date. Click any **Transaction ID** or **Inspect** to open the dedicated **Movement / Deposit Detail** page (`Accounts / <identifier> / Movement <id>`).
+- **Holds & Freezes:** Displays active/historical holds (kind, amount, currency, status, expiry timestamp) and freeze count. Click **Inspect** on any hold to open the dedicated **Hold Detail** page.
+- **Account Audit Trail:** Displays every audited change affecting the account (`occurred_at`, `actor`, `action`, clickable `entity_type:entity_id`, `reason`). Click **Inspect** to view the full JSON `detail` payload on the **Audit Event Detail** page.
 
 ### 3.3 Freezing & Unfreezing an Account
 - **Freeze:** Click **Freeze Account**, enter a mandatory reason. The account is frozen with `scope: full` for 24 hours and logged to `audit_log`.
@@ -85,8 +92,9 @@ Displays read-only discrepancies detected between scheme/payment state and the l
 - **`reservation_not_released`:** Payment failed on the scheme side, but the ledger reservation is still held.
 - **`overdue_pending`:** Payment is still `pending` past its `expected_by` timestamp.
 
-### 4.2 Payments Queue & Recalls
-- Inspect payment status (`pending`, `completed`, `failed`), active hold badge, and `expected_by` timestamp.
+### 4.2 Payments Queue, Detail Page & Recalls
+- Inspect payment status (`pending`, `completed`, `failed`), separate **Amount** / **Currency** columns, active hold badge, and `expected_by` timestamp.
+- Click any **Payment ID** or **Inspect** to open the dedicated **Payment Detail** page (`Payments / Payment <id>`) with live `GET /api/v1/payments/{id}` status, beneficiary ID, timestamps, failure reason, and a clickable **Account ID** link to jump straight to Account Detail.
 - To request a recall: verify **Step-Up MFA**, click **Recall**, and enter a justification. (A recall records a `recall_request` event; it does not directly reverse finalized scheme settlement.)
 
 ### 4.3 Funding Positions
@@ -114,7 +122,7 @@ Every screening decision displays its **Origin** (`ours`, `scheme`, or `funding_
 - **`funding_partner` blocks:** **Hard stop (Non-Overridable).** The override button is disabled in the UI and refused with `409 Conflict` by the backend. Do not attempt to bypass; escalate to Compliance / MLRO.
 
 ### 5.2 Fraud Holds Queue
-Displays cross-account holds (`first_time_beneficiary`, `velocity`, `unusual_amount`, `deposit_hold`, `migration_hold`) with amount, status, and expiry timestamp. Holds automatically lapse after their disclosed expiry cap (default `72` hours).
+Displays cross-account holds (`first_time_beneficiary`, `velocity`, `unusual_amount`, `deposit_hold`, `migration_hold`) with separate **Amount** and **Currency** columns, status, and expiry timestamp. Click **Inspect** on any row to open the dedicated **Hold Detail** page (`AML & Fraud / Hold <id>`) with clickable **Account ID** and **Payment ID** links. Holds automatically lapse after their disclosed expiry cap (default `72` hours).
 
 ### 5.3 Fraud Control Settings
 - If no settings exist, the console displays: **"Controls are inert until configured."**
@@ -124,8 +132,8 @@ Displays cross-account holds (`first_time_beneficiary`, `velocity`, `unusual_amo
 
 ## 6. Audit Trail & Governance (`Audit & Governance` tab)
 
-### 6.1 Searching & Exporting the Audit Trail
-- The **Audit Trail** table displays immutable UTC records (`When`, `Actor`, `Action`, `Entity`, `Reason`).
+### 6.1 Searching, Inspecting & Exporting the Audit Trail
+- The **Audit Trail** table displays immutable records (`When`, `Actor`, `Action`, clickable `Entity`, `Reason`). Click any `account:<id>` or `payment:<id>` entity link to jump directly to its detail page, or click **Inspect** to open the dedicated **Audit Event Detail** page (`Audit Trail / Event #<id>`) with the full JSON payload.
 - To export: choose **From** and **To** dates (max 366-day range) and **Format** (`CSV` or `JSON`), then click **Download Export**.
 - The console displays the **`X-Content-SHA256`** checksum returned by the backend. Save this checksum alongside the downloaded file for auditor evidence. Every export automatically records an `audit_log_exported` entry in `audit_log`.
 

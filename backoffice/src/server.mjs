@@ -8,6 +8,32 @@ import { ALLOWED_ROLES, ROLE_PERMISSIONS, isRoleAllowedForRoute } from "./rbac.m
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, "..", "public");
+const DEFAULT_CUSTOMERS_CSV = path.resolve(
+  __dirname,
+  "..",
+  "..",
+  "backend",
+  "replay",
+  "fixtures",
+  "customers.csv",
+);
+
+function loadCustomerDirectory(csvPath = DEFAULT_CUSTOMERS_CSV) {
+  const map = new Map();
+  if (!fs.existsSync(csvPath)) return map;
+  const lines = fs.readFileSync(csvPath, "utf8").split(/\r?\n/).filter(Boolean);
+  if (lines.length < 2) return map;
+  const headers = lines[0].split(",").map((h) => h.trim());
+  for (let i = 1; i < lines.length; i += 1) {
+    const cols = lines[i].split(",");
+    const rec = {};
+    for (let j = 0; j < headers.length; j += 1) {
+      rec[headers[j]] = (cols[j] ?? "").trim();
+    }
+    if (rec.customer_id) map.set(rec.customer_id, rec);
+  }
+  return map;
+}
 
 const SESSION_COOKIE = "cb_bo_session";
 const IDLE_TTL_MS = 15 * 60 * 1000;
@@ -275,6 +301,19 @@ export function createBffServer(config = {}) {
           return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) });
         }
         return sendProblem(res, 400, "Bad request", "Valid 6-digit MFA code required.", requestId);
+      }
+
+      // Customer PII directory lookup (authenticated, backed by local replay fixtures)
+      if (method === "GET" && pathname.startsWith("/api/customers/")) {
+        const active = getActiveSession(req);
+        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
+        const partyId = decodeURIComponent(pathname.slice("/api/customers/".length)).trim();
+        const directory = loadCustomerDirectory(process.env.CUSTOMERS_CSV_PATH || DEFAULT_CUSTOMERS_CSV);
+        const customer = directory.get(partyId);
+        if (!customer) {
+          return sendProblem(res, 404, "Not found", `No customer PII record for party ${partyId}.`, requestId);
+        }
+        return sendJson(res, 200, customer);
       }
 
       // Signed proxy to corebank-backend `/v1/**`

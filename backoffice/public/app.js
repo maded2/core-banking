@@ -1,8 +1,189 @@
+const TAB_LABELS = {
+  accounts: "Accounts",
+  payments: "Payments",
+  aml: "AML & Fraud",
+  audit: "Audit Trail",
+  migration: "Migration",
+};
+
 const state = {
   session: null,
   tab: "accounts",
+  view: null,
+  history: [],
   selectedAccountId: null,
+  selectedPaymentId: null,
 };
+
+function shortId(id) {
+  const s = String(id ?? "");
+  return s.length > 14 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s;
+}
+
+function renderNavBar(crumbs) {
+  const crumbHtml = crumbs
+    .map((c, idx) => {
+      const isLast = idx === crumbs.length - 1;
+      if (isLast) return `<strong>${esc(c.label)}</strong>`;
+      return `<a href="#" class="link" data-crumb-idx="${idx}">${esc(c.label)}</a>`;
+    })
+    .join(` <span class="muted">/</span> `);
+  return `
+    <div class="page-nav-bar">
+      <button type="button" class="btn small" id="btn-nav-back">&larr; Back</button>
+      <nav class="breadcrumb" aria-label="Breadcrumb">${crumbHtml}</nav>
+    </div>
+  `;
+}
+
+function bindNavBar(crumbs) {
+  $("#btn-nav-back")?.addEventListener("click", () => navigateBack());
+  crumbs.forEach((c, idx) => {
+    if (idx < crumbs.length - 1 && typeof c.onClick === "function") {
+      document.querySelector(`[data-crumb-idx="${idx}"]`)?.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        c.onClick();
+      });
+    }
+  });
+}
+
+function routeHash(tab, view) {
+  if (!view) return `#${encodeURIComponent(tab)}`;
+  return `#${encodeURIComponent(tab)}/${encodeURIComponent(view.type)}/${encodeURIComponent(view.id ?? "")}`;
+}
+
+function parseRouteHash(hashStr = window.location.hash) {
+  const raw = hashStr.replace(/^#\/?/, "").trim();
+  if (!raw) return null;
+  const parts = raw.split("/").map((p) => decodeURIComponent(p));
+  const tab = TAB_LABELS[parts[0]] ? parts[0] : "accounts";
+  if (parts.length >= 3 && (parts[1] === "account" || parts[1] === "payment")) {
+    return { tab, view: { type: parts[1], id: parts[2] } };
+  }
+  return { tab, view: null };
+}
+
+async function navigateTo(tab, view = null, { push = true } = {}) {
+  state.tab = tab;
+  state.view = view;
+  const entry = { tab, view };
+  const hash = routeHash(tab, view);
+  if (push) {
+    state.history.push({ tab, view });
+    window.history.pushState(entry, "", hash);
+  } else {
+    window.history.replaceState(entry, "", hash);
+  }
+  window.scrollTo({ top: 0, behavior: "auto" });
+  await renderCurrentTab();
+}
+
+async function navigateBack() {
+  if (window.history.length > 1 && state.history.length > 0) {
+    window.history.back();
+    return;
+  }
+  await navigateTo(state.tab, null, { push: false });
+}
+
+window.addEventListener("popstate", async (ev) => {
+  if (ev.state && ev.state.tab) {
+    state.tab = ev.state.tab;
+    state.view = ev.state.view ?? null;
+  } else {
+    const parsed = parseRouteHash(window.location.hash);
+    if (parsed) {
+      state.tab = parsed.tab;
+      state.view = parsed.view;
+    } else {
+      state.view = null;
+    }
+  }
+  if (state.history.length > 0) state.history.pop();
+  window.scrollTo({ top: 0, behavior: "auto" });
+  if (state.session) await renderCurrentTab();
+});
+
+const DATE_FMT = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+});
+const DATETIME_FMT = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+function fmtDate(value) {
+  if (!value) return "-";
+  const s = String(value);
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00`) : new Date(s);
+  if (Number.isNaN(d.getTime())) return esc(s);
+  return `<span title="${esc(s)}">${esc(DATE_FMT.format(d))}</span>`;
+}
+
+function fmtDateTime(value) {
+  if (!value) return "-";
+  const s = String(value);
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return esc(s);
+  return `<span title="${esc(s)}">${esc(DATETIME_FMT.format(d))}</span>`;
+}
+
+function fmtAmount(value, currency = "") {
+  if (value == null || value === "") return "-";
+  const num = Number(value);
+  if (Number.isNaN(num)) return esc(value);
+  const digits = String(currency).toUpperCase() === "JPY" ? 0 : 2;
+  return esc(
+    num.toLocaleString("en-GB", {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: Math.max(digits, 2),
+    }),
+  );
+}
+
+function accountLink(id, label = null) {
+  if (!id) return "-";
+  return `<a href="#account/${esc(id)}" class="mono link" data-nav-account="${esc(id)}">${esc(label ?? id)}</a>`;
+}
+
+function paymentLink(id, label = null) {
+  if (!id) return "-";
+  return `<a href="#payment/${esc(id)}" class="mono link" data-nav-payment="${esc(id)}">${esc(label ?? id)}</a>`;
+}
+
+function entityLink(entityType, entityId) {
+  if (!entityId) return "-";
+  const text = `${entityType}:${entityId}`;
+  if (entityType === "account") return accountLink(entityId, text);
+  if (entityType === "payment") return paymentLink(entityId, text);
+  return `<span class="mono">${esc(text)}</span>`;
+}
+
+document.addEventListener("click", async (ev) => {
+  const acctEl = ev.target.closest("[data-nav-account]");
+  if (acctEl) {
+    ev.preventDefault();
+    const id = acctEl.dataset.navAccount;
+    if (!id) return;
+    await navigateTo("accounts", { type: "account", id });
+    return;
+  }
+  const payEl = ev.target.closest("[data-nav-payment]");
+  if (payEl) {
+    ev.preventDefault();
+    const id = payEl.dataset.navPayment;
+    if (!id) return;
+    await navigateTo("payments", { type: "payment", id });
+  }
+});
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -63,6 +244,8 @@ function renderSessionChrome() {
   $("#app-view").classList.toggle("hidden", !s);
   if (!s) return;
   $("#session-info").textContent = `${s.principal} — ${s.role_label ?? s.role}`;
+  const acctBtn = $("#topbar-account-btn");
+  if (acctBtn) acctBtn.textContent = `${s.principal} (${s.role})`;
   $("#tenant-switch-input").value = s.tenant_key;
   $("#env-badge").textContent = s.env ?? "LOCAL";
   const stepBadge = $("#stepup-badge");
@@ -83,12 +266,12 @@ async function renderAccounts(container) {
   const rows = data.items
     .map(
       (a) => `<tr>
-        <td class="mono">${esc(a.account_id)}</td>
-        <td>${esc(a.identifier)}</td>
+        <td>${accountLink(a.account_id)}</td>
+        <td>${accountLink(a.account_id, a.identifier)}</td>
         <td>${esc(a.product_code)}</td>
         <td><span class="badge ${a.status === "open" ? "ok" : a.status === "frozen" ? "danger" : "warn"}">${esc(a.status)}</span></td>
         <td>${esc(a.active_holds_count)}</td>
-        <td>${esc(a.opened_on)}</td>
+        <td>${fmtDate(a.opened_on)}</td>
         <td><button class="btn small" data-action="inspect-account" data-id="${esc(a.account_id)}">Inspect</button></td>
       </tr>`,
     )
@@ -97,7 +280,7 @@ async function renderAccounts(container) {
   container.innerHTML = `
     <h2>Account Management</h2>
     <div class="card">
-      <h3>Accounts</h3>
+      <h3>Accounts (${data.items.length})</h3>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Account ID</th><th>Identifier</th><th>Product</th><th>Status</th><th>Active Holds</th><th>Opened</th><th>Action</th></tr></thead>
@@ -105,33 +288,64 @@ async function renderAccounts(container) {
         </table>
       </div>
     </div>
-    <div id="account-detail"></div>
   `;
 
   container.querySelectorAll("[data-action='inspect-account']").forEach((btn) => {
-    btn.addEventListener("click", () => loadAccountDetail(btn.dataset.id));
+    btn.addEventListener("click", () => navigateTo("accounts", { type: "account", id: btn.dataset.id }));
   });
-  if (state.selectedAccountId) {
-    await loadAccountDetail(state.selectedAccountId);
-  }
 }
 
-async function loadAccountDetail(id) {
-  state.selectedAccountId = id;
-  const host = $("#account-detail");
-  if (!host) return;
-  const [detail, movements, holds, freezes] = await Promise.all([
-    apiFetch(`/api/v1/accounts/${id}`),
-    apiFetch(`/api/v1/accounts/${id}/movements?limit=25`),
-    apiFetch(`/api/v1/accounts/${id}/holds`),
-    apiFetch(`/api/v1/accounts/${id}/freezes`),
+async function renderAccountDetailPage(container, id) {
+  const baseCrumbs = [
+    { label: "Accounts", onClick: () => navigateTo("accounts", null) },
+    { label: shortId(id) },
+  ];
+  container.innerHTML = `${renderNavBar(baseCrumbs)}<div class="card muted">Loading account <span class="mono">${esc(id)}</span>…</div>`;
+  bindNavBar(baseCrumbs);
+
+  let detail, movements, holds, freezes;
+  try {
+    [detail, movements, holds, freezes] = await Promise.all([
+      apiFetch(`/api/v1/accounts/${id}`),
+      apiFetch(`/api/v1/accounts/${id}/movements?limit=25`),
+      apiFetch(`/api/v1/accounts/${id}/holds`),
+      apiFetch(`/api/v1/accounts/${id}/freezes`),
+    ]);
+  } catch (e) {
+    container.innerHTML = `${renderNavBar(baseCrumbs)}<div class="card"><span class="badge danger">Error</span> Failed to load account detail: ${esc(e.message)}</div>`;
+    bindNavBar(baseCrumbs);
+    showBanner(e.message);
+    return;
+  }
+
+  const legalOwnerId =
+    detail.owners?.find((o) => o.role === "legal_owner")?.party_id ??
+    detail.owners?.[0]?.party_id ??
+    null;
+
+  const [pii, acctAudit] = await Promise.all([
+    legalOwnerId
+      ? apiFetch(`/api/customers/${encodeURIComponent(legalOwnerId)}`).catch(() => null)
+      : Promise.resolve(null),
+    apiFetch(`/api/v1/audit-trail?account_id=${encodeURIComponent(id)}&limit=50`).catch(() => ({
+      items: [],
+      unavailable: true,
+    })),
   ]);
 
-  host.innerHTML = `
+  const defaultCcy = movements.items[0]?.currency ?? "GBP";
+  const crumbs = [
+    { label: "Accounts", onClick: () => navigateTo("accounts", null) },
+    { label: detail.identifier ?? shortId(id) },
+  ];
+
+  container.innerHTML = `
+    ${renderNavBar(crumbs)}
     <div class="card">
-      <h3>Account Detail — <span class="mono">${esc(detail.account_id)}</span></h3>
+      <h3>Account Detail — <span class="mono">${esc(detail.identifier ?? detail.account_id)}</span></h3>
       <p>
-        Status: <span class="badge ${detail.status === "open" ? "ok" : "danger"}">${esc(detail.status)}</span>
+        ID: <span class="mono small">${esc(detail.account_id)}</span>
+        &middot; Status: <span class="badge ${detail.status === "open" ? "ok" : detail.status === "frozen" ? "danger" : "warn"}">${esc(detail.status)}</span>
         &middot; Product: <strong>${esc(detail.product_code)}</strong>
         &middot; Operating Instructions: <strong>${esc(detail.operating_instructions)}</strong>
       </p>
@@ -147,31 +361,52 @@ async function loadAccountDetail(id) {
         }
         ${
           can("integrity_verify")
-            ? `<label>Verify Chain Currency <input id="verify-ccy" value="USD" maxlength="3" style="width:70px" /></label>
+            ? `<label>Verify Chain Currency <input id="verify-ccy" value="${esc(defaultCcy)}" maxlength="3" style="width:70px" /></label>
                <button class="btn small" id="btn-verify-chain">Verify Integrity</button>`
             : ""
         }
       </div>
       <div id="integrity-result" class="small muted"></div>
     </div>
+    <div class="card">
+      <h3>Customer PII ${pii ? `— ${esc(pii.first_name)} ${esc(pii.last_name)} (${esc(pii.customer_ref)})` : ""}</h3>
+      ${
+        pii
+          ? `<div class="table-wrap">
+               <table>
+                 <tbody>
+                   <tr><th>Full Name</th><td><strong>${esc(pii.first_name)} ${esc(pii.last_name)}</strong></td><th>Customer Ref</th><td class="mono">${esc(pii.customer_ref)}</td></tr>
+                   <tr><th>Email</th><td>${esc(pii.email)}</td><th>Date of Birth</th><td>${fmtDate(pii.dob)}</td></tr>
+                   <tr><th>Address</th><td>${esc(pii.address)}, ${esc(pii.city)} ${esc(pii.postcode)}</td><th>Locale / Segment</th><td>${esc(pii.locale)} / ${esc(pii.segment)}</td></tr>
+                   <tr><th>Party ID</th><td class="mono small" colspan="3">${esc(pii.customer_id)}</td></tr>
+                 </tbody>
+               </table>
+             </div>`
+          : `<p class="muted small">No PII record found for legal owner <span class="mono">${esc(legalOwnerId ?? "-")}</span>.</p>`
+      }
+    </div>
     <div class="grid-2">
       <div class="card">
-        <h3>Recent Movements (${movements.items.length})</h3>
+        <h3>Recent Movements / Deposits (${movements.items.length})</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Seq</th><th>Amount</th><th>Dir</th><th>Status</th><th>Booking</th></tr></thead>
+            <thead><tr><th>Seq</th><th>Transaction ID</th><th style="text-align:right">Amount</th><th>Currency</th><th>Dir</th><th>Channel</th><th>Status</th><th>Booking</th><th>Action</th></tr></thead>
             <tbody>${
               movements.items
                 .map(
-                  (m) => `<tr>
+                  (m, idx) => `<tr>
                     <td>${esc(m.chain_seq ?? "-")}</td>
-                    <td class="mono">${esc(m.amount)} ${esc(m.currency)}</td>
+                    <td><a href="#movement/${esc(m.id)}" class="mono link small" data-action="inspect-movement" data-idx="${idx}">${esc(m.id)}</a></td>
+                    <td class="mono" style="text-align:right">${fmtAmount(m.amount, m.currency)}</td>
+                    <td class="mono">${esc(m.currency)}</td>
                     <td>${esc(m.direction)}</td>
+                    <td class="small">${esc(m.channel ?? "-")}</td>
                     <td>${esc(m.status)}</td>
-                    <td>${esc(m.booking_date)}</td>
+                    <td>${fmtDate(m.booking_date)}</td>
+                    <td><button class="btn small" data-action="inspect-movement" data-idx="${idx}">Inspect</button></td>
                   </tr>`,
                 )
-                .join("") || '<tr><td colspan="5" class="muted">No movements.</td></tr>'
+                .join("") || '<tr><td colspan="9" class="muted">No movements.</td></tr>'
             }</tbody>
           </table>
         </div>
@@ -181,24 +416,102 @@ async function loadAccountDetail(id) {
         <p class="small muted">Freezes recorded: ${freezes.items.length}</p>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Kind</th><th>Amount</th><th>Status</th><th>Expires</th></tr></thead>
+            <thead><tr><th>Kind</th><th style="text-align:right">Amount</th><th>Currency</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
             <tbody>${
               holds.items
                 .map(
-                  (h) => `<tr>
+                  (h, idx) => `<tr>
                     <td>${esc(h.kind)}</td>
-                    <td class="mono">${esc(h.amount)} ${esc(h.currency)}</td>
-                    <td>${esc(h.status)}</td>
-                    <td>${esc(h.expires_at)}</td>
+                    <td class="mono" style="text-align:right">${fmtAmount(h.amount, h.currency)}</td>
+                    <td class="mono">${esc(h.currency)}</td>
+                    <td><span class="badge ${h.status === "released" ? "ok" : "warn"}">${esc(h.status)}</span></td>
+                    <td>${fmtDateTime(h.expires_at)}</td>
+                    <td><button class="btn small" data-action="inspect-account-hold" data-idx="${idx}">Inspect</button></td>
                   </tr>`,
                 )
-                .join("") || '<tr><td colspan="4" class="muted">No holds.</td></tr>'
+                .join("") || '<tr><td colspan="6" class="muted">No holds.</td></tr>'
             }</tbody>
           </table>
         </div>
       </div>
     </div>
+    <div class="card">
+      <h3>Account Audit Trail (${acctAudit.items.length})</h3>
+      ${
+        acctAudit.unavailable
+          ? `<p class="muted small">Audit trail unavailable for your current role.</p>`
+          : `<div class="table-wrap">
+               <table>
+                 <thead><tr><th>When (UTC)</th><th>Actor</th><th>Action</th><th>Entity</th><th>Reason</th><th>Action</th></tr></thead>
+                 <tbody>${
+                   acctAudit.items
+                     .map(
+                       (e, idx) => `<tr>
+                         <td class="small">${fmtDateTime(e.occurred_at)}</td>
+                         <td>${esc(e.actor)}</td>
+                         <td><span class="badge">${esc(e.action)}</span></td>
+                         <td>${entityLink(e.entity_type, e.entity_id)}</td>
+                         <td>${esc(e.reason ?? "-")}</td>
+                         <td><button class="btn small" data-action="inspect-account-audit" data-idx="${idx}">Inspect</button></td>
+                       </tr>`,
+                     )
+                     .join("") || '<tr><td colspan="6" class="muted">No audit entries for this account.</td></tr>'
+                 }</tbody>
+               </table>
+             </div>`
+      }
+    </div>
   `;
+
+  bindNavBar(crumbs);
+
+  container.querySelectorAll("[data-action='inspect-movement']").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      const m = movements.items[Number(el.dataset.idx)];
+      if (m) {
+        navigateTo("accounts", {
+          type: "movement",
+          id: m.id,
+          data: m,
+          accountId: id,
+          accountLabel: detail.identifier ?? shortId(id),
+        });
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-action='inspect-account-hold']").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const h = holds.items[Number(btn.dataset.idx)];
+      if (h) {
+        navigateTo("accounts", {
+          type: "hold",
+          id: h.id,
+          data: h,
+          parentTab: "accounts",
+          parentLabel: detail.identifier ?? shortId(id),
+          accountId: id,
+        });
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-action='inspect-account-audit']").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const e = acctAudit.items[Number(btn.dataset.idx)];
+      if (e) {
+        navigateTo("accounts", {
+          type: "audit",
+          id: e.id,
+          data: e,
+          parentTab: "accounts",
+          parentLabel: detail.identifier ?? shortId(id),
+          accountId: id,
+        });
+      }
+    });
+  });
 
   $("#btn-freeze")?.addEventListener("click", async () => {
     const reason = prompt("Reason for freezing account:");
@@ -247,6 +560,157 @@ async function loadAccountDetail(id) {
   });
 }
 
+function renderMovementDetailPage(container, view) {
+  const m = view.data;
+  const crumbs = [
+    { label: "Accounts", onClick: () => navigateTo("accounts", null) },
+    {
+      label: view.accountLabel ?? shortId(view.accountId),
+      onClick: () => navigateTo("accounts", { type: "account", id: view.accountId }),
+    },
+    { label: `Movement ${shortId(m.id)}` },
+  ];
+  container.innerHTML = `
+    ${renderNavBar(crumbs)}
+    <div class="card">
+      <h3>Movement / Deposit Detail — <span class="mono">${esc(m.id)}</span></h3>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th>Account</th><td colspan="3">${accountLink(view.accountId, view.accountLabel ?? view.accountId)}</td></tr>
+            <tr><th>Chain Seq</th><td class="mono">${esc(m.chain_seq ?? "-")}</td><th>Direction</th><td>${esc(m.direction)}</td></tr>
+            <tr><th>Amount</th><td class="mono"><strong>${fmtAmount(m.amount, m.currency)}</strong></td><th>Currency</th><td class="mono"><strong>${esc(m.currency)}</strong></td></tr>
+            <tr><th>Status</th><td><span class="badge ${m.status === "cleared" ? "ok" : m.status === "failed" ? "danger" : "warn"}">${esc(m.status)}</span></td><th>Channel</th><td>${esc(m.channel ?? "-")}</td></tr>
+            <tr><th>Reference</th><td>${esc(m.reference ?? "-")}</td><th>Reason</th><td>${esc(m.reason ?? "-")}</td></tr>
+            <tr><th>Value Date</th><td>${fmtDate(m.value_date)}</td><th>Booking Date</th><td>${fmtDate(m.booking_date)}</td></tr>
+            <tr><th>Initiated By</th><td>${esc(m.initiated_by ?? "-")}</td><th>Approved By</th><td>${esc(m.approved_by ?? "-")}</td></tr>
+            <tr><th>Recorded At</th><td class="small" colspan="3">${fmtDateTime(m.recorded_at)}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  bindNavBar(crumbs);
+}
+
+async function renderPaymentDetailPage(container, view) {
+  const paymentId = view.id;
+  const crumbs = [
+    { label: "Payments", onClick: () => navigateTo("payments", null) },
+    { label: `Payment ${shortId(paymentId)}` },
+  ];
+  container.innerHTML = `${renderNavBar(crumbs)}<div class="card muted">Loading payment <span class="mono">${esc(paymentId)}</span>…</div>`;
+  bindNavBar(crumbs);
+
+  let p = view.data ?? null;
+  let statusDetail = {};
+  try {
+    statusDetail = await apiFetch(`/api/v1/payments/${paymentId}`);
+    if (!p) {
+      const list = await apiFetch("/api/v1/payments?limit=200").catch(() => ({ items: [] }));
+      p = list.items.find((row) => row.id === paymentId) ?? { id: paymentId };
+    }
+  } catch (e) {
+    container.innerHTML = `${renderNavBar(crumbs)}<div class="card"><span class="badge danger">Error</span> Failed to load payment: ${esc(e.message)}</div>`;
+    bindNavBar(crumbs);
+    showBanner(e.message);
+    return;
+  }
+
+  container.innerHTML = `
+    ${renderNavBar(crumbs)}
+    <div class="card">
+      <h3>Payment Detail — <span class="mono">${esc(p.id)}</span></h3>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th>Account ID</th><td>${accountLink(p.account_id)}</td><th>Beneficiary ID</th><td class="mono">${esc(p.beneficiary_id ?? "-")}</td></tr>
+            <tr><th>Amount</th><td class="mono"><strong>${fmtAmount(p.amount, p.currency)}</strong></td><th>Currency</th><td class="mono"><strong>${esc(p.currency ?? "-")}</strong></td></tr>
+            <tr><th>Status / State</th><td><span class="badge ${(statusDetail.state ?? p.status) === "completed" ? "ok" : (statusDetail.state ?? p.status) === "failed" ? "danger" : "warn"}">${esc(statusDetail.state ?? p.status ?? "-")}</span></td><th>Instant Requested</th><td>${p.instant_requested == null ? "-" : p.instant_requested ? "Yes" : "No"}</td></tr>
+            <tr><th>Active Hold</th><td>${p.has_active_hold == null ? "-" : p.has_active_hold ? "Yes" : "No"}</td><th>Submitted At</th><td class="small">${fmtDateTime(p.submitted_at)}</td></tr>
+            <tr><th>Expected By</th><td class="small">${fmtDateTime(statusDetail.expected_by ?? p.expected_by)}</td><th>Completed At</th><td class="small">${fmtDateTime(statusDetail.completed_at ?? p.completed_at)}</td></tr>
+            <tr><th>Failed At</th><td class="small">${fmtDateTime(statusDetail.failed_at ?? p.failed_at)}</td><th>Failure Reason</th><td>${esc(statusDetail.failure_reason ?? "-")}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  bindNavBar(crumbs);
+}
+
+function renderHoldDetailPage(container, view) {
+  const h = view.data;
+  const crumbs =
+    view.accountId
+      ? [
+          { label: "Accounts", onClick: () => navigateTo("accounts", null) },
+          {
+            label: view.parentLabel ?? shortId(view.accountId),
+            onClick: () => navigateTo("accounts", { type: "account", id: view.accountId }),
+          },
+          { label: `Hold ${shortId(h.id)}` },
+        ]
+      : [
+          { label: "AML & Fraud", onClick: () => navigateTo("aml", null) },
+          { label: `Hold ${shortId(h.id)}` },
+        ];
+  container.innerHTML = `
+    ${renderNavBar(crumbs)}
+    <div class="card">
+      <h3>Hold Detail — <span class="mono">${esc(h.id ?? "-")}</span></h3>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th>Account ID</th><td>${accountLink(h.account_id)}</td><th>Kind</th><td>${esc(h.kind ?? "-")}</td></tr>
+            <tr><th>Amount</th><td class="mono"><strong>${fmtAmount(h.amount, h.currency)}</strong></td><th>Currency</th><td class="mono"><strong>${esc(h.currency)}</strong></td></tr>
+            <tr><th>Status</th><td><span class="badge ${h.status === "released" ? "ok" : "warn"}">${esc(h.status)}</span></td><th>Expires At</th><td class="small">${fmtDateTime(h.expires_at)}</td></tr>
+            <tr><th>Movement ID</th><td class="mono small">${esc(h.movement_id ?? "-")}</td><th>Payment ID</th><td>${h.payment_id ? paymentLink(h.payment_id) : "-"}</td></tr>
+            <tr><th>Reason</th><td>${esc(h.reason ?? "-")}</td><th>Authorising Party</th><td>${esc(h.authorising_party ?? "-")}</td></tr>
+            <tr><th>Released By</th><td colspan="3">${esc(h.released_by ?? "-")}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  bindNavBar(crumbs);
+}
+
+function renderAuditDetailPage(container, view) {
+  const e = view.data;
+  const crumbs =
+    view.parentTab === "accounts" && view.accountId
+      ? [
+          { label: "Accounts", onClick: () => navigateTo("accounts", null) },
+          {
+            label: view.parentLabel ?? shortId(view.accountId),
+            onClick: () => navigateTo("accounts", { type: "account", id: view.accountId }),
+          },
+          { label: `Audit Event #${e.id ?? "-"}` },
+        ]
+      : [
+          { label: "Audit Trail", onClick: () => navigateTo("audit", null) },
+          { label: `Event #${e.id ?? "-"}` },
+        ];
+  container.innerHTML = `
+    ${renderNavBar(crumbs)}
+    <div class="card">
+      <h3>Audit Event Detail — <span class="mono">#${esc(e.id ?? "-")} (${esc(e.action)})</span></h3>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th>Event ID</th><td class="mono">${esc(e.id ?? "-")}</td><th>Occurred At</th><td class="small">${fmtDateTime(e.occurred_at)}</td></tr>
+            <tr><th>Actor</th><td><strong>${esc(e.actor)}</strong></td><th>Action</th><td><span class="badge">${esc(e.action)}</span></td></tr>
+            <tr><th>Entity Type</th><td>${esc(e.entity_type)}</td><th>Entity ID</th><td>${entityLink(e.entity_type, e.entity_id)}</td></tr>
+            <tr><th>Account ID</th><td>${accountLink(e.account_id)}</td><th>Reason</th><td>${esc(e.reason ?? "-")}</td></tr>
+            <tr><th>Detail Payload</th><td colspan="3"><pre class="mono small" style="margin:0;white-space:pre-wrap;">${esc(JSON.stringify(e.detail ?? {}, null, 2))}</pre></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  bindNavBar(crumbs);
+}
+
 async function renderPayments(container) {
   const [payments, breaks, funding] = await Promise.all([
     apiFetch("/api/v1/payments?limit=50"),
@@ -260,18 +724,19 @@ async function renderPayments(container) {
       <h3>Reconciliation Breaks (${breaks.items.length})</h3>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Payment ID</th><th>Kind</th><th>Amount</th><th>Context</th></tr></thead>
+          <thead><tr><th>Payment ID</th><th>Kind</th><th style="text-align:right">Amount</th><th>Currency</th><th>Context</th></tr></thead>
           <tbody>${
             breaks.items
               .map(
                 (b) => `<tr>
-                  <td class="mono">${esc(b.payment_id)}</td>
+                  <td>${paymentLink(b.payment_id)}</td>
                   <td><span class="badge danger">${esc(b.kind)}</span></td>
-                  <td class="mono">${esc(b.amount)} ${esc(b.currency)}</td>
+                  <td class="mono" style="text-align:right">${fmtAmount(b.amount, b.currency)}</td>
+                  <td class="mono">${esc(b.currency)}</td>
                   <td>${esc(b.context)}</td>
                 </tr>`,
               )
-              .join("") || '<tr><td colspan="4" class="muted">No breaks detected.</td></tr>'
+              .join("") || '<tr><td colspan="5" class="muted">No breaks detected.</td></tr>'
           }</tbody>
         </table>
       </div>
@@ -280,25 +745,29 @@ async function renderPayments(container) {
       <h3>Payments Queue (${payments.items.length})</h3>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Payment ID</th><th>Account</th><th>Amount</th><th>Status</th><th>Held</th><th>Expected By</th><th>Action</th></tr></thead>
+          <thead><tr><th>Payment ID</th><th>Account</th><th style="text-align:right">Amount</th><th>Currency</th><th>Status</th><th>Held</th><th>Expected By</th><th>Action</th></tr></thead>
           <tbody>${
             payments.items
               .map(
-                (p) => `<tr>
-                  <td class="mono">${esc(p.id)}</td>
-                  <td class="mono">${esc(p.account_id)}</td>
-                  <td class="mono">${esc(p.amount)} ${esc(p.currency)}</td>
+                (p, idx) => `<tr>
+                  <td>${paymentLink(p.id)}</td>
+                  <td>${accountLink(p.account_id)}</td>
+                  <td class="mono" style="text-align:right">${fmtAmount(p.amount, p.currency)}</td>
+                  <td class="mono">${esc(p.currency)}</td>
                   <td><span class="badge ${p.status === "completed" ? "ok" : p.status === "failed" ? "danger" : "warn"}">${esc(p.status)}</span></td>
                   <td>${p.has_active_hold ? '<span class="badge warn">Held</span>' : "-"}</td>
-                  <td>${esc(p.expected_by ?? "-")}</td>
-                  <td>${
-                    can("payment_recall")
-                      ? `<button class="btn small" data-action="recall" data-id="${esc(p.id)}">Recall</button>`
-                      : `<span class="muted small">Read-only</span>`
-                  }</td>
+                  <td>${fmtDateTime(p.expected_by)}</td>
+                  <td style="white-space:nowrap;">
+                    <button class="btn small" data-action="inspect-payment" data-idx="${idx}" data-id="${esc(p.id)}">Inspect</button>
+                    ${
+                      can("payment_recall")
+                        ? `<button class="btn small" data-action="recall" data-id="${esc(p.id)}">Recall</button>`
+                        : ""
+                    }
+                  </td>
                 </tr>`,
               )
-              .join("") || '<tr><td colspan="7" class="muted">No payments found.</td></tr>'
+              .join("") || '<tr><td colspan="8" class="muted">No payments found.</td></tr>'
           }</tbody>
         </table>
       </div>
@@ -324,6 +793,13 @@ async function renderPayments(container) {
       </div>
     </div>
   `;
+
+  container.querySelectorAll("[data-action='inspect-payment']").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = payments.items[Number(btn.dataset.idx)];
+      if (p) navigateTo("payments", { type: "payment", id: p.id, data: p });
+    });
+  });
 
   container.querySelectorAll("[data-action='recall']").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -486,18 +962,20 @@ async function renderAml(container) {
         <h3>Fraud Holds Queue (${holds.items.length})</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Kind</th><th>Amount</th><th>Status</th><th>Expires</th></tr></thead>
+            <thead><tr><th>Kind</th><th style="text-align:right">Amount</th><th>Currency</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
             <tbody>${
               holds.items
                 .map(
-                  (h) => `<tr>
+                  (h, idx) => `<tr>
                     <td>${esc(h.kind)}</td>
-                    <td class="mono">${esc(h.amount)} ${esc(h.currency)}</td>
-                    <td>${esc(h.status)}</td>
-                    <td>${esc(h.expires_at)}</td>
+                    <td class="mono" style="text-align:right">${fmtAmount(h.amount, h.currency)}</td>
+                    <td class="mono">${esc(h.currency)}</td>
+                    <td><span class="badge ${h.status === "released" ? "ok" : "warn"}">${esc(h.status)}</span></td>
+                    <td>${fmtDateTime(h.expires_at)}</td>
+                    <td><button class="btn small" data-action="inspect-hold" data-idx="${idx}">Inspect</button></td>
                   </tr>`,
                 )
-                .join("") || '<tr><td colspan="4" class="muted">No holds.</td></tr>'
+                .join("") || '<tr><td colspan="6" class="muted">No holds.</td></tr>'
             }</tbody>
           </table>
         </div>
@@ -528,6 +1006,13 @@ async function renderAml(container) {
       </div>
     </div>
   `;
+
+  container.querySelectorAll("[data-action='inspect-hold']").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const h = holds.items[Number(btn.dataset.idx)];
+      if (h) navigateTo("aml", { type: "hold", id: h.id, data: h });
+    });
+  });
 
   $("#btn-save-fraud-setting")?.addEventListener("click", async () => {
     const key = $("#fraud-setting-key").value;
@@ -625,18 +1110,19 @@ async function renderAudit(container) {
         <h3>Disputes Queue (${disputes.items.length})</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Account</th><th>Amount</th><th>Status</th><th>Reason</th></tr></thead>
+            <thead><tr><th>Account</th><th style="text-align:right">Amount</th><th>Currency</th><th>Status</th><th>Reason</th></tr></thead>
             <tbody>${
               disputes.items
                 .map(
                   (d) => `<tr>
-                    <td class="mono">${esc(d.account_id)}</td>
-                    <td class="mono">${esc(d.amount)} ${esc(d.currency)}</td>
+                    <td>${accountLink(d.account_id)}</td>
+                    <td class="mono" style="text-align:right">${fmtAmount(d.amount, d.currency)}</td>
+                    <td class="mono">${esc(d.currency)}</td>
                     <td>${esc(d.status)}</td>
                     <td>${esc(d.reason)}</td>
                   </tr>`,
                 )
-                .join("") || '<tr><td colspan="4" class="muted">No open disputes.</td></tr>'
+                .join("") || '<tr><td colspan="5" class="muted">No open disputes.</td></tr>'
             }</tbody>
           </table>
         </div>
@@ -645,18 +1131,19 @@ async function renderAudit(container) {
         <h3>Reimbursement Claims (${claims.items.length})</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Market</th><th>Amount</th><th>Status</th><th>Raised By</th></tr></thead>
+            <thead><tr><th>Market</th><th style="text-align:right">Amount</th><th>Currency</th><th>Status</th><th>Raised By</th></tr></thead>
             <tbody>${
               claims.items
                 .map(
                   (c) => `<tr>
                     <td>${esc(c.market)}</td>
-                    <td class="mono">${esc(c.amount_claimed)} ${esc(c.currency)}</td>
+                    <td class="mono" style="text-align:right">${fmtAmount(c.amount_claimed, c.currency)}</td>
+                    <td class="mono">${esc(c.currency)}</td>
                     <td>${esc(c.status)}</td>
                     <td>${esc(c.raised_by)}</td>
                   </tr>`,
                 )
-                .join("") || '<tr><td colspan="4" class="muted">No reimbursement claims.</td></tr>'
+                .join("") || '<tr><td colspan="5" class="muted">No reimbursement claims.</td></tr>'
             }</tbody>
           </table>
         </div>
@@ -666,24 +1153,32 @@ async function renderAudit(container) {
       <h3>Audit Trail (${audit.items.length})</h3>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>When (UTC)</th><th>Actor</th><th>Action</th><th>Entity</th><th>Reason</th></tr></thead>
+          <thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Entity</th><th>Reason</th><th>Action</th></tr></thead>
           <tbody>${
             audit.items
               .map(
-                (e) => `<tr>
-                  <td class="mono">${esc(e.occurred_at)}</td>
+                (e, idx) => `<tr>
+                  <td class="small">${fmtDateTime(e.occurred_at)}</td>
                   <td>${esc(e.actor)}</td>
                   <td>${esc(e.action)}</td>
-                  <td class="mono">${esc(e.entity_type)}:${esc(e.entity_id)}</td>
+                  <td>${entityLink(e.entity_type, e.entity_id)}</td>
                   <td>${esc(e.reason ?? "-")}</td>
+                  <td><button class="btn small" data-action="inspect-audit" data-idx="${idx}">Inspect</button></td>
                 </tr>`,
               )
-              .join("") || '<tr><td colspan="5" class="muted">No audit entries.</td></tr>'
+              .join("") || '<tr><td colspan="6" class="muted">No audit entries.</td></tr>'
           }</tbody>
         </table>
       </div>
     </div>
   `;
+
+  container.querySelectorAll("[data-action='inspect-audit']").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const e = audit.items[Number(btn.dataset.idx)];
+      if (e) navigateTo("audit", { type: "audit", id: e.id, data: e, parentTab: "audit" });
+    });
+  });
 
   container.querySelectorAll("[data-action='approve-change']").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -757,6 +1252,63 @@ async function renderMigration(container) {
   $("#btn-mig-commit")?.addEventListener("click", () => callMig("commit"));
 }
 
+function renderSettingsPage(container) {
+  const s = state.session;
+  const crumbs = [{ label: "Account & Settings" }];
+  const actions = s?.permissions?.actions ?? {};
+  const actionRows = Object.entries(actions)
+    .map(
+      ([k, v]) =>
+        `<tr><td class="mono">${esc(k)}</td><td><span class="badge ${v ? "ok" : ""}">${v ? "Allowed" : "Denied"}</span></td></tr>`,
+    )
+    .join("");
+  container.innerHTML = `
+    ${renderNavBar(crumbs)}
+    <h2>Account &amp; Settings</h2>
+    <div class="card">
+      <h3>Signed-In Operator</h3>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th>Principal</th><td><strong>${esc(s.principal)}</strong></td><th>Role</th><td><span class="badge">${esc(s.role)}</span> ${esc(s.role_label ?? "")}</td></tr>
+            <tr><th>Active Tenant</th><td class="mono">${esc(s.tenant_key)}</td><th>Step-Up MFA</th><td><span class="badge ${s.step_up_active ? "ok" : "warn"}">${s.step_up_active ? "Verified (5 min)" : "Not verified"}</span></td></tr>
+            <tr><th>Allowed Tabs</th><td colspan="3">${esc((s.permissions?.tabs ?? []).join(", "))}</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="form-row" style="margin-top:0.75rem;">
+        <button id="settings-stepup-btn" class="btn primary small">Verify Step-Up MFA</button>
+        <button id="settings-logout-btn" class="btn danger small">Log Out</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Tenant Switch</h3>
+      <div class="form-row">
+        <label>Tenant Key <input id="settings-tenant-input" type="text" value="${esc(s.tenant_key)}" /></label>
+        <button id="settings-tenant-btn" class="btn small">Switch Tenant</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Role Permissions (${esc(s.role)})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Action</th><th>Access</th></tr></thead>
+          <tbody>${actionRows || '<tr><td colspan="2" class="muted">No actions defined.</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  bindNavBar(crumbs);
+  $("#settings-stepup-btn")?.addEventListener("click", () => $("#stepup-btn")?.click());
+  $("#settings-logout-btn")?.addEventListener("click", () => $("#logout-btn")?.click());
+  $("#settings-tenant-btn")?.addEventListener("click", async () => {
+    const val = $("#settings-tenant-input").value.trim();
+    if (!val) return;
+    $("#tenant-switch-input").value = val;
+    $("#tenant-switch-btn")?.click();
+  });
+}
+
 async function renderCurrentTab() {
   clearBanner();
   const container = $("#content");
@@ -765,7 +1317,13 @@ async function renderCurrentTab() {
     b.classList.toggle("active", b.dataset.tab === state.tab);
   });
   try {
-    if (state.tab === "accounts") await renderAccounts(container);
+    if (state.view?.type === "account") await renderAccountDetailPage(container, state.view.id);
+    else if (state.view?.type === "settings") renderSettingsPage(container);
+    else if (state.view?.type === "movement") renderMovementDetailPage(container, state.view);
+    else if (state.view?.type === "payment") await renderPaymentDetailPage(container, state.view);
+    else if (state.view?.type === "hold") renderHoldDetailPage(container, state.view);
+    else if (state.view?.type === "audit") renderAuditDetailPage(container, state.view);
+    else if (state.tab === "accounts") await renderAccounts(container);
     else if (state.tab === "payments") await renderPayments(container);
     else if (state.tab === "aml") await renderAml(container);
     else if (state.tab === "audit") await renderAudit(container);
@@ -779,7 +1337,19 @@ async function boot() {
   const s = await apiFetch("/api/auth/session");
   state.session = s.authenticated ? s : null;
   renderSessionChrome();
-  if (state.session) await renderCurrentTab();
+  if (state.session) {
+    const parsed = parseRouteHash(window.location.hash);
+    if (parsed) {
+      state.tab = parsed.tab;
+      state.view = parsed.view;
+    }
+    window.history.replaceState(
+      { tab: state.tab, view: state.view },
+      "",
+      routeHash(state.tab, state.view),
+    );
+    await renderCurrentTab();
+  }
 }
 
 $("#login-form").addEventListener("submit", async (ev) => {
@@ -805,9 +1375,15 @@ $("#login-form").addEventListener("submit", async (ev) => {
 $("#logout-btn").addEventListener("click", async () => {
   await apiFetch("/api/auth/logout", { method: "POST" });
   state.session = null;
+  state.view = null;
+  state.history = [];
   state.selectedAccountId = null;
   renderSessionChrome();
 });
+
+$("#topbar-logout-btn")?.addEventListener("click", () => $("#logout-btn").click());
+$("#settings-btn")?.addEventListener("click", () => navigateTo(state.tab, { type: "settings", id: "me" }));
+$("#topbar-account-btn")?.addEventListener("click", () => navigateTo(state.tab, { type: "settings", id: "me" }));
 
 $("#stepup-btn").addEventListener("click", async () => {
   const code = prompt("Enter 6-digit MFA code for step-up verification (any value in dev mode):");
@@ -842,8 +1418,7 @@ $("#refresh-btn").addEventListener("click", () => renderCurrentTab());
 
 document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    state.tab = btn.dataset.tab;
-    renderCurrentTab();
+    navigateTo(btn.dataset.tab, null);
   });
 });
 

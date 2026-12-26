@@ -3,10 +3,12 @@
 Zero-dependency Node.js (>=22) Backend-for-Frontend (BFF) and single-page operational console for `corebank-backend`.
 
 ## Modules
-- **Account Management:** Directory & search, account detail (owners, mandates, movements, holds, freezes), freeze/unfreeze (step-up), manual deposit, internal transfer.
-- **Payment Operations:** Payment queue (`overdue_only` / `held_only` filters), reconciliation breaks (`reservation_not_captured`, `reservation_not_released`, `overdue_pending`), funding positions, payment recall (`x-step-up`).
-- **AML & Fraud Controls:** Screening decisions queue (`ours` / `scheme` overridable vs. `funding_partner` non-overridable hard stop), fraud holds queue, freeze register, fraud threshold settings.
-- **Audit & Governance:** Tenant-wide audit trail explorer, signed CSV/JSON export (`X-Content-SHA256`), ledger hash-chain integrity verifier, maker-checker change authority queue (with step-up approve), disputes & reimbursement claims queues.
+- **Account Management:** Directory with clickable Account ID/Identifier links, dedicated Account Detail page (Customer PII via `GET /api/customers/:partyId`, Recent Movements/Deposits with clickable Transaction IDs, Holds & Freezes, Account Audit Trail), freeze/unfreeze (step-up), and ledger integrity verification.
+- **Payment Operations:** Payments queue (separate Amount/Currency columns, clickable Account/Payment links), dedicated Payment Detail page (`GET /api/v1/payments/:id`), reconciliation breaks (`reservation_not_captured`, `reservation_not_released`, `overdue_pending`), funding positions, payment recall (`x-step-up`), batches, and schedules.
+- **AML & Fraud Controls:** Screening decisions queue (`ours` / `scheme` overridable vs. `funding_partner` non-overridable hard stop), fraud holds queue with dedicated Hold Detail page, freeze register, and fraud threshold settings.
+- **Audit & Governance:** Tenant-wide audit trail explorer with clickable entity/account/payment links, dedicated Audit Event Detail page, signed CSV/JSON export (`X-Content-SHA256`), maker-checker change authority queue (with step-up approve), disputes & reimbursement claims queues.
+- **Account & Settings:** Top-bar signed-in operator pill, **Settings** page (principal, role, active tenant switch, step-up MFA, role permissions table), and top-bar **Log Out** button.
+- **Navigation & Display:** Dedicated detail pages with top **← Back** button, breadcrumb path bar, URL-hash deep-linking, browser Back/Forward (`history.pushState` / `popstate`), human-readable dates/times (raw ISO on hover), and separate right-aligned **Amount** + **Currency** columns.
 - **Migration Cut-Over:** `migration_admin` tab for batch dry-run parity gate and step-up commit.
 - **Live Events Hook:** Authenticated `GET /api/events` SSE stream ready to bridge Pulsar `ledger-events`.
 

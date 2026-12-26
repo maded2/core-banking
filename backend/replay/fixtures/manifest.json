@@ -1,0 +1,44 @@
+{
+  "seed": 42,
+  "generated_for_period": {
+    "from": "2026-11-01",
+    "to": "2026-11-30",
+    "days": 30
+  },
+  "sources_modeled": [
+    "mbazouz/synthetic-bank-dataset",
+    "kavyaturlapati/Synthetic-Financial-Data-Generator-Feature-Pipeline",
+    "namebrandon/Sparkov_Data_Generation",
+    "nandoabreu/mass-data-generator"
+  ],
+  "counts": {
+    "customers": 100,
+    "accounts": 100,
+    "merchants": 30,
+    "transactions": 1556,
+    "by_locale": {
+      "UK": 34,
+      "US": 33,
+      "FR": 33
+    },
+    "by_product": {
+      "CURRENT": 60,
+      "SAVINGS": 40
+    },
+    "by_txn_kind": {
+      "payment_completed": 1242,
+      "deposit_hold_release": 15,
+      "internal_transfer": 38,
+      "fx_conversion": 25,
+      "deposit_cleared": 216,
+      "deposit_reversal": 10,
+      "payment_failed": 10
+    }
+  },
+  "sha256": {
+    "customers.csv": "4afa7e46bff1396c9d689ae27ac5ba95d6142c528a9eb58c73574a6fe9f5b9df",
+    "accounts.csv": "ef3d3e89ad5d353ec5eadb5ed24bbdc27628b1732d94c46190e8997e1d750dae",
+    "merchants.csv": "49783da783375275b45cf2d0b90d3f145ade63b3c173f6018f29ca38fdc47afb",
+    "transactions.csv": "820e974a6ca4455f8dddf666ad5e979f4b02617640201f850354d3bcd1c9f80f"
+  }
+}

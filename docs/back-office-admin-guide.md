@@ -44,6 +44,7 @@ Browser SPA  ──(HTTPS + HttpOnly Cookie + X-CSRF-Token)──►  Back Offic
 | `BACKOFFICE_ENV` | `LOCAL` | Set to `PROD`, `STAGING`, or `SANDBOX` (displayed in top bar badge) |
 | `ALLOW_DEV_LOGIN` | `false` | **Must be `false` in production.** Wire `/api/auth/login` & `/api/auth/step-up` to enterprise OIDC/SAML + MFA |
 | `COOKIE_SECURE` | `false` | **Must be `true` in production** (requires HTTPS) |
+| `CUSTOMERS_CSV_PATH` | `backend/replay/fixtures/customers.csv` | Optional path to local customer PII CSV served by authenticated `GET /api/customers/{partyId}` (dev/replay only; wire to CRM/KYC store in production) |
 | `PULSAR_OUTBOX_TOPIC` | *(unset)* | Optional topic name reported on `/api/events` SSE hook |
 
 ### 2.2 Backend Requirements (`corebank-backend`)
@@ -83,6 +84,25 @@ cargo test --manifest-path backend/Cargo.toml \
 # Database role separation & fail-closed RLS checks (11/11)
 make db-security-verify
 ```
+
+### Synthetic 100-Account Replay & Verification Harness
+Generate deterministic fixtures (100 accounts across UK/US/FR locales, 30 MCC-coded merchants, and ~1,556 chronological transactions covering salaries, rent, subscriptions, daily spend, transfers, FX incl. JPY, holds/releases, reversals, and failed payments):
+```bash
+python3 backend/replay/generate_dataset.py --accounts 100 --seed 42 --days 30
+```
+Replay into an **isolated schema** (auto-dropped on exit; pass `--keep-schema` to retain) to verify Functionality, Audit/Integrity, End of Day, Statements, and Performance:
+```bash
+cargo run --manifest-path backend/Cargo.toml --example replay_100
+```
+Or replay persistently into the live `public` schema using the **same `LEDGER_HMAC_SECRET`** as `corebank-backend` so integrity verification in the Back Office UI matches:
+```bash
+DATABASE_URL="postgres://corebank:corebank_dev@localhost:5432/corebank" \
+LEDGER_HMAC_SECRET="corebank-local-dev-ledger-hmac-key-32b!!" \
+cargo run --manifest-path backend/Cargo.toml --example replay_100 -- --target-schema public
+```
+Latest structured metrics are saved to `backend/replay/last_report.json`.
+
+> **Pulsar admin port note:** Before enabling `ENABLE_OUTBOX_RELAY=true` or `ENABLE_COMMAND_BUS=true` locally, verify `cb-pulsar` owns `127.0.0.1:8080` (`lsof -iTCP:8080 -sTCP:LISTEN -P -n`). If another local process shadows loopback port `8080`, keep both flags `false` or free the port first.
 
 ---
 

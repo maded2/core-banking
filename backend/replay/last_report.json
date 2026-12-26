@@ -1,0 +1,143 @@
+{
+  "1_functionality": {
+    "accounts_opened": 100,
+    "closure_refused_with_balance": true,
+    "failures_by_kind": {
+      "fx_conversion": 2,
+      "payment_completed": 5
+    },
+    "idempotency_deposit_ok": true,
+    "idempotency_mismatch_refused": true,
+    "idempotency_transfer_ok": true,
+    "missing_fx_refused": true,
+    "total_failures": 7,
+    "transactions_attempted": 1556,
+    "transactions_by_kind": {
+      "deposit_cleared": 216,
+      "deposit_hold_release": 15,
+      "deposit_reversal": 10,
+      "fx_conversion": 25,
+      "internal_transfer": 38,
+      "payment_completed": 1242,
+      "payment_failed": 10
+    }
+  },
+  "2_audit": {
+    "accounts_with_audit_trail": 100,
+    "append_only_triggers": {
+      "audit_log_delete_blocked": true,
+      "movements_delete_blocked": true,
+      "movements_truncate_blocked": true,
+      "movements_update_blocked": true
+    },
+    "hmac_tamper_violations_post_eod": 0,
+    "hmac_tamper_violations_pre_eod": 0,
+    "outbox_divergence": {
+      "missing_events": 0,
+      "orphan_events": 0
+    },
+    "total_audit_entries": 1915
+  },
+  "3_end_of_day": {
+    "accrual_idempotent_rerun": true,
+    "accrual_rows_created": 1200,
+    "capitalised_accounts": 40,
+    "dormancy_candidates_in_dataset": 2,
+    "periodic_worker": {
+      "dormancy_made_dormant": 0,
+      "dormancy_noticed": 2,
+      "fee_sweep_charged": 70,
+      "fee_sweep_skipped": 0,
+      "reconciliation_breaks": 0,
+      "schedules_due": 0
+    },
+    "savings_accounts": 40,
+    "total_interest_posted_nominal": "3677.52"
+  },
+  "4_statements": {
+    "consolidated_fx_currencies": 2,
+    "json_export_ok": true,
+    "mid_month_temporal_ok": true,
+    "mismatches": 0,
+    "reconciled_exact": 100,
+    "statements_generated": 100,
+    "total_statement_lines": 427
+  },
+  "5_performance": {
+    "account_opening": {
+      "latency": {
+        "count": 100,
+        "max_ms": 11.83,
+        "min_ms": 3.03,
+        "ops_per_sec": 283.19,
+        "p50_ms": 3.29,
+        "p95_ms": 4.61,
+        "p99_ms": 5.05,
+        "total_ms": 353.12
+      },
+      "wall_ms": 458.51
+    },
+    "audit_and_hmac_scan": {
+      "audit_wall_ms": 904.99,
+      "hmac_scan_ms": 654.77
+    },
+    "concurrent_deposit_burst": {
+      "concurrency": 50,
+      "latency": {
+        "count": 50,
+        "max_ms": 113.76,
+        "min_ms": 99.16,
+        "ops_per_sec": 9.51,
+        "p50_ms": 105.33,
+        "p95_ms": 110.16,
+        "p99_ms": 113.76,
+        "total_ms": 5260.23
+      },
+      "succeeded": 50,
+      "throughput_ops_sec": 437.83,
+      "wall_ms": 114.2
+    },
+    "eod_accrual_and_capitalisation": {
+      "accrual_latency": {
+        "count": 1200,
+        "max_ms": 4.11,
+        "min_ms": 1.45,
+        "ops_per_sec": 616.98,
+        "p50_ms": 1.6,
+        "p95_ms": 1.79,
+        "p99_ms": 2.05,
+        "total_ms": 1944.95
+      },
+      "accrual_wall_ms": 1945.76,
+      "capitalisation_wall_ms": 106.61
+    },
+    "statement_generation": {
+      "latency": {
+        "count": 100,
+        "max_ms": 5.82,
+        "min_ms": 2.68,
+        "ops_per_sec": 302.73,
+        "p50_ms": 3.22,
+        "p95_ms": 3.84,
+        "p99_ms": 5.17,
+        "total_ms": 330.33
+      },
+      "wall_ms": 330.55
+    },
+    "transaction_replay": {
+      "latency": {
+        "count": 1556,
+        "max_ms": 54.31,
+        "min_ms": 1.27,
+        "ops_per_sec": 104.35,
+        "p50_ms": 10.19,
+        "p95_ms": 11.32,
+        "p99_ms": 13.13,
+        "total_ms": 14911.43
+      },
+      "wall_ms": 14914.17
+    }
+  },
+  "fixtures_dir": "backend/replay/fixtures",
+  "schema": "public"
+}

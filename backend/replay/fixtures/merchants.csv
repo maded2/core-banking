@@ -1,0 +1,31 @@
+merchant_id,name,mcc,category,locale
+M001,Whole Foods Market,5411,groceries,US
+M002,Tesco Extra,5411,groceries,UK
+M003,Carrefour Market,5411,groceries,FR
+M004,Sainsbury's Local,5411,groceries,UK
+M005,Trader Joe's,5411,groceries,US
+M006,Monoprix,5411,groceries,FR
+M007,Pret A Manger,5812,dining,UK
+M008,Chipotle Mexican Grill,5812,dining,US
+M009,Paul Boulangerie,5812,dining,FR
+M010,Starbucks Coffee,5814,dining,US
+M011,Dishoom,5812,dining,UK
+M012,Bistrot Paul Bert,5812,dining,FR
+M013,EDF Energy,4900,utilities,FR
+M014,British Gas,4900,utilities,UK
+M015,ConEdison,4900,utilities,US
+M016,Thames Water,4900,utilities,UK
+M017,StreamFlix Media,5815,subscription,US
+M018,CloudTune Music,5815,subscription,UK
+M019,Orange Telecom,4899,subscription,FR
+M020,PureGym,7997,subscription,UK
+M021,CloudBox SaaS,5734,subscription,US
+M022,Transport for London,4111,transit,UK
+M023,SNCF Connect,4111,transit,FR
+M024,MTA Subway,4111,transit,US
+M025,John Lewis,5311,retail,UK
+M026,Target,5311,retail,US
+M027,Fnac,5311,retail,FR
+M028,Eurostar,4511,travel,UK
+M029,CVS Pharmacy,5912,health,US
+M030,Oakwood Residential Lettings,6513,rent,UK

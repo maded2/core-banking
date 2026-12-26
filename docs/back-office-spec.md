@@ -285,3 +285,14 @@ All read/queue, AML override, governance, audit export, integrity verification, 
    - Ledger Hash-Chain Integrity Verifier UI & signed Audit Export manifests.
    - Disputes/Reimbursement queues & Migration Cut-Over Console.
    - Real-time command completion / alert updates via Pulsar → BFF SSE bridge.
+
+---
+
+## 8. Implemented UX & Local Verification Addendum
+
+- **Dedicated Detail Pages & Browser History:** All entity detail views (`Account`, `Movement / Deposit`, `Payment`, `Hold`, `Audit Event`, and `Account & Settings`) render as standalone SPA pages with a top **← Back** button, clickable breadcrumb path bar, URL-hash deep-linking (`#<tab>/<type>/<id>`), and full browser Back/Forward support (`history.pushState` / `popstate`).
+- **Cross-Linking:** Account IDs, Identifiers, Transaction/Movement IDs, Payment IDs, and Audit `entity_type:entity_id` references are clickable hyperlinks across all queues and detail pages.
+- **Formatting Standards:** Dates and times render via `Intl.DateTimeFormat("en-GB")` with raw ISO strings preserved on hover (`title`). Monetary amounts render right-aligned (`2` dp, `0` dp for `JPY`) with **Currency** in a dedicated column.
+- **Account Detail Enrichment:** Includes an authenticated BFF Customer PII lookup (`GET /api/customers/{partyId}`, backed by `backend/replay/fixtures/customers.csv` in dev/replay environments or `CUSTOMERS_CSV_PATH` override) and an account-scoped **Account Audit Trail** (`GET /v1/audit-trail?account_id=<id>`).
+- **Operator Controls:** Top bar exposes the signed-in account (`<principal> (<role>)`), **Settings** page (operator summary, tenant switch, step-up MFA, role permissions table), and **Log Out**.
+- **Synthetic Replay Harness:** `backend/replay/generate_dataset.py` produces deterministic 100-account CSV fixtures (`customers.csv`, `accounts.csv`, `merchants.csv`, `transactions.csv`, `manifest.json`), and `backend/examples/replay_100.rs` replays and verifies Functionality, Audit/Integrity, End of Day, Statements, and Performance against real PostgreSQL (`--target-schema public` supported for live inspection).

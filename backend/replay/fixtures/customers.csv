@@ -1,0 +1,101 @@
+customer_id,customer_ref,locale,first_name,last_name,email,dob,address,city,postcode,segment,salary_amount,rent_amount,payday_1,payday_2
+7995f5e7-462d-5f75-854f-6254fe286be6,CUST-0001,UK,Isla,Smith,isla.smith.1@example.test,1970-12-04,63 High Street,Bristol,BS1 4DJ,mass_affluent,6325.59,1058.67,2026-11-14,2026-11-28
+0238e100-04c7-5eef-9fc4-da28367e3e6e,CUST-0002,US,Abigail,Williams,abigail.williams.2@example.test,1976-09-20,24 Oak Ave,New York,10001,retail,4393.03,2434.78,2026-11-14,2026-11-28
+a0b48c39-f3af-55d3-b5ea-098051509dc0,CUST-0003,FR,Manon,Durand,manon.durand.3@example.test,1962-03-23,151 Boulevard Voltaire,Lille,59000,retail,3311.49,986.85,2026-11-14,2026-11-28
+f16ba988-c395-5e0e-96e8-bca6b7bce8bc,CUST-0004,UK,Oscar,Brown,oscar.brown.4@example.test,1984-06-20,98 Baker Street,London,SW1A 1AA,retail,2591.18,1524.28,2026-11-14,2026-11-28
+ee0b23b8-483a-5b28-a8ec-209cee46058f,CUST-0005,US,Emma,Lewis,emma.lewis.5@example.test,2002-10-28,142 Market St,New York,10001,retail,4353.73,1332.15,2026-11-14,2026-11-28
+131dac10-bd60-510c-a3c7-906a90c978da,CUST-0006,FR,Alice,Moreau,alice.moreau.6@example.test,1968-07-09,219 Avenue Victor Hugo,Paris,75001,retail,5536.44,928.92,2026-11-14,2026-11-28
+58be57d8-73f8-516d-92c4-7a16e4ebb194,CUST-0007,UK,Willow,Thomas,willow.thomas.7@example.test,2000-11-06,180 Baker Street,Bristol,BS1 4DJ,mass_affluent,3477.17,1527.83,2026-11-14,2026-11-28
+da5440db-bf87-5216-98ba-8044d1eb90a6,CUST-0008,US,Logan,Anderson,logan.anderson.8@example.test,1976-01-26,216 Main St,Austin,78701,retail,4806.45,1600.87,2026-11-14,2026-11-28
+57b28d40-1b79-543f-b401-9584d5fb7791,CUST-0009,FR,Lucas,Petit,lucas.petit.9@example.test,1971-05-05,102 Rue Pasteur,Lille,59000,retail,4445.47,1039.02,2026-11-14,2026-11-28
+46a77a14-b295-55ff-93a3-ceee7e31064b,CUST-0010,UK,Grace,Hughes,grace.hughes.10@example.test,1994-08-03,57 High Street,Bristol,BS1 4DJ,mass_affluent,6188.85,1141.05,2026-11-14,2026-11-28
+b2961558-fc53-5fd2-956e-527c7eadbc2b,CUST-0011,US,Sophia,Young,sophia.young.11@example.test,1986-10-15,17 Pine Rd,Boston,02108,mass_affluent,9026.47,2835.48,2026-11-14,2026-11-28
+6a3761f6-2033-5cad-a26b-314ee86008df,CUST-0012,FR,Gabriel,Thomas,gabriel.thomas.12@example.test,1983-02-10,193 Boulevard Voltaire,Toulouse,31000,retail,4014.89,1799.20,2026-11-14,2026-11-28
+99331752-47ea-514f-8801-5a78d3c68fe4,CUST-0013,UK,Leo,Evans,leo.evans.13@example.test,2002-09-20,28 King's Road,Leeds,LS1 1UR,retail,4045.22,1151.94,2026-11-14,2026-11-28
+55e91188-5940-5da5-adab-e33979b87a0f,CUST-0014,US,Liam,Perez,liam.perez.14@example.test,1985-05-08,5 Main St,Seattle,98101,retail,8468.06,2999.20,2026-11-14,2026-11-28
+9d4322db-2110-586b-b491-c691194b901a,CUST-0015,FR,Léo,Bertrand,leo.bertrand.15@example.test,1970-03-22,195 Allée Jean Jaurès,Paris,75001,mass_affluent,4399.21,1041.56,2026-11-14,2026-11-28
+6c8b0abb-4fb1-5b42-8112-b84d3f3af070,CUST-0016,UK,Grace,Thomas,grace.thomas.16@example.test,1981-07-22,194 High Street,Leeds,LS1 1UR,mass_affluent,4327.64,1596.97,2026-11-14,2026-11-28
+72774d02-fcfc-57c8-9f14-aa5a32d4208a,CUST-0017,US,Emma,Anderson,emma.anderson.17@example.test,1963-10-18,17 Market St,Chicago,60601,retail,4521.30,1334.89,2026-11-14,2026-11-28
+0cf5bf75-b3ab-5132-a8ea-00724b8a8740,CUST-0018,FR,Jade,Durand,jade.durand.18@example.test,1966-09-08,9 Boulevard Voltaire,Paris,75001,retail,4141.66,1343.16,2026-11-14,2026-11-28
+78db4113-239a-55ef-ab16-fbdaf73fef1a,CUST-0019,UK,Poppy,Roberts,poppy.roberts.19@example.test,1974-02-04,207 Victoria Avenue,Edinburgh,EH1 1YZ,mass_affluent,3958.91,1463.88,2026-11-14,2026-11-28
+ff05645f-577b-5689-bf72-1d10d698c4c1,CUST-0020,US,Olivia,Davis,olivia.davis.20@example.test,1968-04-07,104 Market St,New York,10001,retail,5891.68,2001.58,2026-11-14,2026-11-28
+d79a73de-04c9-5826-8cb2-ebe543cf3555,CUST-0021,FR,Maël,David,mael.david.21@example.test,1997-02-02,20 Rue Pasteur,Lyon,69001,mass_affluent,4362.35,766.23,2026-11-14,2026-11-28
+e0143e3e-15ff-5b79-8725-9750c6a15f10,CUST-0022,UK,George,Roberts,george.roberts.22@example.test,1992-04-28,105 Victoria Avenue,Manchester,M1 1AE,retail,2658.00,1423.72,2026-11-14,2026-11-28
+91fc059d-2b20-5d89-9a01-f9d0b8df71e1,CUST-0023,US,Benjamin,Jackson,benjamin.jackson.23@example.test,1997-11-23,74 Pine Rd,Seattle,98101,mass_affluent,4339.39,1613.63,2026-11-14,2026-11-28
+1966c272-b780-5021-8719-9d7c61a65b67,CUST-0024,FR,Jade,Bernard,jade.bernard.24@example.test,1999-08-17,15 Rue de Rivoli,Bordeaux,33000,mass_affluent,4324.50,812.57,2026-11-14,2026-11-28
+fa48fbb7-8576-5ecf-8ea9-8ba021a68d7e,CUST-0025,UK,George,Evans,george.evans.25@example.test,1977-07-04,153 Baker Street,London,SW1A 1AA,mass_affluent,4906.57,1673.65,2026-11-14,2026-11-28
+ed788d26-a34b-5d71-9b7d-d5347f9f52f3,CUST-0026,US,Olivia,Miller,olivia.miller.26@example.test,1998-09-11,169 Elm Blvd,Seattle,98101,mass_affluent,4425.56,2560.76,2026-11-14,2026-11-28
+02ec4f53-4f23-5737-aa73-bbc9b19fd168,CUST-0027,FR,Alice,Leroy,alice.leroy.27@example.test,1991-06-25,34 Boulevard Voltaire,Lille,59000,mass_affluent,2237.26,1433.28,2026-11-14,2026-11-28
+958fc91c-60eb-50aa-87bf-86aa43f2fc3e,CUST-0028,UK,Isla,Taylor,isla.taylor.28@example.test,1978-03-12,55 Park Lane,Leeds,LS1 1UR,mass_affluent,6268.79,1411.91,2026-11-14,2026-11-28
+52c92e2d-483a-570e-b858-6049d874fcec,CUST-0029,US,Sophia,King,sophia.king.29@example.test,2001-11-17,181 Market St,Boston,02108,retail,8102.62,1768.82,2026-11-14,2026-11-28
+57610a20-9d9a-50fe-b541-cd0bbbd7009d,CUST-0030,FR,Louise,Robert,louise.robert.30@example.test,1997-03-09,30 Rue de Rivoli,Bordeaux,33000,retail,3042.52,1127.17,2026-11-14,2026-11-28
+7fde82ba-8550-5477-9f80-3039e479044a,CUST-0031,UK,Leo,Hall,leo.hall.31@example.test,1967-11-14,217 Baker Street,Bristol,BS1 4DJ,mass_affluent,2593.98,1366.95,2026-11-14,2026-11-28
+f9d716eb-69ab-5dad-87c6-07c6ab73b7f3,CUST-0032,US,Lucas,Jackson,lucas.jackson.32@example.test,1997-12-14,190 Pine Rd,Chicago,60601,mass_affluent,3871.24,2995.60,2026-11-14,2026-11-28
+fad27fe8-7f6a-59f0-8eb9-4fc5f5f0c269,CUST-0033,FR,Raphaël,Bernard,raphael.bernard.33@example.test,1971-07-05,150 Allée Jean Jaurès,Bordeaux,33000,retail,3658.61,1776.40,2026-11-14,2026-11-28
+3524e321-9213-50dd-b0ea-b6a1b055d33b,CUST-0034,UK,Amelia,White,amelia.white.34@example.test,1968-06-25,175 High Street,Manchester,M1 1AE,mass_affluent,6248.74,2167.30,2026-11-14,2026-11-28
+4976986d-f404-5399-a5c6-e715d029c7b9,CUST-0035,US,Lucas,Anderson,lucas.anderson.35@example.test,1988-01-06,205 Oak Ave,Chicago,60601,mass_affluent,5193.11,2968.55,2026-11-14,2026-11-28
+2855a9d0-88fe-5988-b692-80bfa1e74937,CUST-0036,FR,Alice,Leroy,alice.leroy.36@example.test,1986-01-28,202 Rue de Rivoli,Lyon,69001,retail,2998.29,1760.30,2026-11-14,2026-11-28
+e7c01fd9-541a-52c4-94c9-86230f829e79,CUST-0037,UK,Willow,Wright,willow.wright.37@example.test,1974-07-11,58 Baker Street,Manchester,M1 1AE,retail,2705.45,1916.66,2026-11-14,2026-11-28
+105a5811-1574-5254-8b79-7f3c7cd6c463,CUST-0038,US,Evelyn,Lewis,evelyn.lewis.38@example.test,1969-05-06,85 Main St,Boston,02108,mass_affluent,9101.30,1272.69,2026-11-14,2026-11-28
+33c284a8-757b-52bd-9af6-275126789888,CUST-0039,FR,Manon,Laurent,manon.laurent.39@example.test,1994-02-13,112 Allée Jean Jaurès,Bordeaux,33000,mass_affluent,2960.32,798.83,2026-11-14,2026-11-28
+6b9ad275-3771-52de-8f3f-a017cca2d0d0,CUST-0040,UK,Grace,Smith,grace.smith.40@example.test,1974-06-14,207 Park Lane,Leeds,LS1 1UR,retail,5322.65,1362.75,2026-11-14,2026-11-28
+7b5d0a5d-31d1-557a-bd7c-a6b9c54e02cc,CUST-0041,US,James,Davis,james.davis.41@example.test,1988-06-13,130 Market St,Austin,78701,mass_affluent,6526.47,1564.50,2026-11-14,2026-11-28
+b3d87ad7-1a62-5a96-ae65-a022539d531a,CUST-0042,FR,Adam,Richard,adam.richard.42@example.test,1987-09-27,146 Boulevard Voltaire,Toulouse,31000,retail,3347.65,1222.88,2026-11-14,2026-11-28
+5297c693-4f13-51ab-849b-78c6d28db160,CUST-0043,UK,Oscar,Green,oscar.green.43@example.test,1994-08-26,114 High Street,Edinburgh,EH1 1YZ,mass_affluent,5902.51,1162.11,2026-11-14,2026-11-28
+21760788-c715-5a8b-8be3-31f2b88ba040,CUST-0044,US,Ethan,Lee,ethan.lee.44@example.test,1983-02-27,170 Elm Blvd,Boston,02108,mass_affluent,4609.21,1789.80,2026-11-14,2026-11-28
+c50db955-4eea-5c94-81f3-e77d3e4322a3,CUST-0045,FR,Louis,Robert,louis.robert.45@example.test,1992-10-28,12 Avenue Victor Hugo,Paris,75001,mass_affluent,4021.66,1724.75,2026-11-14,2026-11-28
+73cb6cb5-76e6-539a-ad51-2f82d455ccdf,CUST-0046,UK,Noah,Hughes,noah.hughes.46@example.test,1971-11-23,103 High Street,Edinburgh,EH1 1YZ,retail,5704.24,1912.56,2026-11-14,2026-11-28
+65ad8fca-08e9-5dda-9eef-895adf419e94,CUST-0047,US,Emma,Young,emma.young.47@example.test,1991-01-18,46 Elm Blvd,Chicago,60601,retail,8290.02,2067.28,2026-11-14,2026-11-28
+cede68e1-54ea-5715-aa0e-fadb99d50526,CUST-0048,FR,Hugo,Simon,hugo.simon.48@example.test,1989-09-15,157 Allée Jean Jaurès,Lille,59000,mass_affluent,5174.62,1272.14,2026-11-14,2026-11-28
+a09072a1-7d37-5c26-906a-f44d283f6763,CUST-0049,UK,Leo,Roberts,leo.roberts.49@example.test,1993-11-08,197 Park Lane,Bristol,BS1 4DJ,retail,2740.93,1307.16,2026-11-14,2026-11-28
+11488609-53b6-5b91-8174-5bf62504d15b,CUST-0050,US,Logan,Perez,logan.perez.50@example.test,1970-03-08,139 Main St,Austin,78701,retail,4116.83,1606.51,2026-11-14,2026-11-28
+75b6b117-af47-58ea-a6f6-c11ae74eb96e,CUST-0051,FR,Manon,Michel,manon.michel.51@example.test,1988-01-07,139 Rue Pasteur,Bordeaux,33000,mass_affluent,3757.91,1596.78,2026-11-14,2026-11-28
+1604174b-6b32-5d84-bd0c-4cf5a17666b8,CUST-0052,UK,Oliver,Hughes,oliver.hughes.52@example.test,1981-07-28,2 King's Road,Edinburgh,EH1 1YZ,mass_affluent,6077.21,1622.78,2026-11-14,2026-11-28
+abfe0743-fe6c-5404-9431-9c2b263a721b,CUST-0053,US,Charlotte,Scott,charlotte.scott.53@example.test,1993-01-13,70 Pine Rd,Chicago,60601,retail,7274.85,1968.20,2026-11-14,2026-11-28
+69010f9a-a39a-5993-9e76-043709170efd,CUST-0054,FR,Emma,David,emma.david.54@example.test,1963-07-19,160 Allée Jean Jaurès,Lyon,69001,mass_affluent,2308.41,1457.02,2026-11-14,2026-11-28
+5a2adf38-759b-5fc0-a875-b96d0eb89faa,CUST-0055,UK,Arthur,Green,arthur.green.55@example.test,1986-06-07,13 King's Road,Manchester,M1 1AE,retail,3885.00,2049.55,2026-11-14,2026-11-28
+20f552bb-f185-5da8-8ffe-45b924980e26,CUST-0056,US,Logan,Young,logan.young.56@example.test,1992-01-24,214 Main St,Austin,78701,mass_affluent,9199.45,1864.92,2026-11-14,2026-11-28
+f0ddacd1-c5ce-5737-8d9c-6791c12d4c86,CUST-0057,FR,Léo,Bernard,leo.bernard.57@example.test,1963-10-05,64 Avenue Victor Hugo,Paris,75001,retail,4094.24,875.83,2026-11-14,2026-11-28
+2bfe4405-2447-5bb2-9db2-62abb5609cee,CUST-0058,UK,Noah,Green,noah.green.58@example.test,1972-10-20,197 King's Road,Bristol,BS1 4DJ,mass_affluent,5560.77,1922.24,2026-11-14,2026-11-28
+00162e5f-51c4-5238-8651-36879ce77973,CUST-0059,US,Sophia,Lee,sophia.lee.59@example.test,1981-10-22,149 Main St,New York,10001,mass_affluent,5451.84,2988.79,2026-11-14,2026-11-28
+6da279b3-0a15-5025-80b1-44dae695eac3,CUST-0060,FR,Louis,Dubois,louis.dubois.60@example.test,1968-12-25,177 Avenue Victor Hugo,Toulouse,31000,retail,4937.04,1636.08,2026-11-14,2026-11-28
+d9a4a6ee-d350-571d-b8b9-3e7938d7f60b,CUST-0061,UK,Amelia,White,amelia.white.61@example.test,1966-09-21,110 King's Road,Leeds,LS1 1UR,premier,6138.13,1977.91,2026-11-14,2026-11-28
+40705c6d-b8c4-5e32-9fbc-30569410c2af,CUST-0062,US,Emma,Young,emma.young.62@example.test,1971-07-06,163 Pine Rd,Austin,78701,premier,8992.84,1713.16,2026-11-14,2026-11-28
+3211ce46-1003-5ca1-bcae-75b3e930281f,CUST-0063,FR,Camille,David,camille.david.63@example.test,1979-06-28,212 Allée Jean Jaurès,Lille,59000,premier,5938.49,1056.82,2026-11-14,2026-11-28
+7272a0e4-1908-5a8b-a12b-56990557cc31,CUST-0064,UK,Alfie,Roberts,alfie.roberts.64@example.test,1986-06-01,146 Park Lane,Edinburgh,EH1 1YZ,premier,3830.06,1559.44,2026-11-14,2026-11-28
+13ea147b-8faa-5e22-be19-5dc345111ec2,CUST-0065,US,Evelyn,Jackson,evelyn.jackson.65@example.test,1979-09-01,72 Elm Blvd,Austin,78701,premier,4346.34,1658.58,2026-11-14,2026-11-28
+aa5ff11b-7404-54af-9ad2-78a4ebf8b1ae,CUST-0066,FR,Manon,Bertrand,manon.bertrand.66@example.test,1992-11-23,195 Avenue Victor Hugo,Toulouse,31000,premier,5371.73,852.36,2026-11-14,2026-11-28
+121c9cf8-f003-57bf-8fe3-79b7b3410f36,CUST-0067,UK,Freya,Hughes,freya.hughes.67@example.test,1985-08-18,79 Park Lane,Manchester,M1 1AE,premier,4272.22,1882.42,2026-11-14,2026-11-28
+6a99bfe3-1559-529b-81f8-9a0cf920ebc2,CUST-0068,US,James,Clark,james.clark.68@example.test,1978-04-04,70 Market St,Seattle,98101,premier,5093.29,2611.47,2026-11-14,2026-11-28
+addd17c0-2644-5b62-8fff-0a376bd49438,CUST-0069,FR,Emma,Petit,emma.petit.69@example.test,1979-12-19,190 Rue Pasteur,Lyon,69001,premier,4298.55,1061.30,2026-11-14,2026-11-28
+b907b3f2-b6dc-5ffd-9e35-28c7ebb9e1b6,CUST-0070,UK,Isla,Thomas,isla.thomas.70@example.test,1973-05-01,59 King's Road,Bristol,BS1 4DJ,premier,2956.97,1006.89,2026-11-14,2026-11-28
+58d8c51f-e652-58e2-bb15-7e9460d20e45,CUST-0071,US,Olivia,Lee,olivia.lee.71@example.test,1968-01-19,164 Pine Rd,Chicago,60601,premier,6072.29,1847.34,2026-11-14,2026-11-28
+ce5cac03-3000-59a4-b5d2-735b3f32e0dd,CUST-0072,FR,Jade,Leroy,jade.leroy.72@example.test,1987-08-03,30 Rue de Rivoli,Lille,59000,premier,4945.80,916.90,2026-11-14,2026-11-28
+d70867bd-f843-5bba-84ac-e5d7a08add49,CUST-0073,UK,Mia,Taylor,mia.taylor.73@example.test,1988-10-20,31 Park Lane,Manchester,M1 1AE,premier,3393.02,1603.22,2026-11-14,2026-11-28
+8d5f96da-4407-5d18-be24-ef5db85a3a39,CUST-0074,US,Jack,King,jack.king.74@example.test,1981-10-20,151 Pine Rd,Austin,78701,mass_affluent,8960.65,1388.54,2026-11-14,2026-11-28
+45387dcf-e688-5e3c-8d27-b75ba81ee634,CUST-0075,FR,Louis,Petit,louis.petit.75@example.test,1972-04-06,170 Rue de Rivoli,Bordeaux,33000,premier,2826.13,1199.37,2026-11-14,2026-11-28
+16be53c2-a125-54a7-991a-014e8a17b516,CUST-0076,UK,Poppy,Wright,poppy.wright.76@example.test,1980-12-28,60 King's Road,London,SW1A 1AA,premier,5424.49,2104.89,2026-11-14,2026-11-28
+47415b34-b396-5c63-be5c-5c95daf389f0,CUST-0077,US,Mason,Young,mason.young.77@example.test,1971-05-27,140 Oak Ave,New York,10001,mass_affluent,3557.83,2705.99,2026-11-14,2026-11-28
+90875ffe-2784-5cd5-bcca-f9b092eccaca,CUST-0078,FR,Chloé,David,chloe.david.78@example.test,1987-05-17,120 Boulevard Voltaire,Paris,75001,premier,3951.04,1407.84,2026-11-14,2026-11-28
+22f56f97-0f90-5170-8f04-35778a18f282,CUST-0079,UK,Grace,Thompson,grace.thompson.79@example.test,1967-04-22,65 Baker Street,Leeds,LS1 1UR,premier,4930.88,2138.48,2026-11-14,2026-11-28
+0c15f7c9-f0fd-502d-8533-2ce12baba719,CUST-0080,US,Logan,Williams,logan.williams.80@example.test,1990-05-06,121 Elm Blvd,Chicago,60601,premier,5815.31,2747.07,2026-11-14,2026-11-28
+9ea9dfd3-8048-57f2-8bf7-e951d230a0f5,CUST-0081,FR,Léo,Bertrand,leo.bertrand.81@example.test,1982-11-04,105 Boulevard Voltaire,Bordeaux,33000,premier,3519.21,1513.04,2026-11-14,2026-11-28
+97cba5b3-0ff7-5c03-a827-ca58398d1d70,CUST-0082,UK,Mia,Hughes,mia.hughes.82@example.test,1967-06-09,10 Victoria Avenue,Leeds,LS1 1UR,premier,6668.81,1455.22,2026-11-14,2026-11-28
+3b7d6bdd-4ee1-50f9-8a10-a5b180e37221,CUST-0083,US,Liam,King,liam.king.83@example.test,1995-06-20,14 Oak Ave,Seattle,98101,premier,6952.45,2643.98,2026-11-14,2026-11-28
+18b2173e-ca8b-5b9e-99dd-97378400dc94,CUST-0084,FR,Louis,Leroy,louis.leroy.84@example.test,1990-12-16,34 Boulevard Voltaire,Toulouse,31000,mass_affluent,6092.59,1419.76,2026-11-14,2026-11-28
+d99390be-5282-581e-a739-86e9f64dd2ff,CUST-0085,UK,Freya,Evans,freya.evans.85@example.test,1997-07-03,142 Baker Street,Bristol,BS1 4DJ,premier,6102.18,1091.83,2026-11-14,2026-11-28
+201bc6f8-1e34-5001-8677-106eae5a9385,CUST-0086,US,Emma,Garcia,emma.garcia.86@example.test,1994-12-09,184 Market St,Seattle,98101,premier,6095.00,2097.22,2026-11-14,2026-11-28
+28640979-c551-5610-9e9b-c577340922e4,CUST-0087,FR,Hugo,Robert,hugo.robert.87@example.test,1994-12-05,49 Allée Jean Jaurès,Lille,59000,premier,3304.99,1619.01,2026-11-14,2026-11-28
+f1eeadf4-5ef0-5782-a5fa-be3dfe64beb9,CUST-0088,UK,Grace,Thompson,grace.thompson.88@example.test,1980-12-10,69 Baker Street,Leeds,LS1 1UR,premier,4951.66,1774.93,2026-11-14,2026-11-28
+103e4300-fce1-5bb2-a2a8-136edc0cf4cc,CUST-0089,US,Lucas,King,lucas.king.89@example.test,1983-09-25,124 Market St,Boston,02108,premier,5932.07,1811.38,2026-11-14,2026-11-28
+093370d6-f407-5d82-b39f-4bc940bc86fa,CUST-0090,FR,Louis,Durand,louis.durand.90@example.test,1988-01-11,99 Avenue Victor Hugo,Toulouse,31000,premier,5020.91,1642.55,2026-11-14,2026-11-28
+65459879-a1c6-5af3-8770-916b59e69858,CUST-0091,UK,Henry,Wilson,henry.wilson.91@example.test,1994-10-11,10 High Street,Edinburgh,EH1 1YZ,premier,6246.44,1500.38,2026-11-14,2026-11-28
+55662e70-3518-56bf-8a09-489ca96204a7,CUST-0092,US,Jack,Johnson,jack.johnson.92@example.test,1966-08-26,105 Oak Ave,Chicago,60601,premier,5231.37,2516.14,2026-11-14,2026-11-28
+76494a8f-15b8-531e-b091-004961ca23c9,CUST-0093,FR,Léo,Simon,leo.simon.93@example.test,2002-12-25,98 Boulevard Voltaire,Toulouse,31000,premier,4364.06,1429.21,2026-11-14,2026-11-28
+f6741ead-1686-5483-942b-4aafa1cdf8af,CUST-0094,UK,Freya,Wright,freya.wright.94@example.test,1989-02-25,192 Baker Street,Manchester,M1 1AE,premier,6239.35,1504.60,2026-11-14,2026-11-28
+5eb3be2d-923d-5061-9081-ecd6c4562b10,CUST-0095,US,Harper,Johnson,harper.johnson.95@example.test,1980-06-12,84 Main St,New York,10001,premier,4665.18,1982.90,2026-11-14,2026-11-28
+bef85965-8fb2-5225-8d17-ac4f20645513,CUST-0096,FR,Emma,Richard,emma.richard.96@example.test,1986-10-22,21 Allée Jean Jaurès,Lyon,69001,premier,5851.32,907.43,2026-11-14,2026-11-28
+08cdcb70-2a17-5b37-84b7-33b268c75a9c,CUST-0097,UK,Alfie,Walker,alfie.walker.97@example.test,1991-05-22,66 Baker Street,Edinburgh,EH1 1YZ,premier,2724.99,2131.54,2026-11-14,2026-11-28
+75c677e2-9cf3-5d59-82c1-ca138f7113b9,CUST-0098,US,Harper,Young,harper.young.98@example.test,1974-07-28,117 Market St,Austin,78701,premier,4623.23,2286.65,2026-11-14,2026-11-28
+bd6f2dd2-5787-5579-81de-10ef73eb9f6d,CUST-0099,FR,Chloé,Moreau,chloe.moreau.99@example.test,1979-01-19,213 Rue Pasteur,Paris,75001,premier,5313.25,1820.96,2026-11-14,2026-11-28
+8dfa863a-708a-586b-8099-ecb673d81ad5,CUST-0100,UK,Poppy,Wright,poppy.wright.100@example.test,1976-11-07,156 King's Road,Manchester,M1 1AE,premier,5382.16,1851.16,2026-11-14,2026-11-28

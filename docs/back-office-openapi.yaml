@@ -1235,3 +1235,22 @@ components:
         decision: { type: [string, 'null'] }
         raised_by: { type: string }
         decided_by: { type: [string, 'null'] }
+
+    # BFF-only Customer PII lookup served at GET /api/customers/{partyId}
+    # (authenticated session cookie required; backed by CUSTOMERS_CSV_PATH
+    # or backend/replay/fixtures/customers.csv in local/replay environments).
+    CustomerPii:
+      type: object
+      required: [customer_id, customer_ref, first_name, last_name, email]
+      properties:
+        customer_id: { type: string, format: uuid }
+        customer_ref: { type: string }
+        locale: { type: string, enum: [UK, US, FR] }
+        first_name: { type: string }
+        last_name: { type: string }
+        email: { type: string, format: email }
+        dob: { type: string, format: date }
+        address: { type: string }
+        city: { type: string }
+        postcode: { type: string }
+        segment: { type: string }

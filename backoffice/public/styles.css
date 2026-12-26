@@ -24,6 +24,36 @@ body {
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 .error-text { color: var(--danger); margin: 0.5rem 0 0; }
+.link {
+  color: var(--primary);
+  text-decoration: none;
+  cursor: pointer;
+}
+.link:hover {
+  text-decoration: underline;
+  color: var(--primary-hover);
+}
+.page-nav-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--muted);
+}
+.breadcrumb strong {
+  color: var(--text);
+}
 
 .login-shell {
   min-height: 100vh;

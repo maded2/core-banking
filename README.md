@@ -205,7 +205,8 @@ dedicated, single-instance job before rolling new binaries. Local dev can set
 
 | Path | What it is |
 |---|---|
-| [`backend/`](./backend/) | Rust domain core (`src/`), canonical schema (`schema.sql`), and the acceptance/unit test suite (`tests/`) |
+| [`backend/`](./backend/) | Rust domain core (`src/`), canonical schema (`schema.sql`), synthetic replay harness (`replay/`, `examples/replay_100.rs`), and acceptance/unit tests (`tests/`) |
+| [`backoffice/`](./backoffice/) | Zero-dependency Node.js BFF + Web SPA for Account Management, Payments/Recon, AML/Fraud, Audit & Governance, and Settings |
 | [`SALES.md`](./SALES.md) | Capability overview for decision-makers, measured quality evidence, and **Appendix A**: enforced behaviour deep-dive |
 | [`CHECKPOINT.md`](./CHECKPOINT.md) | Status snapshot — what is decided, delivered, open, and next |
 | [`problem-analysis.md`](./problem-analysis.md) | Requirements baseline (v0.3): FRs, BRs, NFRs, success criteria, assumptions and risks |
