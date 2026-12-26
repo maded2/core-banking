@@ -7,7 +7,13 @@
 
 ---
 
-## 1. Objectives & Principles
+## 1. Objectives & Principles (Security & Integrity First)
+
+> **Design Theme — Security & Integrity First:** Every back office workflow is designed to
+> **fail closed**, enforce **least-privilege 9-role RBAC** end-to-end (UI → BFF → Backend →
+> PostgreSQL RLS), protect ledger integrity with **append-only history and hash-chained
+> HMAC signatures**, and require **step-up MFA and segregation of duties** for high-risk
+> actions. Convenience never bypasses cryptographic verification, tenant isolation, or auditability.
 
 1. **Operational Control Without Direct DB Access:** All staff workflows execute through the authenticated `/v1/**` API via a Back Office Backend-for-Frontend (BFF) that handles SSO/OIDC, MFA, session management, and HMAC-SHA256 request signing (`AUTH_HMAC_SECRET`).
 2. **Defense in Depth & Fail-Closed Isolation:** Every operator action is scoped to a `tenant_key` (enforced by RBAC, `verify_account_tenant`, and PostgreSQL fail-closed RLS across 27 tables).

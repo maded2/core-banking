@@ -1,8 +1,15 @@
 # core-banking
 
-**An auditable, multi-currency, multi-tenant core banking domain — built as a customer
-sub-ledger in Rust and PostgreSQL, specified from requirements through to enforced
-behaviour.**
+**A security- and integrity-first, auditable, multi-currency, multi-tenant core banking
+domain — built as a customer sub-ledger in Rust and PostgreSQL, specified from
+requirements through to enforced behaviour.**
+
+> **Security & Integrity First:** Every layer is built to **fail closed**, **prevent silent
+> mutation**, and **prove tamper-evidence** — exact decimal money (no floats), append-only
+> triggers blocking `UPDATE`/`DELETE`/`TRUNCATE`, per-account `HMAC-SHA256` hash chains
+> (`chain_seq` / `tip_mac`), fail-closed PostgreSQL Row-Level Security, least-privilege DB
+> roles, signed 9-role RBAC across API/BFF/UI, step-up MFA, and immutable audit trails with
+> SHA-256 export manifests.
 
 `core-banking` is the domain core for a core banking platform serving three operating
 models: a **new bank launch**, a **core replacement** (with a transactional migration

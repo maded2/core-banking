@@ -1,6 +1,12 @@
 # Security Controls & Hardening
 
-This document summarizes the security controls implemented in `core-banking` (`main` @ `614f8ab`), organized by layer.
+> **Security & Integrity First.** Security and ledger integrity are not add-ons in
+> `core-banking` — they are enforced invariants across every layer: HTTP edge, Back Office
+> BFF/UI, domain services, Pulsar messaging, and PostgreSQL storage. When a secret, policy,
+> tenant context, authorization grant, or cryptographic check is missing or invalid, the
+> system **fails closed**.
+
+This document summarizes the security controls implemented in `core-banking`, organized by layer.
 
 ---
 

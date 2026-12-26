@@ -1,5 +1,10 @@
 # Core Banking Back Office — Administrator & Operations Guide
 
+> **Security & Integrity First:** Operate this system under a **zero-trust, fail-closed**
+> posture. Never bypass HMAC signing, RBAC guards, step-up MFA, `funding_partner` hard stops,
+> PostgreSQL Row-Level Security, or append-only triggers to resolve an operational issue.
+> When integrity checks fail, **freeze first, preserve evidence, and investigate**.
+
 This guide is for platform engineers, SREs, and security administrators deploying, configuring, hardening, and operating the **Core Banking Back Office** (`backoffice/` BFF + Web SPA and `corebank-backend` Back Office API).
 
 Related documentation: [back-office-spec.md](back-office-spec.md) · [back-office-openapi.yaml](back-office-openapi.yaml) · [security.md](security.md) · [architecture.md](architecture.md)

@@ -1,6 +1,12 @@
 # Core Banking Back Office — User Manual
 
-This manual is for bank operations staff, AML/compliance analysts, auditors, and migration administrators using the **Core Banking Back Office** web console (`backoffice/`).
+> **Security & Integrity First:** This console protects real financial records with
+> strict **fail-closed** controls. If a button is disabled, an action asks for **Step-Up MFA**,
+> or a `funding_partner` block refuses override, that is the system protecting customer funds
+> and audit integrity by design. Every sensitive action you take is permanently recorded with
+> your operator ID, timestamp (UTC), and reason.
+
+This manual is for bank operations staff, AML/compliance analysts, fraud analysts, reconciliation analysts, compliance officers, auditors, and migration administrators using the **Core Banking Back Office** web console (`backoffice/`).
 
 Related documentation: [back-office-spec.md](back-office-spec.md) · [back-office-admin-guide.md](back-office-admin-guide.md)
 
