@@ -216,17 +216,76 @@ fn build_router(
     };
     router
         .route("/v1/tenants", post(register_tenant))
-        .route("/v1/accounts", post(open_account))
+        .route(
+            "/v1/accounts",
+            get(crate::api::backoffice::list_accounts).post(open_account),
+        )
+        .route(
+            "/v1/accounts/{id}",
+            get(crate::api::backoffice::get_account_detail),
+        )
+        .route(
+            "/v1/accounts/{id}/movements",
+            get(crate::api::backoffice::list_account_movements),
+        )
+        .route(
+            "/v1/accounts/{id}/holds",
+            get(crate::api::backoffice::list_account_holds),
+        )
+        .route(
+            "/v1/accounts/{id}/freezes",
+            get(crate::api::backoffice::list_account_freezes),
+        )
+        .route(
+            "/v1/accounts/{id}/unfreeze",
+            post(crate::api::backoffice::unfreeze_account),
+        )
         .route("/v1/accounts/{id}/balances/{currency}", get(get_balance))
         .route("/v1/accounts/{id}/audit-trail", get(get_audit_trail))
+        .route("/v1/audit-trail", get(crate::api::backoffice::search_audit_trail))
+        .route(
+            "/v1/audit-trail/export",
+            get(crate::api::backoffice::export_audit_trail),
+        )
+        .route(
+            "/v1/accounts/{id}/integrity/verify",
+            post(crate::api::backoffice::verify_account_integrity),
+        )
         .route("/v1/accounts/{id}/statements", get(get_statement))
         .route("/v1/accounts/{id}/deposits", post(record_deposit))
         .route("/v1/accounts/{id}/beneficiaries", post(add_beneficiary))
         .route("/v1/accounts/{id}/payments", post(submit_payment))
-        .route("/v1/accounts/{id}/batches", post(submit_batch))
+        .route("/v1/payments", get(crate::api::backoffice::list_payments))
+        .route(
+            "/v1/reconciliation/breaks",
+            get(crate::api::backoffice::list_reconciliation_breaks),
+        )
+        .route(
+            "/v1/funding/positions",
+            get(crate::api::backoffice::list_funding_positions),
+        )
+        .route(
+            "/v1/accounts/{id}/batches",
+            get(crate::api::backoffice::list_account_batches).post(submit_batch),
+        )
+        .route(
+            "/v1/batches/{id}",
+            get(crate::api::backoffice::get_batch_detail),
+        )
         .route("/v1/accounts/{id}/beneficiaries", get(list_beneficiaries))
-        .route("/v1/accounts/{id}/schedules", post(create_schedule))
+        .route(
+            "/v1/accounts/{id}/schedules",
+            get(crate::api::backoffice::list_account_schedules).post(create_schedule),
+        )
+        .route(
+            "/v1/schedules/{id}",
+            axum::routing::patch(crate::api::backoffice::update_schedule),
+        )
         .route("/v1/payments/{id}", get(get_payment_status))
+        .route(
+            "/v1/payments/{id}/recall",
+            post(crate::api::backoffice::recall_payment),
+        )
         .route(
             "/v1/payments/{id}/scheme-status",
             post(record_scheme_status),
@@ -236,6 +295,30 @@ fn build_router(
         .route(
             "/v1/accounts/{id}/holds/{movement_id}/release",
             post(release_hold),
+        )
+        .route(
+            "/v1/aml/screening-decisions",
+            get(crate::api::backoffice::list_screening_decisions),
+        )
+        .route(
+            "/v1/aml/screening-decisions/{id}/override",
+            post(crate::api::backoffice::override_screening_block),
+        )
+        .route(
+            "/v1/fraud/holds",
+            get(crate::api::backoffice::list_fraud_holds),
+        )
+        .route(
+            "/v1/fraud/freezes",
+            get(crate::api::backoffice::list_fraud_freezes),
+        )
+        .route(
+            "/v1/fraud/settings",
+            get(crate::api::backoffice::get_fraud_settings),
+        )
+        .route(
+            "/v1/fraud/settings/{setting}",
+            axum::routing::put(crate::api::backoffice::update_fraud_setting),
         )
         .route("/v1/accounts/{id}/interest/accrue", post(accrue_interest))
         .route(
@@ -251,13 +334,22 @@ fn build_router(
         .route("/v1/transfers", post(execute_transfer))
         .route("/v1/limits", post(set_limit))
         .route("/v1/fees/policies", post(set_fee_policy))
-        .route("/v1/change-authority/requests", post(submit_change_request))
+        .route(
+            "/v1/change-authority/requests",
+            get(crate::api::backoffice::list_change_requests).post(submit_change_request),
+        )
         .route(
             "/v1/change-authority/requests/{id}/approve",
             post(approve_change_request),
         )
-        .route("/v1/disputes", post(raise_dispute))
-        .route("/v1/reimbursement/claims", post(file_reimbursement_claim))
+        .route(
+            "/v1/disputes",
+            get(crate::api::backoffice::list_disputes).post(raise_dispute),
+        )
+        .route(
+            "/v1/reimbursement/claims",
+            get(crate::api::backoffice::list_reimbursement_claims).post(file_reimbursement_claim),
+        )
         .route(
             "/v1/reimbursement/claims/{id}/decide",
             post(decide_reimbursement_claim),
@@ -1028,7 +1120,14 @@ async fn freeze_account(
     Json(body): Json<FreezePayload>,
 ) -> Result<Response, ApiError> {
     auth.require_role(
-        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        &[
+            Role::OpsAgent,
+            Role::OpsApprover,
+            Role::AmlAnalyst,
+            Role::FraudAnalyst,
+            Role::ComplianceOfficer,
+            Role::PlatformAdmin,
+        ],
         "account freeze",
     )?;
     verify_account_tenant(state.pool_for(&auth.tenant_key), &auth, account_id).await?;
@@ -1075,7 +1174,12 @@ async fn release_hold(
     Path((account_id, hold_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
     auth.require_role(
-        &[Role::OpsAgent, Role::OpsApprover, Role::PlatformAdmin],
+        &[
+            Role::OpsApprover,
+            Role::AmlAnalyst,
+            Role::FraudAnalyst,
+            Role::PlatformAdmin,
+        ],
         "fraud hold release",
     )?;
     auth.require_step_up("fraud hold release")?;
@@ -1554,7 +1658,11 @@ async fn approve_change_request(
     Path(request_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     auth.require_role(
-        &[Role::OpsApprover, Role::PlatformAdmin],
+        &[
+            Role::OpsApprover,
+            Role::ComplianceOfficer,
+            Role::PlatformAdmin,
+        ],
         "governance approval",
     )?;
     auth.require_step_up("governance approval")?;

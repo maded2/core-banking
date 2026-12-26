@@ -1,0 +1,850 @@
+const state = {
+  session: null,
+  tab: "accounts",
+  selectedAccountId: null,
+};
+
+const $ = (sel) => document.querySelector(sel);
+
+function esc(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function showBanner(msg, kind = "error") {
+  const el = $("#alert-banner");
+  el.textContent = msg;
+  el.className = `alert ${kind === "info" ? "info" : ""}`;
+}
+
+function clearBanner() {
+  $("#alert-banner").className = "alert hidden";
+}
+
+async function apiFetch(path, options = {}) {
+  const headers = { ...(options.headers ?? {}) };
+  if (state.session?.csrf_token && options.method && options.method !== "GET") {
+    headers["x-csrf-token"] = state.session.csrf_token;
+  }
+  if (options.body && !headers["content-type"]) {
+    headers["content-type"] = "application/json";
+  }
+  if (options.idempotent) {
+    headers["idempotency-key"] = crypto.randomUUID();
+  }
+  const res = await fetch(path, { ...options, headers });
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!res.ok) {
+    if (contentType.includes("json")) {
+      const problem = await res.json();
+      const reqId = res.headers.get("x-request-id") ?? problem.request_id ?? "";
+      throw new Error(`${problem.title ?? res.status}: ${problem.detail ?? ""}${reqId ? ` (req ${reqId})` : ""}`);
+    }
+    throw new Error(`HTTP ${res.status}`);
+  }
+  if (contentType.includes("json")) return res.json();
+  return { text: await res.text(), sha256: res.headers.get("x-content-sha256") };
+}
+
+function can(action) {
+  return Boolean(state.session?.permissions?.actions?.[action]);
+}
+
+function allowedTabs() {
+  return state.session?.permissions?.tabs ?? ["accounts"];
+}
+
+function renderSessionChrome() {
+  const s = state.session;
+  $("#login-view").classList.toggle("hidden", Boolean(s));
+  $("#app-view").classList.toggle("hidden", !s);
+  if (!s) return;
+  $("#session-info").textContent = `${s.principal} — ${s.role_label ?? s.role}`;
+  $("#tenant-switch-input").value = s.tenant_key;
+  $("#env-badge").textContent = s.env ?? "LOCAL";
+  const stepBadge = $("#stepup-badge");
+  stepBadge.textContent = s.step_up_active ? "Step-Up: Verified" : "Step-Up: Off";
+  stepBadge.className = `badge ${s.step_up_active ? "ok" : "warn"}`;
+
+  const tabs = allowedTabs();
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("hidden", !tabs.includes(b.dataset.tab));
+  });
+  if (!tabs.includes(state.tab)) {
+    state.tab = tabs[0] ?? "accounts";
+  }
+}
+
+async function renderAccounts(container) {
+  const data = await apiFetch("/api/v1/accounts?limit=50");
+  const rows = data.items
+    .map(
+      (a) => `<tr>
+        <td class="mono">${esc(a.account_id)}</td>
+        <td>${esc(a.identifier)}</td>
+        <td>${esc(a.product_code)}</td>
+        <td><span class="badge ${a.status === "open" ? "ok" : a.status === "frozen" ? "danger" : "warn"}">${esc(a.status)}</span></td>
+        <td>${esc(a.active_holds_count)}</td>
+        <td>${esc(a.opened_on)}</td>
+        <td><button class="btn small" data-action="inspect-account" data-id="${esc(a.account_id)}">Inspect</button></td>
+      </tr>`,
+    )
+    .join("");
+
+  container.innerHTML = `
+    <h2>Account Management</h2>
+    <div class="card">
+      <h3>Accounts</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Account ID</th><th>Identifier</th><th>Product</th><th>Status</th><th>Active Holds</th><th>Opened</th><th>Action</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="7" class="muted">No accounts found for this tenant.</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>
+    <div id="account-detail"></div>
+  `;
+
+  container.querySelectorAll("[data-action='inspect-account']").forEach((btn) => {
+    btn.addEventListener("click", () => loadAccountDetail(btn.dataset.id));
+  });
+  if (state.selectedAccountId) {
+    await loadAccountDetail(state.selectedAccountId);
+  }
+}
+
+async function loadAccountDetail(id) {
+  state.selectedAccountId = id;
+  const host = $("#account-detail");
+  if (!host) return;
+  const [detail, movements, holds, freezes] = await Promise.all([
+    apiFetch(`/api/v1/accounts/${id}`),
+    apiFetch(`/api/v1/accounts/${id}/movements?limit=25`),
+    apiFetch(`/api/v1/accounts/${id}/holds`),
+    apiFetch(`/api/v1/accounts/${id}/freezes`),
+  ]);
+
+  host.innerHTML = `
+    <div class="card">
+      <h3>Account Detail — <span class="mono">${esc(detail.account_id)}</span></h3>
+      <p>
+        Status: <span class="badge ${detail.status === "open" ? "ok" : "danger"}">${esc(detail.status)}</span>
+        &middot; Product: <strong>${esc(detail.product_code)}</strong>
+        &middot; Operating Instructions: <strong>${esc(detail.operating_instructions)}</strong>
+      </p>
+      <div class="form-row">
+        ${
+          detail.status === "frozen"
+            ? can("account_unfreeze")
+              ? `<button class="btn primary small" id="btn-unfreeze">Unfreeze Account (Step-Up)</button>`
+              : `<span class="badge warn">Unfreeze requires Checker / AML / Fraud</span>`
+            : can("account_freeze")
+              ? `<button class="btn danger small" id="btn-freeze">Freeze Account</button>`
+              : ""
+        }
+        ${
+          can("integrity_verify")
+            ? `<label>Verify Chain Currency <input id="verify-ccy" value="USD" maxlength="3" style="width:70px" /></label>
+               <button class="btn small" id="btn-verify-chain">Verify Integrity</button>`
+            : ""
+        }
+      </div>
+      <div id="integrity-result" class="small muted"></div>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Recent Movements (${movements.items.length})</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Seq</th><th>Amount</th><th>Dir</th><th>Status</th><th>Booking</th></tr></thead>
+            <tbody>${
+              movements.items
+                .map(
+                  (m) => `<tr>
+                    <td>${esc(m.chain_seq ?? "-")}</td>
+                    <td class="mono">${esc(m.amount)} ${esc(m.currency)}</td>
+                    <td>${esc(m.direction)}</td>
+                    <td>${esc(m.status)}</td>
+                    <td>${esc(m.booking_date)}</td>
+                  </tr>`,
+                )
+                .join("") || '<tr><td colspan="5" class="muted">No movements.</td></tr>'
+            }</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Holds (${holds.items.length}) &amp; Freezes (${freezes.items.length})</h3>
+        <p class="small muted">Freezes recorded: ${freezes.items.length}</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Kind</th><th>Amount</th><th>Status</th><th>Expires</th></tr></thead>
+            <tbody>${
+              holds.items
+                .map(
+                  (h) => `<tr>
+                    <td>${esc(h.kind)}</td>
+                    <td class="mono">${esc(h.amount)} ${esc(h.currency)}</td>
+                    <td>${esc(h.status)}</td>
+                    <td>${esc(h.expires_at)}</td>
+                  </tr>`,
+                )
+                .join("") || '<tr><td colspan="4" class="muted">No holds.</td></tr>'
+            }</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+
+  $("#btn-freeze")?.addEventListener("click", async () => {
+    const reason = prompt("Reason for freezing account:");
+    if (!reason) return;
+    try {
+      await apiFetch(`/api/v1/accounts/${id}/freeze`, {
+        method: "POST",
+        idempotent: true,
+        body: JSON.stringify({ reason, scope: "full", duration_hours: 24 }),
+      });
+      showBanner("Account frozen.", "info");
+      await renderCurrentTab();
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
+
+  $("#btn-unfreeze")?.addEventListener("click", async () => {
+    const reason = prompt("Reason for unfreezing account:");
+    if (!reason) return;
+    try {
+      await apiFetch(`/api/v1/accounts/${id}/unfreeze`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      showBanner("Account unfrozen.", "info");
+      await renderCurrentTab();
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
+
+  $("#btn-verify-chain")?.addEventListener("click", async () => {
+    const currency = ($("#verify-ccy").value || "USD").toUpperCase();
+    try {
+      const r = await apiFetch(`/api/v1/accounts/${id}/integrity/verify`, {
+        method: "POST",
+        body: JSON.stringify({ currency }),
+      });
+      $("#integrity-result").textContent = r.verified
+        ? `Verified: ${r.checked_movements} movements (tip_seq=${r.tip_seq}).`
+        : `INTEGRITY FAILURE: ${r.failure_reason} (${r.violation_count} violations).`;
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
+}
+
+async function renderPayments(container) {
+  const [payments, breaks, funding] = await Promise.all([
+    apiFetch("/api/v1/payments?limit=50"),
+    apiFetch("/api/v1/reconciliation/breaks"),
+    apiFetch("/api/v1/funding/positions"),
+  ]);
+
+  container.innerHTML = `
+    <h2>Payment Operations &amp; Reconciliation</h2>
+    <div class="card">
+      <h3>Reconciliation Breaks (${breaks.items.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Payment ID</th><th>Kind</th><th>Amount</th><th>Context</th></tr></thead>
+          <tbody>${
+            breaks.items
+              .map(
+                (b) => `<tr>
+                  <td class="mono">${esc(b.payment_id)}</td>
+                  <td><span class="badge danger">${esc(b.kind)}</span></td>
+                  <td class="mono">${esc(b.amount)} ${esc(b.currency)}</td>
+                  <td>${esc(b.context)}</td>
+                </tr>`,
+              )
+              .join("") || '<tr><td colspan="4" class="muted">No breaks detected.</td></tr>'
+          }</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Payments Queue (${payments.items.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Payment ID</th><th>Account</th><th>Amount</th><th>Status</th><th>Held</th><th>Expected By</th><th>Action</th></tr></thead>
+          <tbody>${
+            payments.items
+              .map(
+                (p) => `<tr>
+                  <td class="mono">${esc(p.id)}</td>
+                  <td class="mono">${esc(p.account_id)}</td>
+                  <td class="mono">${esc(p.amount)} ${esc(p.currency)}</td>
+                  <td><span class="badge ${p.status === "completed" ? "ok" : p.status === "failed" ? "danger" : "warn"}">${esc(p.status)}</span></td>
+                  <td>${p.has_active_hold ? '<span class="badge warn">Held</span>' : "-"}</td>
+                  <td>${esc(p.expected_by ?? "-")}</td>
+                  <td>${
+                    can("payment_recall")
+                      ? `<button class="btn small" data-action="recall" data-id="${esc(p.id)}">Recall</button>`
+                      : `<span class="muted small">Read-only</span>`
+                  }</td>
+                </tr>`,
+              )
+              .join("") || '<tr><td colspan="7" class="muted">No payments found.</td></tr>'
+          }</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Funding Positions (${funding.items.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Currency</th><th>Available</th><th>Route Confirmed</th><th>Partner</th></tr></thead>
+          <tbody>${
+            funding.items
+              .map(
+                (f) => `<tr>
+                  <td>${esc(f.currency)}</td>
+                  <td class="mono">${esc(f.available)}</td>
+                  <td>${f.route_confirmed ? "Yes" : "No"}</td>
+                  <td>${esc(f.partner ?? "-")}</td>
+                </tr>`,
+              )
+              .join("") || '<tr><td colspan="4" class="muted">No funding positions configured.</td></tr>'
+          }</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll("[data-action='recall']").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const reason = prompt("Reason for payment recall:");
+      if (!reason) return;
+      try {
+        await apiFetch(`/api/v1/payments/${btn.dataset.id}/recall`, {
+          method: "POST",
+          body: JSON.stringify({ reason }),
+        });
+        showBanner("Recall requested.", "info");
+      } catch (e) {
+        showBanner(e.message);
+      }
+    });
+  });
+
+  // Extended Payment Ops: Batches (FE-301) & Schedules (FE-302)
+  const extDiv = document.createElement("div");
+  extDiv.className = "grid-2";
+  extDiv.innerHTML = `
+    ${
+      can("batch_submit")
+        ? `<div class="card">
+             <h3>Bulk Payment Batch Upload (max 100 items)</h3>
+             <div class="form-row">
+               <label>Account ID <input id="batch-acct" type="text" placeholder="UUID" style="width:220px" /></label>
+               <label>Currency <input id="batch-ccy" type="text" value="USD" maxlength="3" style="width:65px" /></label>
+             </div>
+             <label class="small">Items JSON array <textarea id="batch-items" rows="3" style="width:100%" placeholder='[{"beneficiary_id":"...","amount":"10.00","reference":"inv-1"}]'></textarea></label>
+             <div style="margin-top:0.5rem"><button id="btn-submit-batch" class="btn primary small">Submit Batch</button></div>
+           </div>`
+        : ""
+    }
+    <div class="card">
+      <h3>Recurring Schedules Lookup</h3>
+      <div class="form-row">
+        <label>Account ID <input id="sched-acct" type="text" placeholder="UUID" style="width:220px" /></label>
+        <button id="btn-load-sched" class="btn small">Load Schedules</button>
+      </div>
+      <div id="sched-list" class="small muted">Enter an account ID to inspect/manage schedules.</div>
+    </div>
+  `;
+  container.appendChild(extDiv);
+
+  $("#btn-submit-batch")?.addEventListener("click", async () => {
+    const accountId = $("#batch-acct").value.trim();
+    const currency = ($("#batch-ccy").value || "USD").toUpperCase();
+    let items;
+    try {
+      items = JSON.parse($("#batch-items").value);
+    } catch {
+      return showBanner("Invalid JSON array for batch items.");
+    }
+    if (!Array.isArray(items) || items.length === 0 || items.length > 100) {
+      return showBanner("Batch must contain between 1 and 100 items.");
+    }
+    try {
+      await apiFetch(`/api/v1/accounts/${accountId}/batches`, {
+        method: "POST",
+        idempotent: true,
+        body: JSON.stringify({ currency, items }),
+      });
+      showBanner("Batch submitted.", "info");
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
+
+  $("#btn-load-sched")?.addEventListener("click", async () => {
+    const accountId = $("#sched-acct").value.trim();
+    const host = $("#sched-list");
+    try {
+      const data = await apiFetch(`/api/v1/accounts/${accountId}/schedules`);
+      if (!data.items.length) {
+        host.textContent = "No schedules for this account.";
+        return;
+      }
+      host.innerHTML = `<table><thead><tr><th>Amount</th><th>Freq</th><th>Next Run</th><th>Status</th><th>Action</th></tr></thead><tbody>${data.items
+        .map(
+          (s) => `<tr>
+            <td class="mono">${esc(s.amount)} ${esc(s.currency)}</td>
+            <td>${esc(s.frequency)}</td>
+            <td>${esc(s.next_run_date)}</td>
+            <td>${esc(s.status)}</td>
+            <td>${
+              can("schedule_manage")
+                ? `<button class="btn small" data-sched-action="skip_next" data-id="${esc(s.id)}">Skip</button>
+                   <button class="btn small danger" data-sched-action="cancel" data-id="${esc(s.id)}">Cancel</button>`
+                : `<span class="muted small">Read-only</span>`
+            }</td>
+          </tr>`,
+        )
+        .join("")}</tbody></table>`;
+      host.querySelectorAll("[data-sched-action]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          try {
+            await apiFetch(`/api/v1/schedules/${b.dataset.id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ action: b.dataset.schedAction }),
+            });
+            showBanner(`Schedule updated (${b.dataset.schedAction}).`, "info");
+            $("#btn-load-sched").click();
+          } catch (e) {
+            showBanner(e.message);
+          }
+        });
+      });
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
+}
+
+async function renderAml(container) {
+  const [decisions, holds, freezes, settings] = await Promise.all([
+    apiFetch("/api/v1/aml/screening-decisions?limit=50"),
+    apiFetch("/api/v1/fraud/holds?limit=50"),
+    apiFetch("/api/v1/fraud/freezes?active_only=true&limit=50"),
+    apiFetch("/api/v1/fraud/settings"),
+  ]);
+
+  container.innerHTML = `
+    <h2>AML, Sanctions Screening &amp; Fraud Controls</h2>
+    <div class="card">
+      <h3>Screening Decisions (${decisions.items.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Decision ID</th><th>Origin</th><th>Decision</th><th>Reason Code</th><th>Override Status</th><th>Action</th></tr></thead>
+          <tbody>${
+            decisions.items
+              .map((d) => {
+                const isPartnerHardStop = d.origin === "funding_partner" && d.decision === "block";
+                return `<tr>
+                  <td class="mono">${esc(d.id)}</td>
+                  <td><span class="badge ${isPartnerHardStop ? "danger" : ""}">${esc(d.origin)}</span></td>
+                  <td>${esc(d.decision)}</td>
+                  <td>${esc(d.reason_code)}</td>
+                  <td>${
+                    d.overridden_by
+                      ? `Overridden by ${esc(d.overridden_by)}`
+                      : isPartnerHardStop
+                        ? "<strong>Hard Stop (Non-Overridable)</strong>"
+                        : "-"
+                  }</td>
+                  <td>${
+                    d.overridable && !d.overridden_by && can("aml_override")
+                      ? `<button class="btn small primary" data-action="override" data-id="${esc(d.id)}">Override (Step-Up)</button>`
+                      : `<button class="btn small" disabled>${isPartnerHardStop ? "Blocked" : d.overridden_by ? "Overridden" : !can("aml_override") ? "No Access" : "N/A"}</button>`
+                  }</td>
+                </tr>`;
+              })
+              .join("") || '<tr><td colspan="6" class="muted">No screening decisions.</td></tr>'
+          }</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Fraud Holds Queue (${holds.items.length})</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Kind</th><th>Amount</th><th>Status</th><th>Expires</th></tr></thead>
+            <tbody>${
+              holds.items
+                .map(
+                  (h) => `<tr>
+                    <td>${esc(h.kind)}</td>
+                    <td class="mono">${esc(h.amount)} ${esc(h.currency)}</td>
+                    <td>${esc(h.status)}</td>
+                    <td>${esc(h.expires_at)}</td>
+                  </tr>`,
+                )
+                .join("") || '<tr><td colspan="4" class="muted">No holds.</td></tr>'
+            }</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Active Freezes (${freezes.items.length}) &amp; Fraud Rules</h3>
+        ${
+          settings.items.length === 0
+            ? '<p class="badge warn">Controls are inert until configured.</p>'
+            : `<pre class="json">${esc(JSON.stringify(settings.items, null, 2))}</pre>`
+        }
+        ${
+          can("fraud_settings_write")
+            ? `<div class="form-row" style="margin-top:0.75rem">
+                 <label>Setting
+                   <select id="fraud-setting-key">
+                     <option value="hold_expiry_hours">hold_expiry_hours</option>
+                     <option value="first_time_beneficiary_hold">first_time_beneficiary_hold</option>
+                     <option value="velocity_max_payments_per_day">velocity_max_payments_per_day</option>
+                     <option value="unusual_amount_thresholds">unusual_amount_thresholds</option>
+                   </select>
+                 </label>
+                 <label>JSON Value <input id="fraud-setting-val" type="text" placeholder="e.g. 48 or true" style="width:160px" /></label>
+                 <button id="btn-save-fraud-setting" class="btn primary small">Save (Step-Up)</button>
+               </div>`
+            : `<p class="muted small">Read-only view for your role.</p>`
+        }
+      </div>
+    </div>
+  `;
+
+  $("#btn-save-fraud-setting")?.addEventListener("click", async () => {
+    const key = $("#fraud-setting-key").value;
+    let value;
+    try {
+      value = JSON.parse($("#fraud-setting-val").value);
+    } catch {
+      return showBanner("Enter a valid JSON value (e.g. 48, true, or {\"USD\":\"5000\"}).");
+    }
+    try {
+      await apiFetch(`/api/v1/fraud/settings/${encodeURIComponent(key)}`, {
+        method: "PUT",
+        body: JSON.stringify({ value }),
+      });
+      showBanner(`Fraud setting '${key}' updated and audited.`, "info");
+      await renderCurrentTab();
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
+
+  container.querySelectorAll("[data-action='override']").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const reason = prompt("Mandatory justification for screening override:");
+      if (!reason) return;
+      try {
+        await apiFetch(`/api/v1/aml/screening-decisions/${btn.dataset.id}/override`, {
+          method: "POST",
+          body: JSON.stringify({ reason }),
+        });
+        showBanner("Screening block overridden and audited.", "info");
+        await renderCurrentTab();
+      } catch (e) {
+        showBanner(e.message);
+      }
+    });
+  });
+}
+
+async function renderAudit(container) {
+  const [audit, changes, disputes, claims] = await Promise.all([
+    apiFetch("/api/v1/audit-trail?limit=50"),
+    apiFetch("/api/v1/change-authority/requests?limit=50"),
+    apiFetch("/api/v1/disputes?limit=25"),
+    apiFetch("/api/v1/reimbursement/claims?limit=25"),
+  ]);
+
+  const today = new Date().toISOString().slice(0, 10);
+  container.innerHTML = `
+    <h2>Audit Trail &amp; Governance</h2>
+    ${
+      can("audit_export")
+        ? `<div class="card">
+             <h3>Export Audit Log (Signed SHA-256)</h3>
+             <div class="form-row">
+               <label>From <input id="exp-from" type="date" value="2026-01-01" /></label>
+               <label>To <input id="exp-to" type="date" value="${today}" /></label>
+               <label>Format <select id="exp-fmt"><option value="csv">CSV</option><option value="json">JSON</option></select></label>
+               <button id="btn-export" class="btn primary small">Download Export</button>
+             </div>
+             <div id="export-status" class="small muted"></div>
+           </div>`
+        : ""
+    }
+    <div class="card">
+      <h3>Change Authority Requests (${changes.items.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>Class</th><th>Maker</th><th>Status</th><th>Why</th><th>Action</th></tr></thead>
+          <tbody>${
+            changes.items
+              .map(
+                (c) => `<tr>
+                  <td class="mono">${esc(c.id)}</td>
+                  <td>${esc(c.change_class)}</td>
+                  <td>${esc(c.maker)}</td>
+                  <td><span class="badge">${esc(c.status)}</span></td>
+                  <td>${esc(c.why)}</td>
+                  <td>${
+                    c.status === "pending" && can("change_approve")
+                      ? `<button class="btn primary small" data-action="approve-change" data-id="${esc(c.id)}">Approve (Step-Up)</button>`
+                      : c.status === "pending"
+                        ? `<span class="muted small">Approval required</span>`
+                        : "-"
+                  }</td>
+                </tr>`,
+              )
+              .join("") || '<tr><td colspan="6" class="muted">No change requests.</td></tr>'
+          }</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Disputes Queue (${disputes.items.length})</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Account</th><th>Amount</th><th>Status</th><th>Reason</th></tr></thead>
+            <tbody>${
+              disputes.items
+                .map(
+                  (d) => `<tr>
+                    <td class="mono">${esc(d.account_id)}</td>
+                    <td class="mono">${esc(d.amount)} ${esc(d.currency)}</td>
+                    <td>${esc(d.status)}</td>
+                    <td>${esc(d.reason)}</td>
+                  </tr>`,
+                )
+                .join("") || '<tr><td colspan="4" class="muted">No open disputes.</td></tr>'
+            }</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Reimbursement Claims (${claims.items.length})</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Market</th><th>Amount</th><th>Status</th><th>Raised By</th></tr></thead>
+            <tbody>${
+              claims.items
+                .map(
+                  (c) => `<tr>
+                    <td>${esc(c.market)}</td>
+                    <td class="mono">${esc(c.amount_claimed)} ${esc(c.currency)}</td>
+                    <td>${esc(c.status)}</td>
+                    <td>${esc(c.raised_by)}</td>
+                  </tr>`,
+                )
+                .join("") || '<tr><td colspan="4" class="muted">No reimbursement claims.</td></tr>'
+            }</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Audit Trail (${audit.items.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>When (UTC)</th><th>Actor</th><th>Action</th><th>Entity</th><th>Reason</th></tr></thead>
+          <tbody>${
+            audit.items
+              .map(
+                (e) => `<tr>
+                  <td class="mono">${esc(e.occurred_at)}</td>
+                  <td>${esc(e.actor)}</td>
+                  <td>${esc(e.action)}</td>
+                  <td class="mono">${esc(e.entity_type)}:${esc(e.entity_id)}</td>
+                  <td>${esc(e.reason ?? "-")}</td>
+                </tr>`,
+              )
+              .join("") || '<tr><td colspan="5" class="muted">No audit entries.</td></tr>'
+          }</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll("[data-action='approve-change']").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await apiFetch(`/api/v1/change-authority/requests/${btn.dataset.id}/approve`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        showBanner("Change request approved.", "info");
+        await renderCurrentTab();
+      } catch (e) {
+        showBanner(e.message);
+      }
+    });
+  });
+
+  $("#btn-export")?.addEventListener("click", async () => {
+    const from = $("#exp-from").value;
+    const to = $("#exp-to").value;
+    const fmt = $("#exp-fmt").value;
+    try {
+      const out = await apiFetch(`/api/v1/audit-trail/export?format=${fmt}&from=${from}&to=${to}`);
+      const content = typeof out === "string" ? out : out.text ?? JSON.stringify(out, null, 2);
+      const blob = new Blob([content], { type: fmt === "csv" ? "text/csv" : "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `audit-${from}-${to}.${fmt}`;
+      a.click();
+      URL.revokeObjectURL(url);
+      $("#export-status").textContent = out.sha256 ? `Downloaded (SHA-256: ${out.sha256})` : "Downloaded.";
+    } catch (e) {
+      showBanner(e.message);
+    }
+  });
+}
+
+async function renderMigration(container) {
+  container.innerHTML = `
+    <h2>Migration Cut-Over Console</h2>
+    <p class="muted">Restricted to <code>migration_admin</code>. Commit requires step-up MFA.</p>
+    <div class="card">
+      <h3>Run Batch Dry-Run / Commit</h3>
+      <div class="form-row">
+        <label>Batch ID <input id="mig-batch-id" type="text" placeholder="UUID" style="width:260px" /></label>
+        <button id="btn-mig-dryrun" class="btn small">Run Dry-Run Parity Gate</button>
+        <button id="btn-mig-commit" class="btn primary small">Commit Batch (Step-Up)</button>
+      </div>
+      <pre id="mig-output" class="json hidden"></pre>
+    </div>
+  `;
+
+  async function callMig(action) {
+    const id = $("#mig-batch-id").value.trim();
+    if (!id) return showBanner("Enter a migration batch ID.");
+    try {
+      const res = await apiFetch(`/api/v1/migration/batches/${id}/${action}`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const out = $("#mig-output");
+      out.textContent = JSON.stringify(res, null, 2);
+      out.classList.remove("hidden");
+      showBanner(`Migration ${action} completed.`, "info");
+    } catch (e) {
+      showBanner(e.message);
+    }
+  }
+
+  $("#btn-mig-dryrun")?.addEventListener("click", () => callMig("dry-run"));
+  $("#btn-mig-commit")?.addEventListener("click", () => callMig("commit"));
+}
+
+async function renderCurrentTab() {
+  clearBanner();
+  const container = $("#content");
+  if (!state.session) return;
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === state.tab);
+  });
+  try {
+    if (state.tab === "accounts") await renderAccounts(container);
+    else if (state.tab === "payments") await renderPayments(container);
+    else if (state.tab === "aml") await renderAml(container);
+    else if (state.tab === "audit") await renderAudit(container);
+    else if (state.tab === "migration") await renderMigration(container);
+  } catch (e) {
+    showBanner(e.message);
+  }
+}
+
+async function boot() {
+  const s = await apiFetch("/api/auth/session");
+  state.session = s.authenticated ? s : null;
+  renderSessionChrome();
+  if (state.session) await renderCurrentTab();
+}
+
+$("#login-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("#login-error").textContent = "";
+  try {
+    const s = await apiFetch("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        principal: $("#login-principal").value,
+        tenant_key: $("#login-tenant").value,
+        role: $("#login-role").value,
+      }),
+    });
+    state.session = s;
+    renderSessionChrome();
+    await renderCurrentTab();
+  } catch (e) {
+    $("#login-error").textContent = e.message;
+  }
+});
+
+$("#logout-btn").addEventListener("click", async () => {
+  await apiFetch("/api/auth/logout", { method: "POST" });
+  state.session = null;
+  state.selectedAccountId = null;
+  renderSessionChrome();
+});
+
+$("#stepup-btn").addEventListener("click", async () => {
+  const code = prompt("Enter 6-digit MFA code for step-up verification (any value in dev mode):");
+  if (code === null) return;
+  try {
+    state.session = await apiFetch("/api/auth/step-up", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    });
+    renderSessionChrome();
+    showBanner("Step-up MFA verified for 5 minutes.", "info");
+  } catch (e) {
+    showBanner(e.message);
+  }
+});
+
+$("#tenant-switch-btn").addEventListener("click", async () => {
+  try {
+    state.session = await apiFetch("/api/auth/tenant", {
+      method: "POST",
+      body: JSON.stringify({ tenant_key: $("#tenant-switch-input").value }),
+    });
+    state.selectedAccountId = null;
+    renderSessionChrome();
+    await renderCurrentTab();
+  } catch (e) {
+    showBanner(e.message);
+  }
+});
+
+$("#refresh-btn").addEventListener("click", () => renderCurrentTab());
+
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.tab = btn.dataset.tab;
+    renderCurrentTab();
+  });
+});
+
+boot();

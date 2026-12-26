@@ -1,0 +1,14 @@
+{
+  "name": "corebank-backoffice",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Back Office BFF + Web SPA for core-banking (Account Management, Payment Operations, AML/Fraud, Audit & Governance).",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

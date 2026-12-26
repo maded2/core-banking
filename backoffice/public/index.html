@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Core Banking — Back Office</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="login-view" class="login-shell">
+      <form id="login-form" class="card login-card" aria-label="Sign in">
+        <h1>Core Banking Back Office</h1>
+        <p class="muted">Account Management, Payment Operations, AML/Fraud &amp; Audit</p>
+        <label>
+          Operator Principal
+          <input id="login-principal" type="text" value="ops-admin-1" required />
+        </label>
+        <label>
+          Tenant Key
+          <input id="login-tenant" type="text" value="platform" required />
+        </label>
+        <label>
+          Role
+          <select id="login-role">
+            <option value="ops_approver">ops_approver — Operations Approver (Checker)</option>
+            <option value="ops_agent">ops_agent — Operations Agent (Maker)</option>
+            <option value="aml_analyst">aml_analyst — AML &amp; Sanctions Analyst</option>
+            <option value="fraud_analyst">fraud_analyst — Fraud Operations Analyst</option>
+            <option value="reconciliation_analyst">reconciliation_analyst — Reconciliation &amp; Treasury</option>
+            <option value="compliance_officer">compliance_officer — Compliance Officer / MLRO</option>
+            <option value="auditor">auditor — Auditor (Read-Only)</option>
+            <option value="migration_admin">migration_admin — Migration Cut-Over Admin</option>
+            <option value="platform_admin">platform_admin — Platform Administrator</option>
+          </select>
+        </label>
+        <button type="submit" class="btn primary">Sign In</button>
+        <p id="login-error" class="error-text" role="alert"></p>
+      </form>
+    </div>
+
+    <div id="app-view" class="app-shell hidden">
+      <aside class="sidebar" aria-label="Primary navigation">
+        <div class="brand">CoreBank Ops</div>
+        <nav>
+          <button data-tab="accounts" class="nav-btn active">Accounts</button>
+          <button data-tab="payments" class="nav-btn">Payments &amp; Recon</button>
+          <button data-tab="aml" class="nav-btn">AML &amp; Fraud</button>
+          <button data-tab="audit" class="nav-btn">Audit &amp; Governance</button>
+          <button data-tab="migration" class="nav-btn">Migration</button>
+        </nav>
+        <div class="sidebar-footer">
+          <div id="session-info" class="muted small"></div>
+          <button id="stepup-btn" class="btn small">Verify Step-Up MFA</button>
+          <button id="logout-btn" class="btn small">Sign Out</button>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div class="topbar-left">
+            <span id="env-badge" class="badge">LOCAL</span>
+            <label class="inline-label">
+              Tenant:
+              <input id="tenant-switch-input" type="text" aria-label="Active tenant key" />
+            </label>
+            <button id="tenant-switch-btn" class="btn small">Switch</button>
+          </div>
+          <div class="topbar-right">
+            <span id="stepup-badge" class="badge warn">Step-Up: Off</span>
+            <button id="refresh-btn" class="btn small">Refresh</button>
+          </div>
+        </header>
+
+        <div id="alert-banner" class="alert hidden" role="alert"></div>
+        <section id="content" class="content" aria-live="polite"></section>
+      </main>
+    </div>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

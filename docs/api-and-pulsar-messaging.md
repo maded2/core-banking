@@ -61,7 +61,7 @@ All `/v1/**` endpoints require:
 |---|---|---|
 | `x-principal` | Yes | Authenticated caller / actor identifier (rejects `\|` and ASCII control chars). |
 | `x-tenant-key` | Yes | Tenant identifier used for authorization and shard routing (rejects `\|` and ASCII control chars). |
-| `x-role` | No (defaults to `customer`) | Caller role: `customer`, `ops_agent`, `ops_approver`, `scheme_webhook`, `migration_admin`, or `platform_admin`. Signed by HMAC. |
+| `x-role` | No (defaults to `customer`) | Caller role: `customer`, `ops_agent`, `ops_approver`, `scheme_webhook`, `migration_admin`, `platform_admin`, `aml_analyst`, `fraud_analyst`, `reconciliation_analyst`, `compliance_officer`, or `auditor`. Signed by HMAC. |
 | `x-step-up` | Conditional | Set to `true`, `verified`, or `1` for step-up actions (e.g. `beneficiary creation`, `release_hold`, `set_limit`, `set_fee_policy`, `approve_change_request`, `decide_reimbursement_claim`, `commit_migration_book`). |
 | `idempotency-key` | Conditional | Required on idempotent money-moving endpoints (`deposits`, `transfers`, `payments`, `batches`, `conversions/execute`) unless provided in body. Signed by HMAC when present. |
 | `x-auth-timestamp` | When `AUTH_HMAC_SECRET` is set | Unix epoch seconds (must be within `±60s`). |
@@ -282,3 +282,9 @@ HTTP/1.1 202 Accepted
 ```
 
 Downstream consumers deduplicate on `event_id` (`TR-08`, `DR-22`).
+
+---
+
+## 4. Back Office Operations API
+
+See [back-office-spec.md](back-office-spec.md) and [back-office-openapi.yaml](back-office-openapi.yaml) for the full Back Office read, queue, AML override, reconciliation, audit export, integrity verification, and BFF/SPA architecture (`backoffice/`).

@@ -14,7 +14,8 @@ This document summarizes the security controls implemented in `core-banking` (`m
   - Keys nonces as `(tenant_key, principal, nonce)` so tenants cannot collide or pre-exhaust each other's nonces.
   - Uses 16 lock-sharded buckets hashed by `tenant_key` with `O(1)` per-tenant counters (`MAX_REPLAY_ENTRIES_PER_TENANT = 10_000`) and opportunistic pruning at 80% capacity.
   - Exposes a pluggable `ReplayStore` trait for plugging in a shared Redis backend on multi-pod Kubernetes deployments.
-- **Signed RBAC (`Role`):** Supports `customer` (default least privilege), `ops_agent`, `ops_approver`, `scheme_webhook`, `migration_admin`, and `platform_admin`. Enforced across privileged routes including tenant registration (pinned to `tenant_key == "platform"`), `open_account` with `initial_funding`, `submit_change_request`, migration staging/dry-run routes, ops/admin actions, and scheme webhooks.
+- **Signed RBAC (`Role`):** Supports `customer` (default least privilege), `ops_agent`, `ops_approver`, `scheme_webhook`, `migration_admin`, `platform_admin`, `aml_analyst`, `fraud_analyst`, `reconciliation_analyst`, `compliance_officer`, and `auditor`. Enforced across privileged routes in `corebank-backend` and mirrored at the BFF layer (`backoffice/src/rbac.mjs`).
+- **Back Office BFF boundary (`backoffice/`):** Terminates browser sessions with `HttpOnly; SameSite=Strict` cookies, CSRF protection, and a 5-minute step-up MFA grant (`x-step-up: verified`); `AUTH_HMAC_SECRET` never reaches the browser.
 - **Customer object-level access (`verify_account_access`):** Verifies both tenant ownership and customer owner/active-mandate access on account reads/writes and `GET /v1/payments/{id}`, returning uniform **`404 Not Found`** on cross-tenant or unauthorized access to prevent resource enumeration.
 - **Step-up authentication:** High-risk actions (e.g., fraud hold release) require signed `x-step-up: verified`.
 

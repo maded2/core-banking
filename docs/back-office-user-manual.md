@@ -1,0 +1,155 @@
+# Core Banking Back Office — User Manual
+
+This manual is for bank operations staff, AML/compliance analysts, auditors, and migration administrators using the **Core Banking Back Office** web console (`backoffice/`).
+
+Related documentation: [back-office-spec.md](back-office-spec.md) · [back-office-admin-guide.md](back-office-admin-guide.md)
+
+---
+
+## 1. Signing In & Session Basics
+
+1. Open the Back Office URL provided by your administrator (local default: `http://127.0.0.1:4000`).
+2. Enter your **Operator Principal** (your staff ID), **Tenant Key** (e.g., `platform`), and assigned **Role**:
+   - `ops_agent` — Operations Agent (maker): accounts, payments, freezes, batches, schedules
+   - `ops_approver` — Operations Approver (checker): dual-control approvals, unfreeze, hold release, recalls, overrides, audit read
+   - `aml_analyst` — AML & Sanctions Analyst: screening review/override (non-partner), fraud holds/freezes, fraud rules
+   - `fraud_analyst` — Fraud Operations Analyst: fraud holds/freezes, unfreeze, fraud rules (no AML override or recall)
+   - `reconciliation_analyst` — Reconciliation & Treasury Analyst: read-only accounts, payments, recon breaks, funding positions
+   - `compliance_officer` — Compliance Officer / MLRO: AML override, fraud rules, change approval, audit read/export, integrity verify
+   - `auditor` — Auditor (read-only): full read access, audit export (SHA-256), and integrity verification
+   - `platform_admin` — Platform Administrator: full administrative access
+   - `migration_admin` — Migration Cut-Over Admin: migration dry-run and step-up commit
+3. Click **Sign In**.
+
+> **Session security:** Sessions expire automatically after **15 minutes of inactivity** or **8 hours total**. When your session expires, you will be prompted to sign in again.
+
+---
+
+## 2. Global Navigation & Controls
+
+| Control | Location | Purpose |
+|---|---|---|
+| **Environment Badge** | Top bar | Shows the active environment (`LOCAL`, `STAGING`, `PROD`). Always confirm before making changes. |
+| **Tenant Switcher** | Top bar | Enter a `tenant_key` and click **Switch**. Switching clears your selected account and resets any active Step-Up MFA grant. |
+| **Step-Up Badge / Button** | Top bar & sidebar | High-risk actions require **Step-Up MFA** (`Verify Step-Up MFA`). Once verified, the badge turns green for **5 minutes**. |
+| **Refresh** | Top bar | Reloads the active tab from `corebank-backend`. |
+| **Sign Out** | Sidebar footer | Ends your session and clears session cookies immediately. |
+
+### When Is Step-Up MFA Required?
+Click **Verify Step-Up MFA** in the sidebar and enter your 6-digit MFA code (in local dev mode, any value is accepted) before performing any of these actions:
+- **Unfreezing** a frozen account
+- **Releasing** a fraud hold
+- **Overriding** a non-partner AML/sanctions screening block
+- **Requesting** a payment recall
+- **Updating** fraud control settings
+- **Approving** a Change Authority (maker-checker) request
+- **Committing** a migration batch
+
+---
+
+## 3. Account Management (`Accounts` tab)
+
+### 3.1 Viewing Accounts
+- The **Accounts** table lists tenant-scoped accounts with Account ID, Identifier, Product Code, Status (`open`, `frozen`, `dormant`, `closed`), Active Holds count, and Opened Date.
+- Click **Inspect** on any row to open the **Account Detail** panel below.
+
+### 3.2 Account Detail Panel
+- **Summary:** Status, product code, and operating instructions (`any` vs. `all` joint approval).
+- **Recent Movements:** Shows exact decimal amounts, currency, direction (`credit`/`debit`), lifecycle status, booking date, and immutable `chain_seq`.
+- **Holds & Freezes:** Displays active/historical holds (kind, amount, currency, status, expiry timestamp) and freeze count.
+
+### 3.3 Freezing & Unfreezing an Account
+- **Freeze:** Click **Freeze Account**, enter a mandatory reason. The account is frozen with `scope: full` for 24 hours and logged to `audit_log`.
+- **Unfreeze:** Verify **Step-Up MFA**, click **Unfreeze Account (Step-Up)**, and enter a mandatory reason.
+
+### 3.4 Verifying Ledger Integrity
+1. In the **Account Detail** panel, enter the currency (e.g., `USD`).
+2. Click **Verify Integrity**.
+3. The console calls `POST /api/v1/accounts/{id}/integrity/verify` to check contiguous `chain_seq`, `tip_mac`, and HMAC signatures:
+   - **Verified:** Displays the number of checked movements and `tip_seq`.
+   - **INTEGRITY FAILURE:** Stop operations on the account and escalate immediately to your administrator following the runbook in [back-office-admin-guide.md](back-office-admin-guide.md).
+
+---
+
+## 4. Payment Operations & Reconciliation (`Payments & Recon` tab)
+
+### 4.1 Reconciliation Breaks
+Displays read-only discrepancies detected between scheme/payment state and the ledger:
+- **`reservation_not_captured`:** Payment completed on the scheme side, but the ledger capacity reservation is still held.
+- **`reservation_not_released`:** Payment failed on the scheme side, but the ledger reservation is still held.
+- **`overdue_pending`:** Payment is still `pending` past its `expected_by` timestamp.
+
+### 4.2 Payments Queue & Recalls
+- Inspect payment status (`pending`, `completed`, `failed`), active hold badge, and `expected_by` timestamp.
+- To request a recall: verify **Step-Up MFA**, click **Recall**, and enter a justification. (A recall records a `recall_request` event; it does not directly reverse finalized scheme settlement.)
+
+### 4.3 Funding Positions
+Shows per-currency available liquidity, whether the route is confirmed, and the funding partner.
+
+### 4.4 Bulk Payment Batches
+1. Enter the source **Account ID** and **Currency**.
+2. Paste a JSON array of items (`1` to `100` items max):
+   ```json
+   [{"beneficiary_id": "<uuid>", "amount": "25.00", "reference": "inv-001"}]
+   ```
+3. Click **Submit Batch**. The BFF automatically attaches an `Idempotency-Key` so retries do not duplicate the batch.
+
+### 4.5 Recurring Schedules
+1. Enter an **Account ID** and click **Load Schedules**.
+2. Use **Skip** to skip the next occurrence or **Cancel** to cancel an active schedule.
+
+---
+
+## 5. AML, Sanctions Screening & Fraud Controls (`AML & Fraud` tab)
+
+### 5.1 Screening Decisions Queue
+Every screening decision displays its **Origin** (`ours`, `scheme`, or `funding_partner`), **Decision** (`block` / `allow`), and **Reason Code**:
+- **`ours` / `scheme` blocks:** Clearable by authorized roles (`aml_analyst`, `ops_approver`, `platform_admin`). Verify **Step-Up MFA**, click **Override (Step-Up)**, and enter a mandatory justification. Overrides are permanently recorded in `screening_overrides` and `audit_log`.
+- **`funding_partner` blocks:** **Hard stop (Non-Overridable).** The override button is disabled in the UI and refused with `409 Conflict` by the backend. Do not attempt to bypass; escalate to Compliance / MLRO.
+
+### 5.2 Fraud Holds Queue
+Displays cross-account holds (`first_time_beneficiary`, `velocity`, `unusual_amount`, `deposit_hold`, `migration_hold`) with amount, status, and expiry timestamp. Holds automatically lapse after their disclosed expiry cap (default `72` hours).
+
+### 5.3 Fraud Control Settings
+- If no settings exist, the console displays: **"Controls are inert until configured."**
+- Select a setting key (`hold_expiry_hours`, `first_time_beneficiary_hold`, `velocity_max_payments_per_day`, or `unusual_amount_thresholds`), enter a valid JSON value (e.g., `48`, `true`, or `{"USD":"5000"}`), verify **Step-Up MFA**, and click **Save (Step-Up)**.
+
+---
+
+## 6. Audit Trail & Governance (`Audit & Governance` tab)
+
+### 6.1 Searching & Exporting the Audit Trail
+- The **Audit Trail** table displays immutable UTC records (`When`, `Actor`, `Action`, `Entity`, `Reason`).
+- To export: choose **From** and **To** dates (max 366-day range) and **Format** (`CSV` or `JSON`), then click **Download Export**.
+- The console displays the **`X-Content-SHA256`** checksum returned by the backend. Save this checksum alongside the downloaded file for auditor evidence. Every export automatically records an `audit_log_exported` entry in `audit_log`.
+
+### 6.2 Change Authority (Maker-Checker)
+- Displays pending, applied, and rejected `tenant_change_requests`.
+- Authorized approvers can verify **Step-Up MFA** and click **Approve (Step-Up)** on pending requests. Self-approval (`approver == maker`) is blocked by the backend.
+
+### 6.3 Disputes & Reimbursement Claims
+- Read-only operational queues showing open transaction disputes and reimbursement claims for the active tenant.
+
+---
+
+## 7. Migration Cut-Over (`Migration` tab)
+
+Restricted to **`migration_admin`**:
+1. Enter the **Batch ID**.
+2. Click **Run Dry-Run Parity Gate** to verify staged openings, control totals, and tolerances. Inspect the JSON output for any variance.
+3. Once parity passes, verify **Step-Up MFA** and click **Commit Batch (Step-Up)** to atomically commit the migration batch.
+
+---
+
+## 8. Common Error Messages
+
+Errors display in the red banner at the top of the screen with a **`req <id>`** correlation ID. Share that ID with support/engineering when escalating.
+
+| Error | Meaning | What to Do |
+|---|---|---|
+| `401 Unauthorized` | Session expired or missing login. | Sign out and sign back in. |
+| `403 Forbidden: step-up authentication required` | Action requires fresh MFA. | Click **Verify Step-Up MFA** and retry. |
+| `403 Forbidden: role '...' is not permitted` | Your role cannot perform this action. | Request a colleague with the required role or contact your admin. |
+| `404 Not Found` | Resource does not exist or belongs to another tenant. | Verify the active **Tenant** in the top bar and the resource UUID. |
+| `409 Conflict` | Domain refusal (e.g., `funding_partner` hard stop, already frozen, expired hold). | Read the detail message; hard stops cannot be overridden. |
+| `502 Upstream error` | BFF could not reach `corebank-backend`. | Contact your administrator to verify backend connectivity. |

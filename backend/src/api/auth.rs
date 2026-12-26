@@ -199,6 +199,17 @@ mod tests {
             Role::MigrationAdmin
         );
         assert_eq!(Role::parse("platform_admin").unwrap(), Role::PlatformAdmin);
+        assert_eq!(Role::parse("aml_analyst").unwrap(), Role::AmlAnalyst);
+        assert_eq!(Role::parse("fraud_analyst").unwrap(), Role::FraudAnalyst);
+        assert_eq!(
+            Role::parse("reconciliation_analyst").unwrap(),
+            Role::ReconciliationAnalyst
+        );
+        assert_eq!(
+            Role::parse("compliance_officer").unwrap(),
+            Role::ComplianceOfficer
+        );
+        assert_eq!(Role::parse("AUDITOR").unwrap(), Role::Auditor);
         assert!(Role::parse("superadmin").is_err());
     }
 
@@ -264,6 +275,11 @@ pub enum Role {
     SchemeWebhook,
     MigrationAdmin,
     PlatformAdmin,
+    AmlAnalyst,
+    FraudAnalyst,
+    ReconciliationAnalyst,
+    ComplianceOfficer,
+    Auditor,
 }
 
 impl Role {
@@ -275,6 +291,11 @@ impl Role {
             Role::SchemeWebhook => "scheme_webhook",
             Role::MigrationAdmin => "migration_admin",
             Role::PlatformAdmin => "platform_admin",
+            Role::AmlAnalyst => "aml_analyst",
+            Role::FraudAnalyst => "fraud_analyst",
+            Role::ReconciliationAnalyst => "reconciliation_analyst",
+            Role::ComplianceOfficer => "compliance_officer",
+            Role::Auditor => "auditor",
         }
     }
 
@@ -286,6 +307,11 @@ impl Role {
             "scheme_webhook" => Ok(Role::SchemeWebhook),
             "migration_admin" => Ok(Role::MigrationAdmin),
             "platform_admin" => Ok(Role::PlatformAdmin),
+            "aml_analyst" => Ok(Role::AmlAnalyst),
+            "fraud_analyst" => Ok(Role::FraudAnalyst),
+            "reconciliation_analyst" => Ok(Role::ReconciliationAnalyst),
+            "compliance_officer" => Ok(Role::ComplianceOfficer),
+            "auditor" => Ok(Role::Auditor),
             other => Err(ApiError::unauthorized(format!(
                 "invalid x-role header '{other}'"
             ))),
