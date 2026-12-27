@@ -71,7 +71,7 @@ pub fn sign_command_bytes(secret: &[u8], payload: &[u8]) -> String {
 
 /// C-5: verify hex HMAC-SHA256 signature over serialized `CommandEnvelope` bytes.
 pub fn verify_command_bytes(secret: &[u8], payload: &[u8], sig_hex: &str) -> bool {
-    if !sig_hex.len().is_multiple_of(2) {
+    if !sig_hex.is_ascii() || !sig_hex.len().is_multiple_of(2) {
         return false;
     }
     let Some(sig_bytes) = (0..sig_hex.len())

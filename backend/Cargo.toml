@@ -1,10 +1,14 @@
+[workspace]
+members = ["."]
+exclude = ["fuzz"]
+
 [package]
 name = "corebank-backend"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "migrate", "rust_decimal", "chrono", "uuid"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "json", "rust_decimal", "chrono", "uuid"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -24,3 +28,5 @@ sha2 = "0.10"
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+arbitrary = { version = "1", features = ["derive"] }

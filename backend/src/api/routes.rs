@@ -434,11 +434,11 @@ fn build_router(
             "/v1/migration/batches/{id}/exceptions",
             post(declare_migration_exception),
         )
-        .layer(middleware::from_fn(set_security_headers))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::api::auth::verify_signed_request,
         ))
+        .layer(middleware::from_fn(set_security_headers))
         .layer(middleware::from_fn_with_state(state.clone(), track_metrics))
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(TimeoutLayer::with_status_code(

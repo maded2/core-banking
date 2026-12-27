@@ -32,7 +32,7 @@ const CUSTOMER_PII_FIELDS = [
   "segment",
 ];
 
-function parseCsvLine(line) {
+export function parseCsvLine(line) {
   const out = [];
   let cur = "";
   let inQuotes = false;
@@ -60,7 +60,7 @@ function parseCsvLine(line) {
   return out;
 }
 
-function loadCustomerDirectory(csvPath = DEFAULT_CUSTOMERS_CSV) {
+export function loadCustomerDirectory(csvPath = DEFAULT_CUSTOMERS_CSV) {
   const map = new Map();
   if (!fs.existsSync(csvPath)) return map;
   const lines = fs.readFileSync(csvPath, "utf8").split(/\r?\n/).filter(Boolean);
@@ -136,16 +136,37 @@ function sendProblem(res, status, title, detail, requestId) {
   );
 }
 
-function parseCookies(cookieHeader = "") {
-  const out = {};
-  for (const part of cookieHeader.split(";")) {
+export function parseCookies(cookieHeader = "") {
+  const out = Object.create(null);
+  for (const part of String(cookieHeader).split(";")) {
     const idx = part.indexOf("=");
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
+    if (!k) continue;
     const v = part.slice(idx + 1).trim();
-    out[k] = decodeURIComponent(v);
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
+}
+
+function parseJsonObject(rawBuf) {
+  const text = rawBuf.toString("utf8").trim();
+  if (!text) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const err = new Error("INVALID_JSON");
+    throw err;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("INVALID_JSON");
+  }
+  return parsed;
 }
 
 async function readBody(req) {
@@ -296,7 +317,7 @@ export function createBffServer(config = {}) {
           );
         }
         const raw = await readBody(req);
-        const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+        const body = parseJsonObject(raw);
         const principal = String(body.principal ?? "").trim();
         const tenantKey = String(body.tenant_key ?? "platform").trim();
         const role = String(body.role ?? "ops_approver").trim().toLowerCase();
@@ -353,7 +374,7 @@ export function createBffServer(config = {}) {
         if (req.headers["x-csrf-token"] !== active.session.csrfToken) {
           return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId);
         }
-        const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+        const body = parseJsonObject(await readBody(req));
         const tenantKey = String(body.tenant_key ?? "").trim();
         if (!tenantKey) {
           return sendProblem(res, 400, "Bad request", "tenant_key is required.", requestId);
@@ -397,7 +418,7 @@ export function createBffServer(config = {}) {
             requestId,
           );
         }
-        const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+        const body = parseJsonObject(await readBody(req));
         if (typeof body.code === "string" && body.code.trim().length > 0) {
           active.session.stepUpUntil = Date.now() + STEP_UP_TTL_MS;
           return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) });
@@ -418,7 +439,12 @@ export function createBffServer(config = {}) {
             requestId,
           );
         }
-        const partyId = decodeURIComponent(pathname.slice("/api/customers/".length)).trim();
+        let partyId;
+        try {
+          partyId = decodeURIComponent(pathname.slice("/api/customers/".length)).trim();
+        } catch {
+          return sendProblem(res, 400, "Bad request", "Malformed customer identifier encoding.", requestId);
+        }
         const directory = loadCustomerDirectory(process.env.CUSTOMERS_CSV_PATH || DEFAULT_CUSTOMERS_CSV);
         const customer = directory.get(partyId);
         if (!customer) {
@@ -514,6 +540,9 @@ export function createBffServer(config = {}) {
     } catch (err) {
       if (err && err.message === "REQUEST_TOO_LARGE") {
         return sendProblem(res, 413, "Payload too large", "Body exceeds 1 MiB.", requestId);
+      }
+      if (err && err.message === "INVALID_JSON") {
+        return sendProblem(res, 400, "Bad request", "Request body must be a valid JSON object.", requestId);
       }
       return sendProblem(
         res,

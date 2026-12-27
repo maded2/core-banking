@@ -22,15 +22,15 @@ with `256,000` capacity / `10,000` per-tenant cap, per-job scheduler advisory
 locks incl. daily interest accrual & month-end capitalisation, DR-13/DR-14/DR-16
 domain completeness, TR-22 async pre-acceptance checks, and TR-24 DB-backed
 dead-letter queue with Back Office UI controls).
-Suite: **444 tests** (**87 suites**; 428 integration + 16 unit) + **4** Back
-Office BFF tests, `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings`
+Suite: **464 tests** (**91 suites**; 448 integration & property/stateful fuzzing + 16 unit, plus `backend/fuzz/` libFuzzer targets) + **11** Back
+Office BFF & fuzzing tests, `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings`
 0 warnings, `make db-security-verify` 12/12 checks passing.
-Coverage (`2026-12-26`): Rust workspace **80.45%** lines (`14,828 / 18,432`),
-**75.04%** regions, **72.45%** functions (`cargo llvm-cov --workspace --all-targets`,
-gate `>= 80%`) — domain `service/` **90.73%** (`11,316 / 12,472` lines), `api/`
-**66.12%** (`auth.rs` `90.91%`), `workers/` **44.14%** (`scheduler.rs` `78.19%`);
-Back Office BFF **78.82%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `97.92%`,
-`server.mjs` `64.93%`).
+Coverage (`2026-12-27`): Rust workspace **90.57%** lines (`16,694 / 18,432`),
+**84.21%** regions, **80.51%** functions (`cargo llvm-cov --workspace --all-targets`,
+gate `>= 80%`) — domain `service/` **91.07%** (`11,358 / 12,472` lines), `api/`
+**95.09%** (`routes.rs` `97.40%`, `auth.rs` `94.55%`, `backoffice.rs` `92.97%`), `workers/` **91.31%** (`outbox_relay.rs` `92.00%`, `command_bus.rs` `91.69%`, `scheduler.rs` `88.83%`);
+Back Office BFF **95.25%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `100.00%`,
+`server.mjs` `92.21%`).
 The open questions below remain open — none blocks core delivery.
 
 **R1–R13 remediation series (ATDD, RED→GREEN→REFACTOR):** completed after the

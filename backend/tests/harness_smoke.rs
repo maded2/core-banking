@@ -33,15 +33,24 @@ async fn harness_creates_isolated_schema_with_core_tables() {
         );
     }
 
-    // Isolation: another schema must not see these tables.
+    // Isolation: the tables live in this test's private schema, never in
+    // `public` (which may legitimately hold a dev/replay copy of the ledger,
+    // so assert on the pinned schema rather than on `public` being empty).
+    let current: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_ne!(current, "public");
+    assert_eq!(current, db.schema_name());
     let row = sqlx::query(
         "SELECT count(*)::int AS n FROM information_schema.tables \
-         WHERE table_schema = 'public' AND table_name = 'movements'",
+         WHERE table_schema = $1 AND table_name = 'movements'",
     )
+    .bind(&current)
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(row.try_get::<i32, _>("n").unwrap(), 0);
+    assert_eq!(row.try_get::<i32, _>("n").unwrap(), 1);
 }
 
 #[tokio::test]

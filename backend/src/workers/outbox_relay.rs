@@ -280,7 +280,7 @@ pub(crate) fn build_pulsar_ws_request(
     Ok(req)
 }
 
-pub(crate) fn admin_to_ws_base(admin_url: &str) -> String {
+pub fn admin_to_ws_base(admin_url: &str) -> String {
     let base = admin_url.trim_end_matches('/');
     if let Some(rest) = base.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -291,7 +291,7 @@ pub(crate) fn admin_to_ws_base(admin_url: &str) -> String {
     }
 }
 
-pub(crate) fn encode_base64(input: &[u8]) -> String {
+pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -315,7 +315,7 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
+pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
     fn val(b: u8) -> std::result::Result<u32, Error> {
         match b {
             b'A'..=b'Z' => Ok(u32::from(b - b'A')),

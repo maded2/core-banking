@@ -140,8 +140,8 @@ outboxing.
 
 | Metric | Value |
 |---|---|
-| Tests | **444** (across **87 suites**: 428 PostgreSQL integration + 16 unit, including P0–P2 hardening, P4 HTTP/worker suites, Back Office Phase 1–3 suites, R1–R13 remediation suites, and DOM-01..DOM-05 suites) + **4** Back Office BFF tests + **12/12** DB security checks (`make db-security-verify`) |
-| Code Coverage | **80.45%** Rust workspace line coverage (`14,828 / 18,432` lines; `75.04%` regions; `72.45%` functions via `cargo llvm-cov --workspace --all-targets`, gate `>= 80%`) — **90.73%** across domain `service/` (`11,316 / 12,472` lines), `66.12%` `api/` (`auth.rs` `90.91%`), `44.14%` `workers/` (`scheduler.rs` `78.19%`); Back Office BFF **78.82%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `97.92%`, `server.mjs` `64.93%`) |
+| Tests | **464** (across **91 suites**: 448 PostgreSQL integration & property/stateful fuzzing + 16 unit, plus `backend/fuzz/` libFuzzer targets) + **11** Back Office BFF & fuzzing tests + **12/12** DB security checks (`make db-security-verify`) |
+| Code Coverage | **90.57%** Rust workspace line coverage (`16,694 / 18,432` lines; `84.21%` regions; `80.51%` functions via `cargo llvm-cov --workspace --all-targets`, gate `>= 80%`) — **91.07%** across domain `service/` (`11,358 / 12,472` lines), **95.09%** `api/` (`routes.rs` `97.40%`, `auth.rs` `94.55%`, `backoffice.rs` `92.97%`), **91.31%** `workers/` (`outbox_relay.rs` `92.00%`, `command_bus.rs` `91.69%`, `scheduler.rs` `88.83%`); Back Office BFF **95.25%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `100.00%`, `server.mjs` `92.21%`) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
 | Schema & Migrations | 59 tables via `sqlx::migrate!` (`backend/migrations/0001..0017`); migrations are the single source of truth (verified against `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; fail-closed RLS on 28 tables |
@@ -173,8 +173,9 @@ Prerequisites: Rust toolchain and Docker (postgres:16 + Pulsar via `make up`). `
 
 ```bash
 make up                  # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
-make test                # cargo test against PostgreSQL (444 tests)
-make test-backoffice     # Back Office BFF & RBAC tests (4 tests)
+make test                # cargo test against PostgreSQL (464 tests)
+make test-backoffice     # Back Office BFF, RBAC & fuzzing tests (11 tests)
+make fuzz-test           # property/stateful Rust fuzzing + Back Office fuzzing suites
 make db-security-verify  # bootstrap 3 DB roles and verify immutability + RLS (12/12 checks)
 make check               # cargo fmt --check + cargo clippy --all-targets -- -D warnings
 make build               # cargo build

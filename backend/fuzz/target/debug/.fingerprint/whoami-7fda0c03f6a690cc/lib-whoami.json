@@ -1,0 +1,1 @@
+{"rustc":12211934750107851607,"features":"[]","declared_features":"[\"default\", \"web\", \"web-sys\"]","target":6559739441168827132,"profile":10911644386726397056,"path":3149909903101219361,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"debug/.fingerprint/whoami-7fda0c03f6a690cc/dep-lib-whoami","checksum":false}}],"rustflags":[],"config":2069994364910194474,"compile_kind":0}

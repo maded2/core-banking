@@ -63,6 +63,9 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           lockfile: backend/Cargo.lock
+          # Lockfile-only false positives (sqlx-mysql/sqlx-sqlite never compiled);
+          # see backend/.cargo/audit.toml for the justification.
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
 
   coverage:
     # R13: coverage gate — the suite is the evidence, so it is measured.
@@ -95,7 +98,7 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action/cargo-llvm-cov@v2
 
-      # Measured baseline (2026-12-26): 80.45% workspace line coverage (90.73% domain service/) across 444 tests.
+      # Measured baseline (2026-12-27): 90.57% workspace line coverage (91.07% service/, 95.09% api/, 91.31% workers/) across 464 tests.
       - name: Coverage gate (>= 80% lines)
         env:
           DATABASE_URL: postgres://corebank:corebank_dev@localhost:5432/corebank

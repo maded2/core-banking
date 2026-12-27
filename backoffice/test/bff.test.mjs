@@ -308,3 +308,237 @@ test("BFF fails closed in production mode (missing secret, step-up, tenant switc
     server.close();
   }
 });
+
+test("BFF covers healthz, session, SSE, customer PII CSV, static SPA, proxy headers, and error paths", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-bo-test-"));
+  const csvPath = path.join(tmpDir, "customers.csv");
+  fs.writeFileSync(
+    csvPath,
+    [
+      "customer_id,customer_ref,locale,first_name,last_name,email,dob,address,city,postcode,segment,salary,rent",
+      'party-1,REF-1,en-GB,"Jane ""J""",Doe,jane@example.test,1990-01-02,"10, Downing St",London,SW1A 2AA,retail,95000,2000',
+    ].join("\n"),
+    "utf8",
+  );
+  const prevCsv = process.env.CUSTOMERS_CSV_PATH;
+  process.env.CUSTOMERS_CSV_PATH = csvPath;
+
+  let failUpstream = false;
+  const captured = [];
+  const server = createBffServer({
+    apiUrl: "http://upstream.test/",
+    authSecret: "0123456789abcdef0123456789abcdef",
+    allowDevLogin: true,
+    cookieSecure: true,
+    fetchImpl: async (url, init) => {
+      if (failUpstream) {
+        throw new Error("connection refused");
+      }
+      captured.push({ url, init });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 201,
+        headers: {
+          "content-type": "application/json",
+          "x-content-sha256": "deadbeef",
+          "x-request-id": "upstream-req-1",
+        },
+      });
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. /healthz and unauthenticated /api/auth/session + /api/events + /api/customers
+    let res = await fetch(`${base}/healthz`, { headers: { "x-request-id": "custom-req-42" } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-request-id"), "custom-req-42");
+    assert.deepEqual(await res.json(), { status: "ok" });
+
+    res = await fetch(`${base}/api/auth/session`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { authenticated: false });
+
+    res = await fetch(`${base}/api/events`);
+    assert.equal(res.status, 401);
+
+    res = await fetch(`${base}/api/customers/party-1`);
+    assert.equal(res.status, 401);
+
+    res = await fetch(`${base}/api/auth/tenant`, { method: "POST", body: "{}" });
+    assert.equal(res.status, 401);
+
+    res = await fetch(`${base}/api/auth/step-up`, { method: "POST", body: "{}" });
+    assert.equal(res.status, 401);
+
+    // Unauthenticated logout succeeds idempotently
+    res = await fetch(`${base}/api/auth/logout`, { method: "POST" });
+    assert.equal(res.status, 200);
+
+    // 2. Invalid login payloads (empty principal, unknown role, malformed JSON) -> 400
+    res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principal: "", tenant_key: "platform", role: "ops_approver" }),
+    });
+    assert.equal(res.status, 400);
+
+    res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not-json",
+    });
+    assert.equal(res.status, 400);
+
+    // Valid login with cookieSecure=true sets `Secure` cookie attribute
+    res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principal: "ops-1", tenant_key: "platform", role: "ops_approver" }),
+    });
+    assert.equal(res.status, 200);
+    const setCookie = res.headers.get("set-cookie");
+    assert.match(setCookie, /Secure/);
+    const cookie = setCookie.split(";")[0];
+    const sess = await res.json();
+
+    // Authenticated /api/auth/session
+    res = await fetch(`${base}/api/auth/session`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).authenticated, true);
+
+    // 3. SSE /api/events stream emits initial `event: connected` frame
+    const ac = new AbortController();
+    res = await fetch(`${base}/api/events`, { headers: { cookie }, signal: ac.signal });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /text\/event-stream/);
+    const reader = res.body.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value);
+    assert.match(firstChunk, /event: connected/);
+    ac.abort();
+
+    // 4. Step-up empty code -> 400; tenant switch empty tenant_key -> 400; bad CSRF -> 403
+    res = await fetch(`${base}/api/auth/step-up`, {
+      method: "POST",
+      headers: { cookie, "x-csrf-token": sess.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ code: "   " }),
+    });
+    assert.equal(res.status, 400);
+
+    res = await fetch(`${base}/api/auth/tenant`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ tenant_key: "t2" }),
+    });
+    assert.equal(res.status, 403);
+
+    res = await fetch(`${base}/api/auth/tenant`, {
+      method: "POST",
+      headers: { cookie, "x-csrf-token": sess.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ tenant_key: "  " }),
+    });
+    assert.equal(res.status, 400);
+
+    // 5. Customer PII CSV directory sanitizes non-OpenAPI fields (salary/rent) & returns 404/400
+    res = await fetch(`${base}/api/customers/party-1`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    const cust = await res.json();
+    assert.equal(cust.first_name, 'Jane "J"');
+    assert.equal(cust.address, "10, Downing St");
+    assert.equal(cust.salary, undefined);
+    assert.equal(cust.rent, undefined);
+
+    res = await fetch(`${base}/api/customers/unknown-party`, { headers: { cookie } });
+    assert.equal(res.status, 404);
+
+    res = await fetch(`${base}/api/customers/%E0%A4%A`, { headers: { cookie } });
+    assert.equal(res.status, 400);
+
+    // 6. Proxy mutation forwards Idempotency-Key, body, x-content-sha256, x-request-id, and handles 413 & 502
+    res = await fetch(`${base}/api/v1/accounts/00000000-0000-0000-0000-000000000001/freeze?notify=1`, {
+      method: "POST",
+      headers: {
+        cookie,
+        "x-csrf-token": sess.csrf_token,
+        "idempotency-key": "bo-idem-99",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "fraud", scope: "full", duration_hours: 24 }),
+    });
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.get("x-content-sha256"), "deadbeef");
+    assert.equal(res.headers.get("x-request-id"), "upstream-req-1");
+    assert.equal(captured[0].init.headers["idempotency-key"], "bo-idem-99");
+
+    // Proxy mutation without CSRF -> 403
+    res = await fetch(`${base}/api/v1/accounts/00000000-0000-0000-0000-000000000001/freeze`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(res.status, 403);
+
+    // Oversized > 1 MiB body -> 413
+    const huge = Buffer.alloc(1024 * 1024 + 32, 0x61);
+    res = await fetch(`${base}/api/v1/accounts/00000000-0000-0000-0000-000000000001/freeze`, {
+      method: "POST",
+      headers: { cookie, "x-csrf-token": sess.csrf_token, "content-type": "application/json" },
+      body: huge,
+    });
+    assert.equal(res.status, 413);
+
+    // Upstream network error -> 502
+    failUpstream = true;
+    res = await fetch(`${base}/api/v1/accounts`, { headers: { cookie } });
+    assert.equal(res.status, 502);
+
+    // 7. Static SPA serving (`/`, `/styles.css`, SPA fallback, and non-GET 404)
+    res = await fetch(`${base}/`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /text\/html/);
+
+    res = await fetch(`${base}/styles.css`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /text\/css/);
+
+    res = await fetch(`${base}/spa-client-route`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /text\/html/);
+
+    res = await fetch(`${base}/unknown-post`, { method: "POST" });
+    assert.equal(res.status, 404);
+  } finally {
+    if (prevCsv === undefined) delete process.env.CUSTOMERS_CSV_PATH;
+    else process.env.CUSTOMERS_CSV_PATH = prevCsv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    server.close();
+  }
+});
+
+test("BFF production-mode guards reject dev login, dev step-up, and CSV PII lookup with 501", async () => {
+  const server = createBffServer({
+    apiUrl: "http://upstream.test",
+    authSecret: "0123456789abcdef0123456789abcdef",
+    allowDevLogin: false,
+    fetchImpl: async () => new Response("{}", { status: 200 }),
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ principal: "ops-1", tenant_key: "platform", role: "ops_approver" }),
+    });
+    assert.equal(res.status, 501);
+  } finally {
+    server.close();
+  }
+});

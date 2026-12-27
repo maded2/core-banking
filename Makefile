@@ -1,4 +1,4 @@
-.PHONY: up down ps logs psql build run test test-backoffice fmt clippy check migrate db-security-verify emu-start emu-stop
+.PHONY: up down ps logs psql build run test test-backoffice fuzz-test coverage coverage-backoffice fmt clippy check migrate db-security-verify emu-start emu-stop
 
 COMPOSE := docker compose -f dev/docker-compose.yml --env-file dev/.env
 
@@ -49,5 +49,15 @@ db-security-verify: ## bootstrap DB roles and verify immutability + RLS in cb-po
 test:
 	cargo test --manifest-path backend/Cargo.toml
 
-test-backoffice: ## run Back Office BFF unit & RBAC tests
+test-backoffice: ## run Back Office BFF unit, RBAC & fuzzing tests
 	cd backoffice && npm test
+
+fuzz-test: ## run Rust property/stateful fuzzing suites and Back Office fuzzing tests
+	cargo test --manifest-path backend/Cargo.toml --test fuzz_properties --test fuzz_http_and_stateful_ledger
+	cd backoffice && node --test test/fuzz.test.mjs
+
+coverage: ## measure Rust workspace coverage (CI gate >= 80% lines)
+	cargo llvm-cov --manifest-path backend/Cargo.toml --workspace --all-targets --no-fail-fast --fail-under-lines 80 --summary-only
+
+coverage-backoffice: ## measure Back Office BFF test coverage
+	cd backoffice && node --test --experimental-test-coverage test/*.test.mjs
