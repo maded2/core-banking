@@ -26,7 +26,7 @@ pub struct BeneficiaryView {
 }
 
 pub async fn add_beneficiary(pool: &PgPool, req: AddBeneficiaryRequest) -> Result<BeneficiaryView> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let out = add_beneficiary_as(&mut tx, req).await?;
     tx.commit().await?;
     Ok(out)

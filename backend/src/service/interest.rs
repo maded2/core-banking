@@ -501,7 +501,7 @@ pub async fn settle_accrued_on_closure(
     pool: &PgPool,
     req: SettleRequest,
 ) -> Result<Option<Posting>> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let out = settle_accrued_on_closure_tx(&mut tx, req).await?;
     tx.commit().await?;
     Ok(out)
@@ -571,7 +571,7 @@ async fn post_accrued(
     mode: PostingMode,
     actor: &str,
 ) -> Result<Option<Posting>> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let out = post_accrued_tx(&mut tx, account_id, currency, period_end, mode, actor).await?;
     tx.commit().await?;
     Ok(out)
@@ -958,7 +958,7 @@ pub async fn restate_accrual(pool: &PgPool, req: RestateRequest) -> Result<Uuid>
     let effective_date: NaiveDate = target.try_get("accrual_date")?;
 
     let adjustment_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     // A restatement inside a month that has been capitalised would change
     // interest already paid: refuse until reverse_posting unwinds it.
     let capitalised: Vec<Uuid> = sqlx::query_scalar(
@@ -1025,7 +1025,7 @@ pub async fn reverse_posting(pool: &PgPool, req: ReversePostingRequest) -> Resul
 
     let adjustment_id = Uuid::now_v7();
     let movement_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     let posting = sqlx::query(
         "SELECT account_id, currency, net, movement_id FROM interest_postings \
@@ -1141,4 +1141,46 @@ pub async fn reverse_posting(pool: &PgPool, req: ReversePostingRequest) -> Resul
         movement_id,
         amount: net,
     })
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_days_in_month_bounds_and_leap_years() {
+        let year: i32 = kani::any();
+        let month: u32 = kani::any();
+        kani::assume((1900..=2200).contains(&year));
+        kani::assume((1..=12).contains(&month));
+        let days = days_in_month(year, month);
+        assert!((28..=31).contains(&days));
+        if month == 2 {
+            let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            assert_eq!(days, if is_leap { 29 } else { 28 });
+        }
+    }
+
+    #[kani::proof]
+    fn verify_marginal_tier_base_non_negative_and_bounded() {
+        let bal_minor: i64 = kani::any();
+        let cap1_minor: i64 = kani::any();
+        let r1_bps: i64 = kani::any();
+        let r2_bps: i64 = kani::any();
+        kani::assume((0..=1_000_000_00).contains(&bal_minor));
+        kani::assume((0..=1_000_000_00).contains(&cap1_minor));
+        kani::assume((0..=2_000).contains(&r1_bps));
+        kani::assume((0..=2_000).contains(&r2_bps));
+
+        let balance = Decimal::new(bal_minor, 2);
+        let cap1 = Decimal::new(cap1_minor, 2);
+        let r1 = Decimal::new(r1_bps, 4);
+        let r2 = Decimal::new(r2_bps, 4);
+        let bands = [(Some(cap1), r1), (None, r2)];
+
+        let (base, _) = tier_base("marginal", &bands, balance).expect("valid marginal bands");
+        let max_rate = if r1 > r2 { r1 } else { r2 };
+        assert!(base >= Decimal::ZERO);
+        assert!(base <= balance * max_rate);
+    }
 }

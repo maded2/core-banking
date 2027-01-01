@@ -283,4 +283,14 @@ if [[ "${worker_flags}" != "true,true" ]]; then
 fi
 echo "PASS: corebank_worker has LOGIN and BYPASSRLS enabled"
 
+# Verify full-schema RLS coverage (58/59 tables; only scheme_status_mappings is global).
+rls_table_count="$(
+  run_admin_sql -t -A -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname <> '_sqlx_migrations' AND c.relrowsecurity = true" | tr -d '[:space:]'
+)"
+if [[ "${rls_table_count}" != "58" ]]; then
+  echo "FAIL: expected 58 RLS-enabled tables in public schema, got '${rls_table_count}'" >&2
+  exit 1
+fi
+echo "PASS: 58/59 public tables enforce Row-Level Security (scheme_status_mappings global)"
+
 echo "==> All database security checks passed."

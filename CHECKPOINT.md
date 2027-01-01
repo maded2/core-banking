@@ -12,7 +12,7 @@ remediation (WS 2.1–2.6), Phases 1–4 production-readiness remediation,
 R1–R13 remediation series, Back Office API + zero-dependency Node.js BFF/SPA
 (`backoffice/`), 100-account synthetic replay harness (`backend/replay/`,
 `backend/examples/replay_100.rs`), and 2026-12-26 security/RLS/observability
-hardening (`sqlx::migrate!` `0001..0017`, fail-closed RLS across 28 tables
+hardening (`sqlx::migrate!` `0001..0018`, fail-closed RLS across 58 tables
 incl. `audit_log` and `command_dead_letters` + full `backoffice.rs` tenant-tx plumbing, 3-role DB
 separation `corebank_migrator`/`corebank_app`/`corebank_worker` with
 `WORKER_DATABASE_URL` + `RUN_MIGRATIONS_ONLY=true`, wired `MacKeyRing` key
@@ -22,7 +22,7 @@ with `256,000` capacity / `10,000` per-tenant cap, per-job scheduler advisory
 locks incl. daily interest accrual & month-end capitalisation, DR-13/DR-14/DR-16
 domain completeness, TR-22 async pre-acceptance checks, and TR-24 DB-backed
 dead-letter queue with Back Office UI controls).
-Suite: **464 tests** (**91 suites**; 448 integration & property/stateful fuzzing + 16 unit, plus `backend/fuzz/` libFuzzer targets) + **11** Back
+Suite: **467 tests** (**91 suites**; 451 integration & property/stateful fuzzing + 16 unit, plus `backend/fuzz/` libFuzzer targets) + **12** Back
 Office BFF & fuzzing tests, `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings`
 0 warnings, `make db-security-verify` 12/12 checks passing.
 Coverage (`2026-12-27`): Rust workspace **90.57%** lines (`16,694 / 18,432`),
@@ -31,6 +31,7 @@ gate `>= 80%`) — domain `service/` **91.07%** (`11,358 / 12,472` lines), `api/
 **95.09%** (`routes.rs` `97.40%`, `auth.rs` `94.55%`, `backoffice.rs` `92.97%`), `workers/` **91.31%** (`outbox_relay.rs` `92.00%`, `command_bus.rs` `91.69%`, `scheduler.rs` `88.83%`);
 Back Office BFF **95.25%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `100.00%`,
 `server.mjs` `92.21%`).
+Formal verification (`2027-01-01`): **16 Quint formal models** in `formal/models/` (all passing `quint typecheck`, `quint test --backend=typescript`, and 500-sample `inv_all` simulation) covering all customer transactions, ledger conservation, payments, transfers, FX, suspense, schedules, interest, fees, mandates/lifecycle, fraud hard stops, governance/RLS, disputes, closure/dormancy, and migration cut-over, plus **11 Kani proof harnesses** (`#[cfg(kani)]`) in `backend/src/`. See `docs/formal-verification.md`.
 The open questions below remain open — none blocks core delivery.
 
 **R1–R13 remediation series (ATDD, RED→GREEN→REFACTOR):** completed after the

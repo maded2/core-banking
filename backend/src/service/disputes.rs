@@ -94,7 +94,7 @@ pub async fn raise_dispute(pool: &PgPool, req: RaiseDisputeRequest) -> Result<Uu
     if req.reason.trim().is_empty() {
         return Err(Error::validation("a dispute needs a reason (FR-905)"));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let row = sqlx::query(
         "SELECT account_id, currency, amount, direction, status, channel \
          FROM movements WHERE id = $1 FOR SHARE",
@@ -223,7 +223,7 @@ pub async fn add_investigation_note(pool: &PgPool, req: InvestigationNoteRequest
             "an investigation note must say something (FR-905)",
         ));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM disputes WHERE id = $1 FOR UPDATE")
             .bind(req.dispute_id)
@@ -328,7 +328,7 @@ pub async fn issue_provisional_credit(
     // state instead of racing on it (FR-905). The pool-level checks above
     // stay the fast path.
     let movement_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let row = sqlx::query("SELECT status, amount FROM disputes WHERE id = $1 FOR UPDATE")
         .bind(req.dispute_id)
         .fetch_one(&mut *tx)
@@ -483,7 +483,7 @@ pub async fn resolve_dispute(pool: &PgPool, req: ResolveDisputeRequest) -> Resul
     // WS 2.3: the guarded transition is the gate — a concurrent resolver
     // sees zero rows, re-reads the decided status and is refused, so the
     // outcome, the settled deadlines and the record commit exactly once.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let updated = sqlx::query(
         "UPDATE disputes SET status = $2, resolved_at = now() \
          WHERE id = $1 AND status IN ('open', 'investigating')",

@@ -137,7 +137,7 @@ pub async fn publish_pending<EV: EventPublisher>(
     publisher: &mut EV,
     limit: i64,
 ) -> Result<usize> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let rows: Vec<OutboxRow> = sqlx::query_as(
         "SELECT seq, event_id, tenant_key, account_id, currency, event_type, \
          schema_version, payload::text \

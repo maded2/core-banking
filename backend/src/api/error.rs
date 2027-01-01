@@ -28,6 +28,10 @@ pub enum ApiError {
     BadRequest(String),
     Unauthorized(String),
     Forbidden(String),
+    TooManyRequests {
+        detail: String,
+        retry_after_secs: u64,
+    },
     ServiceUnavailable(String),
 }
 
@@ -50,6 +54,13 @@ impl ApiError {
         Self::Forbidden(msg.into())
     }
 
+    pub fn too_many_requests(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self::TooManyRequests {
+            detail: msg.into(),
+            retry_after_secs: retry_after_secs.max(1),
+        }
+    }
+
     pub fn service_unavailable(msg: impl Into<String>) -> Self {
         Self::ServiceUnavailable(msg.into())
     }
@@ -57,6 +68,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let mut retry_after: Option<u64> = None;
         let (status, kind, title, detail) = match self {
             ApiError::BadRequest(msg) => (
                 StatusCode::BAD_REQUEST,
@@ -76,6 +88,18 @@ impl IntoResponse for ApiError {
                 "Forbidden",
                 msg,
             ),
+            ApiError::TooManyRequests {
+                detail,
+                retry_after_secs,
+            } => {
+                retry_after = Some(retry_after_secs);
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "https://corebank.local/problems/rate-limited",
+                    "Too many requests",
+                    detail,
+                )
+            }
             ApiError::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "https://corebank.local/problems/service-unavailable",
@@ -138,11 +162,18 @@ impl IntoResponse for ApiError {
             status: status.as_u16(),
             detail,
         };
-        (
+        let mut resp = (
             status,
             [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
             Json(body),
         )
-            .into_response()
+            .into_response();
+        if let Some(secs) = retry_after
+            && let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, val);
+        }
+        resp
     }
 }

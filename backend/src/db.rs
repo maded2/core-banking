@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -23,6 +24,30 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 pub fn allow_insecure_dev_auth() -> bool {
     env::var("ALLOW_INSECURE_DEV_AUTH")
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+}
+
+tokio::task_local! {
+    static ACTIVE_TENANT_KEY: String;
+}
+
+static TENANT_SCOPE_EVER_USED: AtomicBool = AtomicBool::new(false);
+
+/// Bind `tenant_key` to the current async task scope so every PostgreSQL
+/// connection acquired from a [`PgPool`] (via `pool.acquire()`,
+/// [`begin_scoped_tx`], or direct query execution) binds `app.tenant_key`
+/// under fail-closed RLS (`corebank_app`), and unscoped checkouts reset
+/// `app.tenant_key` to `""`.
+pub async fn with_tenant_scope<F>(tenant_key: impl Into<String>, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TENANT_SCOPE_EVER_USED.store(true, Ordering::Release);
+    ACTIVE_TENANT_KEY.scope(tenant_key.into(), fut).await
+}
+
+/// Return the tenant key bound to the current async task scope, if any.
+pub fn current_tenant_scope() -> Option<String> {
+    ACTIVE_TENANT_KEY.try_with(Clone::clone).ok()
 }
 
 /// H-2: bind the current PostgreSQL transaction to `tenant_key` using
@@ -49,6 +74,53 @@ pub async fn begin_tenant_tx<'a>(
     let mut tx = pool.begin().await?;
     set_tenant_context(&mut tx, tenant_key).await?;
     Ok(tx)
+}
+
+/// Open a PostgreSQL transaction and, when a task-local tenant scope is active,
+/// bind transaction-local `app.tenant_key` (`SET LOCAL`) so fail-closed RLS
+/// works identically under direct pools and PgBouncer transaction pooling.
+pub async fn begin_scoped_tx(pool: &PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    if let Some(tenant_key) = current_tenant_scope() {
+        set_tenant_context(&mut tx, &tenant_key).await?;
+    }
+    Ok(tx)
+}
+
+/// Attach `after_connect` and `before_acquire` hooks to synchronize session
+/// `app.tenant_key` with [`current_tenant_scope`] whenever task-scoped tenancy
+/// has been activated in this process, preventing cross-request leakage and
+/// allowing standalone `PgPool` queries under `corebank_app` fail-closed RLS.
+pub fn configure_tenant_pool_options(builder: PgPoolOptions) -> PgPoolOptions {
+    builder
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                if TENANT_SCOPE_EVER_USED.load(Ordering::Acquire) {
+                    let tenant = current_tenant_scope().unwrap_or_default();
+                    sqlx::query("SELECT set_config('app.tenant_key', $1, false)")
+                        .bind(tenant)
+                        .execute(conn)
+                        .await?;
+                }
+                Ok(())
+            })
+        })
+        .before_acquire(|conn, _meta| {
+            Box::pin(async move {
+                if TENANT_SCOPE_EVER_USED.load(Ordering::Acquire) {
+                    let tenant = current_tenant_scope().unwrap_or_default();
+                    if sqlx::query("SELECT set_config('app.tenant_key', $1, false)")
+                        .bind(tenant)
+                        .execute(conn)
+                        .await
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+        })
 }
 
 /// Runtime pool and TLS configuration for the ledger database (WS 4.1).
@@ -140,7 +212,7 @@ pub async fn connect(database_url: &str) -> Result<PgPool> {
 /// Connect to the ledger database with explicit pool and SSL configuration.
 pub async fn connect_with_config(database_url: &str, cfg: DatabaseConfig) -> Result<PgPool> {
     let opts = PgConnectOptions::from_str(database_url)?.ssl_mode(cfg.ssl_mode);
-    let mut builder = PgPoolOptions::new()
+    let mut builder = configure_tenant_pool_options(PgPoolOptions::new())
         .max_connections(cfg.max_connections)
         .min_connections(cfg.min_connections)
         .acquire_timeout(cfg.acquire_timeout);

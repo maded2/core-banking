@@ -52,6 +52,7 @@ export function computeAuthSignature(secret, params) {
 
 export function buildSignedHeaders({
   secret,
+  keyId = "",
   principal,
   tenantKey,
   role,
@@ -77,6 +78,10 @@ export function buildSignedHeaders({
     headers["idempotency-key"] = idempotencyKey;
   }
   if (secret) {
+    const trimmedKeyId = String(keyId ?? "").trim();
+    if (trimmedKeyId) {
+      headers["x-auth-key-id"] = trimmedKeyId;
+    }
     headers["x-auth-timestamp"] = String(timestamp);
     headers["x-auth-nonce"] = nonce;
     headers["x-auth-signature"] = computeAuthSignature(secret, {

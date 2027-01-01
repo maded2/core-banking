@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -119,6 +119,176 @@ pub fn require_secure_pulsar_url_or_dev(admin_url: &str) -> std::result::Result<
         "refusing insecure Pulsar URL '{admin_url}': use https:// or wss:// \
          (or set ALLOW_INSECURE_DEV_AUTH=true for local development only)"
     ))
+}
+
+const MAX_RETIRED_COMMAND_KEYS: usize = 8;
+const MAX_COMMAND_KEY_ID_LEN: usize = 64;
+
+fn validate_command_key_id(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("command bus key_id must not be empty".to_string());
+    }
+    if trimmed.len() > MAX_COMMAND_KEY_ID_LEN {
+        return Err(format!(
+            "command bus key_id exceeds maximum length of {MAX_COMMAND_KEY_ID_LEN} bytes"
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'|')
+    {
+        return Err(
+            "command bus key_id must contain printable ASCII without spaces or '|'".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Key ring supporting zero-downtime `COMMAND_BUS_HMAC_SECRET` rotation across
+/// Pulsar command producers and shard consumers.
+#[derive(Debug, Clone)]
+pub struct CommandKeyRing {
+    active_key_id: String,
+    active_key: Vec<u8>,
+    retired_keys: BTreeMap<String, Vec<u8>>,
+}
+
+impl CommandKeyRing {
+    pub fn single(key_id: impl Into<String>, secret: Vec<u8>) -> Self {
+        Self {
+            active_key_id: key_id.into(),
+            active_key: secret,
+            retired_keys: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_retired(
+        active_key_id: impl Into<String>,
+        active_key: Vec<u8>,
+        retired: BTreeMap<String, Vec<u8>>,
+    ) -> std::result::Result<Self, String> {
+        let active_id = validate_command_key_id(&active_key_id.into())?;
+        let mut cleaned = BTreeMap::new();
+        for (k, v) in retired {
+            let kid = validate_command_key_id(&k)?;
+            if kid != active_id {
+                cleaned.insert(kid, v);
+            }
+        }
+        if cleaned.len() > MAX_RETIRED_COMMAND_KEYS {
+            return Err(format!(
+                "COMMAND_BUS_HMAC_RETIRED_KEYS contains {} keys; maximum allowed is {MAX_RETIRED_COMMAND_KEYS}",
+                cleaned.len()
+            ));
+        }
+        Ok(Self {
+            active_key_id: active_id,
+            active_key,
+            retired_keys: cleaned,
+        })
+    }
+
+    pub fn active_key_id(&self) -> &str {
+        &self.active_key_id
+    }
+
+    pub fn active_key(&self) -> &[u8] {
+        &self.active_key
+    }
+
+    pub fn verify(&self, key_id_hint: Option<&str>, payload: &[u8], sig_hex: &str) -> bool {
+        if let Some(kid) = key_id_hint {
+            if kid == self.active_key_id {
+                return verify_command_bytes(&self.active_key, payload, sig_hex);
+            }
+            return self
+                .retired_keys
+                .get(kid)
+                .is_some_and(|secret| verify_command_bytes(secret, payload, sig_hex));
+        }
+        if verify_command_bytes(&self.active_key, payload, sig_hex) {
+            return true;
+        }
+        self.retired_keys
+            .values()
+            .any(|secret| verify_command_bytes(secret, payload, sig_hex))
+    }
+}
+
+/// Resolve [`CommandKeyRing`] from `COMMAND_BUS_HMAC_SECRET`, optional
+/// `COMMAND_BUS_HMAC_KEY_ID` (default `"1"`), and optional
+/// `COMMAND_BUS_HMAC_RETIRED_KEYS` JSON map.
+pub fn command_keyring_from_env(
+    enable_command_bus: bool,
+) -> std::result::Result<Option<CommandKeyRing>, String> {
+    let allow_dev = crate::db::allow_insecure_dev_auth();
+    let secret = std::env::var("COMMAND_BUS_HMAC_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
+    let key_id = std::env::var("COMMAND_BUS_HMAC_KEY_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let retired_json = std::env::var("COMMAND_BUS_HMAC_RETIRED_KEYS")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    build_command_keyring(
+        enable_command_bus,
+        secret,
+        key_id.as_deref(),
+        retired_json.as_deref(),
+        allow_dev,
+    )
+}
+
+pub fn build_command_keyring(
+    enable_command_bus: bool,
+    secret: Option<Vec<u8>>,
+    key_id: Option<&str>,
+    retired_json: Option<&str>,
+    allow_dev: bool,
+) -> std::result::Result<Option<CommandKeyRing>, String> {
+    if enable_command_bus {
+        if let Some(ref s) = secret {
+            if !allow_dev && s.len() < MIN_COMMAND_BUS_SECRET_LEN {
+                return Err(format!(
+                    "COMMAND_BUS_HMAC_SECRET must be at least {MIN_COMMAND_BUS_SECRET_LEN} bytes (got {})",
+                    s.len()
+                ));
+            }
+        } else if !allow_dev {
+            return Err(format!(
+                "COMMAND_BUS_HMAC_SECRET must be set (>= {MIN_COMMAND_BUS_SECRET_LEN} bytes) when ENABLE_COMMAND_BUS=true \
+                 (or set ALLOW_INSECURE_DEV_AUTH=true for local development only)"
+            ));
+        }
+    }
+    let Some(active_secret) = secret.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let active_id = validate_command_key_id(key_id.unwrap_or("1"))?;
+    let mut retired = BTreeMap::new();
+    if let Some(raw) = retired_json {
+        let parsed: BTreeMap<String, String> = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid COMMAND_BUS_HMAC_RETIRED_KEYS JSON: {e}"))?;
+        for (k, v) in parsed {
+            let kid = validate_command_key_id(&k)?;
+            if v.is_empty() {
+                return Err(format!(
+                    "retired command key '{kid}' in COMMAND_BUS_HMAC_RETIRED_KEYS must not be empty"
+                ));
+            }
+            if !allow_dev && v.len() < MIN_COMMAND_BUS_SECRET_LEN {
+                return Err(format!(
+                    "retired command key '{kid}' is too short ({} bytes); minimum required is {MIN_COMMAND_BUS_SECRET_LEN} bytes",
+                    v.len()
+                ));
+            }
+            retired.insert(kid, v.into_bytes());
+        }
+    }
+    CommandKeyRing::with_retired(active_id, active_secret, retired).map(Some)
 }
 
 /// Build the per-shard Pulsar command topic name: `{prefix}-{shard_id}`.
@@ -316,7 +486,7 @@ type WsStream =
 /// Pulsar WebSocket producer publishing commands to per-shard topics.
 pub struct PulsarCommandPublisher {
     ws_base: String,
-    hmac_secret: Option<Vec<u8>>,
+    keyring: Option<CommandKeyRing>,
     jwt_token: Option<String>,
     streams: Mutex<HashMap<String, WsStream>>,
 }
@@ -327,9 +497,20 @@ impl PulsarCommandPublisher {
         hmac_secret: Option<Vec<u8>>,
         jwt_token: Option<String>,
     ) -> Self {
+        let keyring = hmac_secret
+            .filter(|s| !s.is_empty())
+            .map(|s| CommandKeyRing::single("1", s));
+        Self::from_admin_url_with_keyring(admin_url, keyring, jwt_token)
+    }
+
+    pub fn from_admin_url_with_keyring(
+        admin_url: &str,
+        keyring: Option<CommandKeyRing>,
+        jwt_token: Option<String>,
+    ) -> Self {
         Self {
             ws_base: admin_to_ws_base(admin_url),
-            hmac_secret,
+            keyring,
             jwt_token,
             streams: Mutex::new(HashMap::new()),
         }
@@ -351,10 +532,9 @@ impl AsyncCommandPublisher for PulsarCommandPublisher {
                 "tenant_key": envelope.tenant_key,
                 "idempotency_key": envelope.idempotency_key,
             });
-            if let Some(secret) = self.hmac_secret.as_deref()
-                && !secret.is_empty()
-            {
-                properties["signature"] = json!(sign_command_bytes(secret, &payload_bytes));
+            if let Some(ref ring) = self.keyring {
+                properties["key_id"] = json!(ring.active_key_id());
+                properties["signature"] = json!(sign_command_bytes(ring.active_key(), &payload_bytes));
             }
             let frame = json!({
                 "payload": encode_base64(&payload_bytes),
@@ -471,6 +651,14 @@ async fn verify_envelope_account_tenant(
 /// at-least-once Pulsar redelivery is absorbed without double effect (`TR-21`).
 /// C-5: re-verifies tenant ownership on every account-scoped command.
 pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<serde_json::Value> {
+    crate::db::with_tenant_scope(
+        env.tenant_key.clone(),
+        execute_command_inner(pool, env),
+    )
+    .await
+}
+
+async fn execute_command_inner(pool: &PgPool, env: &CommandEnvelope) -> Result<serde_json::Value> {
     match &env.command {
         LedgerCommand::RegisterTenant { tenant_key, name } => {
             if tenant_key != &env.tenant_key {
@@ -656,11 +844,13 @@ pub async fn execute_command(pool: &PgPool, env: &CommandEnvelope) -> Result<ser
             Ok(json!({ "hold_id": hold_id, "released": true }))
         }
         LedgerCommand::ExecuteConversion { quote_id } => {
+            let mut qtx = crate::db::begin_tenant_tx(pool, &env.tenant_key).await?;
             let quote_account: Option<Uuid> =
                 sqlx::query_scalar("SELECT account_id FROM fx_quotes WHERE id = $1")
                     .bind(*quote_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut *qtx)
                     .await?;
+            drop(qtx);
             if let Some(acct_id) = quote_account {
                 verify_envelope_account_tenant(pool, &env.tenant_key, acct_id).await?;
             }
@@ -694,6 +884,32 @@ pub async fn run_command_consumer(
     topic: String,
     subscription: String,
     hmac_secret: Option<Vec<u8>>,
+    jwt_token: Option<String>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let keyring = hmac_secret
+        .filter(|s| !s.is_empty())
+        .map(|s| CommandKeyRing::single("1", s));
+    run_command_consumer_with_keyring(
+        pool,
+        admin_url,
+        topic,
+        subscription,
+        keyring,
+        jwt_token,
+        shutdown,
+    )
+    .await;
+}
+
+/// Key-ring-aware variant of [`run_command_consumer`] supporting zero-downtime
+/// `COMMAND_BUS_HMAC_SECRET` rotation.
+pub async fn run_command_consumer_with_keyring(
+    pool: PgPool,
+    admin_url: String,
+    topic: String,
+    subscription: String,
+    keyring: Option<CommandKeyRing>,
     jwt_token: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -735,7 +951,7 @@ pub async fn run_command_consumer(
                                         &dlq_topic,
                                         max_retries,
                                         &mut retry_counts,
-                                        hmac_secret.as_deref(),
+                                        keyring.as_ref(),
                                         jwt_token.as_deref(),
                                     )
                                     .await
@@ -777,17 +993,16 @@ pub async fn run_command_consumer(
 fn verify_frame_signature(
     frame: &serde_json::Value,
     payload_bytes: &[u8],
-    hmac_secret: Option<&[u8]>,
+    keyring: Option<&CommandKeyRing>,
 ) -> Result<()> {
-    if let Some(secret) = hmac_secret
-        && !secret.is_empty()
-    {
-        let sig = frame
-            .get("properties")
+    if let Some(ring) = keyring {
+        let props = frame.get("properties");
+        let sig = props
             .and_then(|p| p.get("signature"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::refused("pulsar command frame missing HMAC signature"))?;
-        if !verify_command_bytes(secret, payload_bytes, sig) {
+        let key_id_hint = props.and_then(|p| p.get("key_id")).and_then(|v| v.as_str());
+        if !ring.verify(key_id_hint, payload_bytes, sig) {
             return Err(Error::refused("invalid pulsar command HMAC signature"));
         }
     }
@@ -803,7 +1018,7 @@ async fn publish_to_dlq(
     payload_bytes: &[u8],
     env: &CommandEnvelope,
     err: &Error,
-    hmac_secret: Option<&[u8]>,
+    keyring: Option<&CommandKeyRing>,
     jwt_token: Option<&str>,
 ) -> Result<()> {
     if dlq_ws_slot.is_none() {
@@ -821,10 +1036,9 @@ async fn publish_to_dlq(
         "idempotency_key": env.idempotency_key,
         "error": err.to_string(),
     });
-    if let Some(secret) = hmac_secret
-        && !secret.is_empty()
-    {
-        properties["signature"] = json!(sign_command_bytes(secret, payload_bytes));
+    if let Some(ring) = keyring {
+        properties["key_id"] = json!(ring.active_key_id());
+        properties["signature"] = json!(sign_command_bytes(ring.active_key(), payload_bytes));
     }
 
     let frame = json!({
@@ -867,7 +1081,7 @@ async fn handle_pulsar_message(
     dlq_topic: &str,
     max_retries: u32,
     retry_counts: &mut HashMap<String, u32>,
-    hmac_secret: Option<&[u8]>,
+    keyring: Option<&CommandKeyRing>,
     jwt_token: Option<&str>,
 ) -> Result<()> {
     let frame: serde_json::Value = serde_json::from_str(raw)
@@ -882,7 +1096,7 @@ async fn handle_pulsar_message(
         .ok_or_else(|| Error::validation("pulsar frame missing payload"))?;
 
     let bytes = decode_base64(payload_b64)?;
-    if let Err(e) = verify_frame_signature(&frame, &bytes, hmac_secret) {
+    if let Err(e) = verify_frame_signature(&frame, &bytes, keyring) {
         tracing::error!(error = %e, "rejected unsigned or tampered pulsar command frame");
         let ack = json!({ "messageId": msg_id }).to_string();
         let _ = ws.send(Message::Text(ack.into())).await;
@@ -939,7 +1153,7 @@ async fn handle_pulsar_message(
                 &bytes,
                 &env,
                 &e,
-                hmac_secret,
+                keyring,
                 jwt_token,
             )
             .await
@@ -977,7 +1191,7 @@ async fn handle_pulsar_message(
                 &bytes,
                 &env,
                 &e,
-                hmac_secret,
+                keyring,
                 jwt_token,
             )
             .await
@@ -1021,5 +1235,20 @@ mod tests {
             shard_command_topic("public/default/ledger-commands/", "shard-0"),
             "public/default/ledger-commands-shard-0"
         );
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_command_key_id_validation_rejects_empty_and_delimiters() {
+        assert!(validate_command_key_id("").is_err());
+        assert!(validate_command_key_id("   ").is_err());
+        assert!(validate_command_key_id("k1|k2").is_err());
+        assert!(validate_command_key_id("k1\n").is_err());
+        assert!(validate_command_key_id("k1 k2").is_err());
+        assert!(validate_command_key_id("k-2027-01").is_ok());
     }
 }

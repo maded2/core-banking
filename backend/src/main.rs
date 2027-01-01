@@ -37,17 +37,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
 
     // R5 / C-1: fail closed — require a strong AUTH_HMAC_SECRET (>= 32 bytes)
-    // unless ALLOW_INSECURE_DEV_AUTH=true on loopback.
-    let auth_secret = env::var("AUTH_HMAC_SECRET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.into_bytes());
-    if let Err(msg) = corebank_backend::api::auth::require_secure_listen_or_secret(
-        listen_addr,
-        auth_secret.as_deref(),
-    ) {
-        return Err(msg.into());
-    }
+    // + optional rotated key ring unless ALLOW_INSECURE_DEV_AUTH=true on loopback.
+    let auth_keyring = match corebank_backend::api::auth::auth_keyring_from_env(listen_addr) {
+        Ok(ring) => ring,
+        Err(msg) => return Err(msg.into()),
+    };
+    let replay_store = match corebank_backend::api::auth::replay_store_from_env() {
+        Ok(store) => store,
+        Err(msg) => return Err(msg.into()),
+    };
+    let rate_limiter = match corebank_backend::api::auth::RateLimiter::from_env() {
+        Ok(limiter) => limiter,
+        Err(msg) => return Err(msg.into()),
+    };
     // H-1 / H-3 / OPS-02: fail closed — require a strong LEDGER_HMAC_SECRET
     // (>= 32 bytes) + optional rotated key ring unless ALLOW_INSECURE_DEV_AUTH=true.
     let ledger_keyring = match corebank_backend::service::integrity::keyring_from_env() {
@@ -114,16 +116,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err(msg.into());
     }
-    let command_bus_secret = env::var("COMMAND_BUS_HMAC_SECRET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.into_bytes());
-    if enable_command_bus
-        && let Err(msg) =
-            command_bus::require_command_bus_secret_or_dev(command_bus_secret.as_deref())
-    {
-        return Err(msg.into());
-    }
+    let command_bus_keyring = match command_bus::command_keyring_from_env(enable_command_bus) {
+        Ok(ring) => ring,
+        Err(msg) => return Err(msg.into()),
+    };
     let cmd_topic_prefix = env::var("PULSAR_COMMAND_TOPIC_PREFIX")
         .unwrap_or_else(|_| DEFAULT_COMMAND_TOPIC_PREFIX.to_string());
     let cmd_subscription = env::var("PULSAR_COMMAND_SUBSCRIPTION")
@@ -161,12 +157,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if enable_command_bus {
             let cmd_topic = shard_command_topic(&cmd_topic_prefix, shard_id);
             tracing::info!(shard = shard_id, topic = %cmd_topic, "spawning per-shard pulsar command consumer");
-            worker_handles.push(tokio::spawn(command_bus::run_command_consumer(
+            worker_handles.push(tokio::spawn(command_bus::run_command_consumer_with_keyring(
                 shard_pool.clone(),
                 pulsar_admin.clone(),
                 cmd_topic,
                 cmd_subscription.clone(),
-                command_bus_secret.clone(),
+                command_bus_keyring.clone(),
                 pulsar_jwt_token.clone(),
                 shutdown_rx.clone(),
             )));
@@ -174,16 +170,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    // S12: reuse the secret already read for the guard — no second env read.
-    let api_cfg = api::ApiConfig {
-        auth_hmac_secret: auth_secret,
+    let sec_opts = api::SecurityOptions {
+        auth_keyring,
+        replay_store: Some(replay_store),
+        rate_limiter,
     };
     let cmd_publisher: Option<
         Arc<dyn corebank_backend::workers::command_bus::AsyncCommandPublisher>,
     > = if enable_command_bus {
-        Some(Arc::new(PulsarCommandPublisher::from_admin_url(
+        Some(Arc::new(PulsarCommandPublisher::from_admin_url_with_keyring(
             &pulsar_admin,
-            command_bus_secret.clone(),
+            command_bus_keyring,
             pulsar_jwt_token,
         )))
     } else {
@@ -192,13 +189,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // M-4 / L-2 / OPS-01: optional dedicated internal listener for /healthz,
     // /readyz, /metrics sharing the exact same ApiMetrics instance as public /v1/**.
+    // On non-loopback production listeners without INTERNAL_LISTEN_ADDR, omit
+    // unauthenticated ops routes (/metrics, /readyz, /healthz) from the public socket.
     let app = if let Ok(internal_addr_str) = env::var("INTERNAL_LISTEN_ADDR")
         && !internal_addr_str.trim().is_empty()
     {
         let internal_addr: SocketAddr = internal_addr_str.trim().parse()?;
         let internal_listener = tokio::net::TcpListener::bind(internal_addr).await?;
         let (public_app, internal_app) =
-            api::split_routers_with_shards(shards, api_cfg, cmd_publisher, cmd_topic_prefix);
+            api::split_routers_with_security(shards, sec_opts, cmd_publisher, cmd_topic_prefix);
         let mut internal_shutdown = shutdown_rx.clone();
         tracing::info!(listen = %internal_addr, "starting internal ops listener");
         worker_handles.push(tokio::spawn(async move {
@@ -209,10 +208,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
         }));
         public_app
-    } else if let Some(bus) = cmd_publisher {
-        api::router_with_shards_and_commands(shards, api_cfg, bus, cmd_topic_prefix)
     } else {
-        api::router_with_shards(shards, api_cfg)
+        let include_ops = allow_insecure_dev || listen_addr.ip().is_loopback();
+        api::router_with_security(
+            shards,
+            sec_opts,
+            cmd_publisher,
+            cmd_topic_prefix,
+            include_ops,
+        )
     };
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))

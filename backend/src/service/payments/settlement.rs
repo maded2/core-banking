@@ -95,7 +95,7 @@ pub async fn record_scheme_status(
         return payment_status(pool, req.payment_id).await;
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     // Serialize scheme/funding state transitions on the payment row.
     let locked_row = sqlx::query(
@@ -335,7 +335,7 @@ pub async fn record_payment_return(
     let credit_id = Uuid::now_v7();
     let event_id = Uuid::now_v7();
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     // Lock the payment row and re-verify status & uniqueness inside tx
     // (backed by payment_events_single_return_idx).
@@ -478,7 +478,7 @@ pub async fn fail_payment_for_funding(
         ));
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     let row = sqlx::query(
         "SELECT status, reservation_movement_id, funding_reserved, currency \

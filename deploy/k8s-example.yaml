@@ -157,6 +157,24 @@ spec:
                 secretKeyRef:
                   name: corebank-secrets
                   key: auth-hmac-secret
+            # Multi-replica replay protection + per-principal edge rate limiting:
+            - name: REQUIRE_DISTRIBUTED_REPLAY_STORE
+              value: "true"
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: corebank-secrets
+                  key: redis-url
+            - name: API_RATE_LIMIT_PER_MIN
+              value: "6000"
+            # Optional AUTH_HMAC_SECRET key rotation:
+            # - name: AUTH_HMAC_KEY_ID
+            #   value: "2"
+            # - name: AUTH_HMAC_RETIRED_KEYS
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: corebank-secrets
+            #       key: auth-hmac-retired-keys-json
             - name: LEDGER_HMAC_SECRET
               valueFrom:
                 secretKeyRef:
@@ -283,6 +301,14 @@ spec:
                 secretKeyRef:
                   name: corebank-secrets
                   key: command-bus-hmac-secret
+            # Optional COMMAND_BUS_HMAC_SECRET key rotation:
+            # - name: COMMAND_BUS_HMAC_KEY_ID
+            #   value: "2"
+            # - name: COMMAND_BUS_HMAC_RETIRED_KEYS
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: corebank-secrets
+            #       key: command-bus-hmac-retired-keys-json
             - name: COMMAND_BUS_MAX_RETRIES
               value: "5"
           livenessProbe:

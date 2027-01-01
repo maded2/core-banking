@@ -39,6 +39,27 @@ pub struct BalanceFigures {
     pub pending_debits: Decimal,
 }
 
+/// Pure canonical balance equation (FR-302 / FR-701 / FR-703 / TR-22):
+///   `booked    = credit - debit`
+///   `available = booked - held - pending - pending_debits`
+pub fn compute_balance_figures(
+    credit: Decimal,
+    debit: Decimal,
+    held: Decimal,
+    pending: Decimal,
+    pending_debits: Decimal,
+) -> BalanceFigures {
+    let booked = credit - debit;
+    let available = booked - held - pending - pending_debits;
+    BalanceFigures {
+        booked,
+        available,
+        held,
+        pending,
+        pending_debits,
+    }
+}
+
 /// Compute the canonical balance figures for one account and currency,
 /// optionally value-dated (`as_of`: movements with `value_date <= as_of`
 /// only; `None` = everything — the current view). Accepts any SQLx
@@ -81,15 +102,13 @@ where
     let pending: Decimal = row.try_get("pending")?;
     let pending_debits: Decimal = row.try_get("pending_debits")?;
 
-    let booked = credit - debit;
-    let available = booked - held - pending - pending_debits;
-    Ok(BalanceFigures {
-        booked,
-        available,
+    Ok(compute_balance_figures(
+        credit,
+        debit,
         held,
         pending,
         pending_debits,
-    })
+    ))
 }
 
 /// DOM-05 (DR-14 / FR-211): synchronize transient negative-balance `negative_cause`
@@ -127,4 +146,40 @@ pub async fn sync_negative_balance_tracking(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_balance_equation_conservation_and_availability_bound() {
+        let c: i64 = kani::any();
+        let d: i64 = kani::any();
+        let h: i64 = kani::any();
+        let p: i64 = kani::any();
+        let pd: i64 = kani::any();
+        // Bound buckets to realistic non-negative minor-unit quantities (up to 10^12).
+        kani::assume((0..=1_000_000_000_000).contains(&c));
+        kani::assume((0..=1_000_000_000_000).contains(&d));
+        kani::assume((0..=1_000_000_000_000).contains(&h));
+        kani::assume((0..=1_000_000_000_000).contains(&p));
+        kani::assume((0..=1_000_000_000_000).contains(&pd));
+
+        let credit = Decimal::new(c, 2);
+        let debit = Decimal::new(d, 2);
+        let held = Decimal::new(h, 2);
+        let pending = Decimal::new(p, 2);
+        let pending_debits = Decimal::new(pd, 2);
+
+        let figs = compute_balance_figures(credit, debit, held, pending, pending_debits);
+        assert_eq!(figs.booked, credit - debit);
+        assert_eq!(
+            figs.available,
+            figs.booked - figs.held - figs.pending - figs.pending_debits
+        );
+        // Each encumbrance bucket is subtracted once; non-negative encumbrances
+        // can never inflate available above booked.
+        assert!(figs.available <= figs.booked);
+    }
 }

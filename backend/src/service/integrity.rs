@@ -603,3 +603,30 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_mac_keyring_rotation_preserves_active_and_isolates_unknown() {
+        let active_id: i16 = kani::any();
+        let retired_id: i16 = kani::any();
+        let query_id: i16 = kani::any();
+        kani::assume(active_id >= 1 && active_id <= 10);
+        kani::assume(retired_id >= 1 && retired_id <= 10);
+        kani::assume(retired_id != active_id);
+
+        let active_key = vec![0xAAu8; 4];
+        let retired_key = vec![0xBBu8; 4];
+        let mut ring = MacKeyRing::single(active_id, active_key.clone());
+        ring.add_retired_key(retired_id, retired_key.clone());
+
+        assert_eq!(ring.active_key(), active_key.as_slice());
+        assert_eq!(ring.get(active_id), Some(active_key.as_slice()));
+        assert_eq!(ring.get(retired_id), Some(retired_key.as_slice()));
+        if query_id != active_id && query_id != retired_id {
+            assert_eq!(ring.get(query_id), None);
+        }
+    }
+}

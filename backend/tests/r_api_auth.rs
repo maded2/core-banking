@@ -569,3 +569,483 @@ fn command_bus_secret_guard_enforces_length() {
     assert!(require_command_bus_secret_or_dev(Some(b"too-short")).is_err());
     assert!(require_command_bus_secret_or_dev(Some(strong)).is_ok());
 }
+
+#[test]
+fn auth_and_command_keyrings_rotate_cleanly_and_reject_weak_retired_keys() {
+    use corebank_backend::api::auth::build_auth_keyring;
+    use corebank_backend::workers::command_bus::{
+        build_command_keyring, sign_command_bytes,
+    };
+
+    let addr: std::net::SocketAddr = "0.0.0.0:3000".parse().unwrap();
+    let active = b"active-secret-key-0123456789abcdef".to_vec();
+    let retired_json = r#"{"1": "retired-secret-key-0123456789abcdef"}"#;
+
+    // Weak retired key (< 32 bytes) must fail closed in non-dev mode.
+    assert!(
+        build_auth_keyring(
+            addr,
+            Some(active.clone()),
+            Some("2"),
+            Some(r#"{"1":"too-short"}"#),
+            false
+        )
+        .is_err()
+    );
+
+    let ring = build_auth_keyring(addr, Some(active.clone()), Some("2"), Some(retired_json), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ring.active_key_id(), "2");
+
+    // CommandKeyRing rotation: verifies active key ("2"), retired key ("1"), and legacy frames without key_id.
+    let cmd_ring = build_command_keyring(
+        true,
+        Some(active.clone()),
+        Some("2"),
+        Some(retired_json),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let payload = b"{\"command\":\"ping\"}";
+    let sig_active = sign_command_bytes(&active, payload);
+    let sig_retired = sign_command_bytes(b"retired-secret-key-0123456789abcdef", payload);
+
+    assert!(cmd_ring.verify(Some("2"), payload, &sig_active));
+    assert!(cmd_ring.verify(Some("1"), payload, &sig_retired));
+    assert!(cmd_ring.verify(None, payload, &sig_retired));
+    assert!(!cmd_ring.verify(Some("99"), payload, &sig_active));
+    assert!(!cmd_ring.verify(Some("2"), payload, &sig_retired));
+}
+
+#[tokio::test]
+async fn distributed_redis_replay_store_blocks_cross_pod_replay_and_rotates_keys_and_rate_limits() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use chrono::Utc;
+    use corebank_backend::api::SecurityOptions;
+    use corebank_backend::api::auth::{
+        RateLimiter, RedisReplayStore, build_auth_keyring, build_replay_store,
+        compute_auth_signature_for,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Startup guard fails closed when REQUIRE_DISTRIBUTED_REPLAY_STORE=true without REDIS_URL.
+    assert!(build_replay_store(None, true).is_err());
+
+    // Minimal in-process RESP2 server emulating `SET key 1 EX ttl NX` across pods.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_keys: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let seen_clone = seen_keys.clone();
+    let resp_server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let store = seen_clone.clone();
+            tokio::spawn(async move {
+                let (rh, mut wh) = stream.into_split();
+                let mut reader = BufReader::new(rh);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let argc: usize = header
+                        .trim()
+                        .strip_prefix('*')
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        let mut len_line = String::new();
+                        if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let blen: usize = len_line
+                            .trim()
+                            .strip_prefix('$')
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(0);
+                        let mut buf = vec![0u8; blen + 2];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        args.push(String::from_utf8_lossy(&buf[..blen]).to_string());
+                    }
+                    if args.first().map(String::as_str) == Some("SET") && args.len() >= 2 {
+                        let inserted = store.lock().unwrap().insert(args[1].clone());
+                        let reply: &[u8] = if inserted { b"+OK\r\n" } else { b"$-1\r\n" };
+                        let _ = wh.write_all(reply).await;
+                    } else {
+                        let _ = wh.write_all(b"+OK\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let db = common::TestDb::new().await;
+    db.seed_product("CURRENT", &["GBP"], false).await;
+
+    let active_secret = b"active-pod-secret-0123456789abcdef".to_vec();
+    let retired_secret = b"retired-pod-secret-0123456789abcdef".to_vec();
+    let keyring = build_auth_keyring(
+        "0.0.0.0:3000".parse().unwrap(),
+        Some(active_secret.clone()),
+        Some("k2"),
+        Some(r#"{"k1": "retired-pod-secret-0123456789abcdef"}"#),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let redis_store = Arc::new(RedisReplayStore::from_url(&format!("redis://{addr}/0")).unwrap());
+
+    // Simulate two independent API pods sharing RedisReplayStore.
+    let pod_a = api::router_with_security(
+        ShardRouter::single(db.pool.clone()),
+        SecurityOptions {
+            auth_keyring: Some(keyring.clone()),
+            replay_store: Some(redis_store.clone()),
+            rate_limiter: Some(RateLimiter::new(2, 60)),
+        },
+        None,
+        corebank_backend::workers::command_bus::DEFAULT_COMMAND_TOPIC_PREFIX.to_string(),
+        false,
+    );
+    let pod_b = api::router_with_security(
+        ShardRouter::single(db.pool.clone()),
+        SecurityOptions {
+            auth_keyring: Some(keyring),
+            replay_store: Some(redis_store),
+            rate_limiter: None,
+        },
+        None,
+        corebank_backend::workers::command_bus::DEFAULT_COMMAND_TOPIC_PREFIX.to_string(),
+        false,
+    );
+
+    // 1. Request signed with retired key k1 succeeds on Pod A, and cross-pod replay on Pod B is rejected 401!
+    let ts = Utc::now().timestamp();
+    let nonce = "cross-pod-nonce-1";
+    let sig_k1 = compute_auth_signature_for(
+        &retired_secret,
+        "auditor-1",
+        "platform",
+        "auditor",
+        false,
+        ts,
+        nonce,
+        "GET",
+        "/v1/accounts",
+        "",
+        b"",
+    );
+    let make_req = |n: &str, kid: &str, sig: &str| {
+        Request::builder()
+            .method("GET")
+            .uri("/v1/accounts")
+            .header("x-principal", "auditor-1")
+            .header("x-tenant-key", "platform")
+            .header("x-role", "auditor")
+            .header("x-auth-key-id", kid)
+            .header("x-auth-timestamp", ts.to_string())
+            .header("x-auth-nonce", n)
+            .header("x-auth-signature", sig)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let res_a = pod_a.clone().oneshot(make_req(nonce, "k1", &sig_k1)).await.unwrap();
+    assert_eq!(res_a.status(), StatusCode::OK);
+
+    let res_b_replay = pod_b.clone().oneshot(make_req(nonce, "k1", &sig_k1)).await.unwrap();
+    assert_eq!(
+        res_b_replay.status(),
+        StatusCode::UNAUTHORIZED,
+        "Pod B must reject cross-pod nonce replay via shared RedisReplayStore"
+    );
+
+    // 2. Request signed with active key k2 succeeds on Pod A, and 3rd request hits RateLimiter -> 429 + Retry-After!
+    let sig_k2 = compute_auth_signature_for(
+        &active_secret,
+        "auditor-1",
+        "platform",
+        "auditor",
+        false,
+        ts,
+        "nonce-2",
+        "GET",
+        "/v1/accounts",
+        "",
+        b"",
+    );
+    let res_a2 = pod_a.clone().oneshot(make_req("nonce-2", "k2", &sig_k2)).await.unwrap();
+    assert_eq!(res_a2.status(), StatusCode::OK);
+
+    let sig_k2_3 = compute_auth_signature_for(
+        &active_secret,
+        "auditor-1",
+        "platform",
+        "auditor",
+        false,
+        ts,
+        "nonce-3",
+        "GET",
+        "/v1/accounts",
+        "",
+        b"",
+    );
+    let res_a3 = pod_a.clone().oneshot(make_req("nonce-3", "k2", &sig_k2_3)).await.unwrap();
+    assert_eq!(res_a3.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res_a3.headers().contains_key("retry-after"));
+
+    resp_server.abort();
+}
+
+#[tokio::test]
+async fn non_owner_nobypassrls_role_enforces_58_table_rls_and_succeeds_across_api_flows() {
+    use corebank_backend::db::{self, DatabaseConfig};
+    use corebank_backend::service::tenancy;
+    use sqlx::Row;
+
+    let test_db = common::TestDb::new().await;
+    let schema = test_db.schema_name().to_string();
+
+    // Verify 58 of 59 schema tables have RLS enabled (only scheme_status_mappings is global).
+    let rls_enabled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relkind = 'r' \
+           AND c.relname <> '_sqlx_migrations' AND c.relrowsecurity = true",
+    )
+    .bind(&schema)
+    .fetch_one(&test_db.pool)
+    .await
+    .unwrap();
+    assert_eq!(rls_enabled, 58, "expected 58/59 tables to enforce fail-closed RLS");
+
+    // Seed two tenants + FX rates as admin/owner, then switch runtime API pool to a non-owner NOBYPASSRLS role.
+    tenancy::register_tenant(&test_db.pool, "rls_t1", "RLS Tenant 1", "ops")
+        .await
+        .unwrap();
+    tenancy::register_tenant(&test_db.pool, "rls_t2", "RLS Tenant 2", "ops")
+        .await
+        .unwrap();
+    test_db
+        .seed_tenant_product("rls_t1", "MULTI", &["GBP", "USD"], false)
+        .await;
+    test_db
+        .seed_tenant_product("rls_t2", "MULTI", &["GBP", "USD"], false)
+        .await;
+    sqlx::query(
+        "INSERT INTO fx_rates (tenant_key, base_ccy, quote_ccy, rate, effective_at) \
+         VALUES ('rls_t1', 'GBP', 'USD', 1.2500000000, now() - interval '1 hour')",
+    )
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    let role_name = format!("cb_rls_app_{schema}");
+    let role_pass = "rls_test_pw_12345";
+    sqlx::query(&format!(
+        "CREATE ROLE {role_name} LOGIN PASSWORD '{role_pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
+    ))
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!("GRANT USAGE ON SCHEMA {schema} TO {role_name}"))
+        .execute(&test_db.pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA {schema} TO {role_name}"
+    ))
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {schema} TO {role_name}"
+    ))
+    .execute(&test_db.pool)
+    .await
+    .unwrap();
+
+    // Build a runtime PgPool connected strictly as the non-owner NOBYPASSRLS role.
+    let base_url = test_db.url();
+    let (_, host_and_db) = base_url.rsplit_once('@').expect("url has @");
+    let app_url = common::pin_search_path_url(
+        &format!("postgres://{role_name}:{role_pass}@{host_and_db}"),
+        &schema,
+    );
+    let app_pool = db::connect_with_config(&app_url, DatabaseConfig::default())
+        .await
+        .unwrap();
+
+    // Direct query without tenant scope on NOBYPASSRLS pool MUST fail closed (0 rows).
+    let leaked: i64 = sqlx::query_scalar("SELECT count(*) FROM products")
+        .fetch_one(&app_pool)
+        .await
+        .unwrap();
+    assert_eq!(leaked, 0, "unscoped query as NOBYPASSRLS role must return 0 rows");
+
+    let app = api::router_with_config(
+        app_pool.clone(),
+        ApiConfig {
+            auth_hmac_secret: None,
+        },
+    );
+    let owner_id = uuid::Uuid::now_v7();
+
+    // 1. Open account with initial funding under rls_t1 as NOBYPASSRLS role.
+    let open_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/accounts")
+                .header("x-principal", owner_id.to_string())
+                .header("x-tenant-key", "rls_t1")
+                .header("x-role", "ops_agent")
+                .header("idempotency-key", "rls-open-1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "product_code": "MULTI",
+                        "legal_owner": owner_id,
+                        "initial_funding": { "amount": "500.00", "currency": "GBP" },
+                        "opened_on": "2026-06-01"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_res.status(), StatusCode::CREATED);
+    let open_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(open_res.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let acct_id = open_json["account_id"].as_str().unwrap().to_string();
+
+    // 2. Add beneficiary (exercises `begin_scoped_tx` in `beneficiaries.rs`) under rls_t1.
+    let ben_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/accounts/{acct_id}/beneficiaries"))
+                .header("x-principal", owner_id.to_string())
+                .header("x-tenant-key", "rls_t1")
+                .header("x-role", "customer")
+                .header("x-step-up", "verified")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Supplier Ltd",
+                        "currency": "GBP",
+                        "scheme_details": { "iban": "GB00TEST123456" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ben_res.status(), StatusCode::CREATED);
+
+    // 3. Quote and execute FX conversion (exercises newly RLS-protected `fx_quotes` + `routes.rs` tenant tx).
+    let quote_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/accounts/{acct_id}/conversions/quote"))
+                .header("x-principal", owner_id.to_string())
+                .header("x-tenant-key", "rls_t1")
+                .header("x-role", "customer")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "from_currency": "GBP",
+                        "to_currency": "USD",
+                        "amount_from": "100.00",
+                        "ttl_seconds": 300
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(quote_res.status(), StatusCode::CREATED);
+    let quote_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(quote_res.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let quote_id = quote_json["quote_id"].as_str().unwrap().to_string();
+
+    // Cross-tenant attempt by rls_t2 to execute rls_t1's quote fails closed with 404!
+    let cross_exec = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/conversions/execute")
+                .header("x-principal", "attacker")
+                .header("x-tenant-key", "rls_t2")
+                .header("x-role", "ops_agent")
+                .header("idempotency-key", "cross-exec-1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "quote_id": quote_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_exec.status(), StatusCode::NOT_FOUND);
+
+    // Legitimate execution by rls_t1 succeeds!
+    let exec_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/conversions/execute")
+                .header("x-principal", owner_id.to_string())
+                .header("x-tenant-key", "rls_t1")
+                .header("x-role", "customer")
+                .header("idempotency-key", "rls-exec-1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "quote_id": quote_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_res.status(), StatusCode::OK);
+
+    // Clean up pool & test role before TestDb drops schema.
+    app_pool.close().await;
+    let _ = sqlx::query(&format!("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA {schema} FROM {role_name}"))
+        .execute(&test_db.pool)
+        .await;
+    let _ = sqlx::query(&format!("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {schema} FROM {role_name}"))
+        .execute(&test_db.pool)
+        .await;
+    let _ = sqlx::query(&format!("REVOKE USAGE ON SCHEMA {schema} FROM {role_name}"))
+        .execute(&test_db.pool)
+        .await;
+    let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {role_name}"))
+        .execute(&test_db.pool)
+        .await;
+    let row = sqlx::query("SELECT 1 AS ok").fetch_one(&test_db.pool).await.unwrap();
+    assert_eq!(row.get::<i32, _>("ok"), 1);
+}

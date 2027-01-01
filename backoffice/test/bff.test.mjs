@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildSignedHeaders, canonicalAuthPayload, computeAuthSignature } from "../src/hmac.mjs";
-import { createBffServer } from "../src/server.mjs";
+import { BoundedSessionStore, createBffServer, verifyCsrfToken } from "../src/server.mjs";
 
 test("canonicalAuthPayload prevents field boundary ambiguity", () => {
   const secret = "0123456789abcdef0123456789abcdef";
@@ -538,6 +538,118 @@ test("BFF production-mode guards reject dev login, dev step-up, and CSV PII look
       body: JSON.stringify({ principal: "ops-1", tenant_key: "platform", role: "ops_approver" }),
     });
     assert.equal(res.status, 501);
+    // Production mode defaults cookieSecure=true -> emits HSTS
+    assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=63072000/);
+  } finally {
+    server.close();
+  }
+});
+
+test("BFF hardening: BoundedSessionStore LRU, timingSafe CSRF, keyId header, Host validation, rate limit, and IdP hooks", async () => {
+  // 1. Constant-time CSRF helper
+  assert.equal(verifyCsrfToken("abcd1234", "abcd1234"), true);
+  assert.equal(verifyCsrfToken("abcd1234", "abcd1235"), false);
+  assert.equal(verifyCsrfToken("short", "longer-token"), false);
+  assert.equal(verifyCsrfToken(undefined, "abcd"), false);
+
+  // 2. BoundedSessionStore evicts oldest-idle session when at capacity
+  const store = new BoundedSessionStore(2);
+  const now = Date.now();
+  store.set("s1", { createdAt: now, lastSeenAt: now - 5000 });
+  store.set("s2", { createdAt: now, lastSeenAt: now - 1000 });
+  store.set("s3", { createdAt: now, lastSeenAt: now });
+  assert.equal(store.size, 2);
+  assert.equal(store.get("s1"), undefined);
+  assert.ok(store.get("s2"));
+  assert.ok(store.get("s3"));
+
+  // 3. Production authVerifier + stepUpVerifier + authKeyId + rateLimitPerMin + Host header validation
+  const captured = [];
+  const server = createBffServer({
+    apiUrl: "http://upstream.test",
+    authSecret: "0123456789abcdef0123456789abcdef",
+    authKeyId: "k-2026-q4",
+    allowDevLogin: false,
+    rateLimitPerMin: 5,
+    authVerifier: async (body) => {
+      if (body.id_token === "valid-sso-jwt") {
+        return {
+          principal: "sso-ops-1",
+          tenantKey: "platform",
+          role: "ops_approver",
+          allowedTenants: ["platform", "tenant-b"],
+        };
+      }
+      return null;
+    },
+    stepUpVerifier: async (session, body) => session.principal === "sso-ops-1" && body.totp === "654321",
+    fetchImpl: async (url, init) => {
+      captured.push({ url, headers: init.headers });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Malformed Host header -> 400 Bad Request (never 502)
+    const http = await import("node:http");
+    const badHostStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port, path: "/healthz", method: "GET", headers: { Host: "bad host/evil" } },
+        (res) => resolve(res.statusCode),
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(badHostStatus, 400);
+
+    // Invalid SSO token -> 401
+    let res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id_token: "bad" }),
+    });
+    assert.equal(res.status, 401);
+
+    // Valid SSO token -> 200 with Secure cookie + HSTS
+    res = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id_token: "valid-sso-jwt" }),
+    });
+    assert.equal(res.status, 200);
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    assert.match(setCookie, /Secure/);
+    assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=63072000/);
+    const cookie = setCookie.split(";")[0];
+    const sess = await res.json();
+
+    // Step-up via stepUpVerifier
+    res = await fetch(`${base}/api/auth/step-up`, {
+      method: "POST",
+      headers: { cookie, "x-csrf-token": sess.csrf_token, "content-type": "application/json" },
+      body: JSON.stringify({ totp: "654321" }),
+    });
+    assert.equal(res.status, 200);
+
+    // Proxied request includes x-auth-key-id
+    res = await fetch(`${base}/api/v1/accounts`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    assert.equal(captured[0].headers["x-auth-key-id"], "k-2026-q4");
+
+    // Exhaust remaining rate limit budget -> 429 with Retry-After
+    let hit429 = false;
+    for (let i = 0; i < 6; i += 1) {
+      const r = await fetch(`${base}/api/auth/session`, { headers: { cookie } });
+      if (r.status === 429) {
+        hit429 = true;
+        assert.ok(Number(r.headers.get("retry-after")) >= 1);
+        break;
+      }
+    }
+    assert.equal(hit429, true);
   } finally {
     server.close();
   }

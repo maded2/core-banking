@@ -220,7 +220,7 @@ pub async fn file_claim(pool: &PgPool, req: FileClaimRequest) -> Result<Uuid> {
     // FR-909: the claim is linked to an actual completed push payment —
     // the claimant's own, never more than it was, and at most one active/paid
     // claim per payment (S-13).
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let tenant = tenancy::require_active_account_tenant(&mut *tx, req.account_id).await?;
     crate::db::set_tenant_context(&mut tx, &tenant).await?;
     let policy = load_market(&mut *tx, &tenant, &req.market).await?;
@@ -327,7 +327,7 @@ pub struct DecideClaimRequest {
 }
 
 pub async fn decide_claim(pool: &PgPool, req: DecideClaimRequest) -> Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let row = sqlx::query(
         "SELECT tenant_key, market, currency, amount_claimed, raised_by, status \
          FROM reimbursement_claims WHERE id = $1 FOR UPDATE",
@@ -520,7 +520,7 @@ pub async fn pay_claim(pool: &PgPool, req: PayClaimRequest) -> Result<Uuid> {
     };
 
     let movement_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     // Lock the claim FOR UPDATE so concurrent payouts serialize cleanly, then
     // insert the movement before setting paid_movement_id (FK).

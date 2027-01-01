@@ -333,7 +333,7 @@ async fn release_hold_inner(
     hold_id: Uuid,
     actor: &str,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     let row = match expected_account_id {
         Some(acct_id) => {
@@ -658,7 +658,7 @@ pub async fn freeze_account(pool: &PgPool, req: FreezeRequest) -> Result<Uuid> {
     // WS 2.3: the freeze record, the status change and the audit commit
     // together. (The double-freeze race is lifecycle territory — WS 2.4.)
     let id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let locked_status: Option<String> =
         sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1 FOR UPDATE")
             .bind(req.account_id)
@@ -741,7 +741,7 @@ pub async fn unfreeze_account(
     }
     // WS 2.3: the close-out, the status change and the audit commit
     // together.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     sqlx::query(
         "UPDATE account_freezes SET ended_at = now(), end_reason = $2 \
          WHERE account_id = $1 AND ended_at IS NULL",

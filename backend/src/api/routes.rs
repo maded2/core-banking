@@ -19,8 +19,8 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::api::auth::{
-    AuthContext, IdempotencyKey, Role, resolve_idempotency_key, verify_account_access,
-    verify_account_tenant,
+    AuthContext, AuthKeyRing, IdempotencyKey, RateLimiter, ReplayCache, ReplayStore, Role,
+    resolve_idempotency_key, verify_account_access, verify_account_tenant,
 };
 use crate::api::error::ApiError;
 use crate::db::ShardRouter;
@@ -60,6 +60,29 @@ pub struct ApiConfig {
     pub auth_hmac_secret: Option<Vec<u8>>,
 }
 
+/// Extended runtime security configuration supporting `AUTH_HMAC_SECRET` key
+/// rotation (`AuthKeyRing`), distributed multi-replica replay protection
+/// (`ReplayStore`), and per-principal HTTP rate limiting (`RateLimiter`).
+#[derive(Clone, Default)]
+pub struct SecurityOptions {
+    pub auth_keyring: Option<AuthKeyRing>,
+    pub replay_store: Option<Arc<dyn ReplayStore>>,
+    pub rate_limiter: Option<RateLimiter>,
+}
+
+impl From<ApiConfig> for SecurityOptions {
+    fn from(cfg: ApiConfig) -> Self {
+        Self {
+            auth_keyring: cfg
+                .auth_hmac_secret
+                .filter(|s| !s.is_empty())
+                .map(|s| AuthKeyRing::single("1", s)),
+            replay_store: None,
+            rate_limiter: None,
+        }
+    }
+}
+
 // T4: `ApiConfig::from_env` was removed — the HMAC secret is read from the
 // environment exactly once, at startup (`main.rs`), and passed explicitly.
 // Construct `ApiConfig { auth_hmac_secret }` directly; there is no second
@@ -76,7 +99,9 @@ pub struct AppState {
     pub pool: PgPool,
     pub shards: ShardRouter,
     pub auth_hmac_secret: Option<Vec<u8>>,
-    pub replay_cache: crate::api::auth::ReplayCache,
+    pub auth_keyring: Option<AuthKeyRing>,
+    pub replay_store: Arc<dyn ReplayStore>,
+    pub rate_limiter: Option<RateLimiter>,
     pub command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
     pub command_topic_prefix: String,
     pub metrics: Arc<ApiMetrics>,
@@ -136,7 +161,9 @@ fn internal_router_with_metrics(shards: ShardRouter, api_metrics: Arc<ApiMetrics
         pool,
         shards,
         auth_hmac_secret: None,
-        replay_cache: crate::api::auth::ReplayCache::new(),
+        auth_keyring: None,
+        replay_store: Arc::new(ReplayCache::new()),
+        rate_limiter: None,
         command_bus: None,
         command_topic_prefix: DEFAULT_COMMAND_TOPIC_PREFIX.to_string(),
         metrics: api_metrics,
@@ -163,11 +190,28 @@ pub fn split_routers_with_shards(
     command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
     command_topic_prefix: String,
 ) -> (Router, Router) {
+    split_routers_with_security(
+        shards,
+        SecurityOptions::from(cfg),
+        command_bus,
+        command_topic_prefix,
+    )
+}
+
+/// Build both the public `/v1/**` router and dedicated internal ops router
+/// with full [`SecurityOptions`] (`AuthKeyRing`, distributed `ReplayStore`,
+/// and `RateLimiter`).
+pub fn split_routers_with_security(
+    shards: ShardRouter,
+    sec: SecurityOptions,
+    command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
+    command_topic_prefix: String,
+) -> (Router, Router) {
     let shared_metrics = Arc::new(ApiMetrics::default());
     let internal = internal_router_with_metrics(shards.clone(), shared_metrics.clone());
-    let public = build_router(
+    let public = build_router_with_security(
         shards,
-        cfg,
+        sec,
         command_bus,
         command_topic_prefix,
         false,
@@ -236,6 +280,24 @@ pub fn public_router_with_shards(
     )
 }
 
+/// Build a router with explicit [`SecurityOptions`] and `include_ops` control.
+pub fn router_with_security(
+    shards: ShardRouter,
+    sec: SecurityOptions,
+    command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
+    command_topic_prefix: String,
+    include_ops: bool,
+) -> Router {
+    build_router_with_security(
+        shards,
+        sec,
+        command_bus,
+        command_topic_prefix,
+        include_ops,
+        Arc::new(ApiMetrics::default()),
+    )
+}
+
 fn build_router(
     shards: ShardRouter,
     cfg: ApiConfig,
@@ -244,12 +306,36 @@ fn build_router(
     include_ops: bool,
     api_metrics: Arc<ApiMetrics>,
 ) -> Router {
+    build_router_with_security(
+        shards,
+        SecurityOptions::from(cfg),
+        command_bus,
+        command_topic_prefix,
+        include_ops,
+        api_metrics,
+    )
+}
+
+fn build_router_with_security(
+    shards: ShardRouter,
+    sec: SecurityOptions,
+    command_bus: Option<Arc<dyn AsyncCommandPublisher>>,
+    command_topic_prefix: String,
+    include_ops: bool,
+    api_metrics: Arc<ApiMetrics>,
+) -> Router {
     let pool = shards.default_pool().clone();
+    let auth_hmac_secret = sec.auth_keyring.as_ref().map(|r| r.active_key().to_vec());
+    let replay_store = sec
+        .replay_store
+        .unwrap_or_else(|| Arc::new(ReplayCache::new()));
     let state = AppState {
         pool,
         shards,
-        auth_hmac_secret: cfg.auth_hmac_secret,
-        replay_cache: crate::api::auth::ReplayCache::new(),
+        auth_hmac_secret,
+        auth_keyring: sec.auth_keyring,
+        replay_store,
+        rate_limiter: sec.rate_limiter,
         command_bus,
         command_topic_prefix,
         metrics: api_metrics,
@@ -1538,12 +1624,14 @@ async fn execute_conversion(
     auth.require_role(MONEY_OPS_ROLES, "FX conversion execution")?;
     let idempotency_key = resolve_idempotency_key(&header_key, body.idempotency_key)?;
     let pool = state.pool_for(&auth.tenant_key);
+    let mut qtx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let quote_row: Option<(Uuid, String, Decimal)> =
         sqlx::query_as("SELECT account_id, from_ccy, amount_from FROM fx_quotes WHERE id = $1")
             .bind(body.quote_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *qtx)
             .await
             .map_err(crate::error::Error::from)?;
+    drop(qtx);
     if let Some((acct_id, ref from_ccy_code, amount_from)) = quote_row {
         verify_account_access(pool, &auth, acct_id).await?;
         if let Some(bus) = &state.command_bus {
@@ -1842,12 +1930,15 @@ async fn approve_change_request(
         "governance approval",
     )?;
     auth.require_step_up("governance approval")?;
+    let pool = state.pool_for(&auth.tenant_key);
+    let mut rtx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let req_tenant: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM tenant_change_requests WHERE id = $1")
             .bind(request_id)
-            .fetch_optional(state.pool_for(&auth.tenant_key))
+            .fetch_optional(&mut *rtx)
             .await
             .map_err(crate::error::Error::from)?;
+    drop(rtx);
     if let Some(t) = req_tenant
         && t != auth.tenant_key
     {
@@ -1966,12 +2057,15 @@ async fn decide_reimbursement_claim(
         "reimbursement decision",
     )?;
     auth.require_step_up("reimbursement decision")?;
+    let pool = state.pool_for(&auth.tenant_key);
+    let mut ctx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let claim_tenant: Option<String> =
         sqlx::query_scalar("SELECT tenant_key FROM reimbursement_claims WHERE id = $1")
             .bind(claim_id)
-            .fetch_optional(state.pool_for(&auth.tenant_key))
+            .fetch_optional(&mut *ctx)
             .await
             .map_err(crate::error::Error::from)?;
+    drop(ctx);
     if let Some(t) = claim_tenant
         && t != auth.tenant_key
     {
@@ -2041,15 +2135,20 @@ async fn verify_batch_tenant(
     auth: &AuthContext,
     batch_id: Uuid,
 ) -> Result<(), ApiError> {
+    let mut btx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let batch_tenant: Option<String> =
         sqlx::query_scalar("SELECT tenant FROM migration_batches WHERE id = $1")
             .bind(batch_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *btx)
             .await
             .map_err(crate::error::Error::from)?;
-    if let Some(t) = batch_tenant
-        && t != auth.tenant_key
-    {
+    drop(btx);
+    let Some(t) = batch_tenant else {
+        return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
+            "migration batch {batch_id}"
+        ))));
+    };
+    if t != auth.tenant_key {
         // M-2: return 404 to avoid disclosing cross-tenant resource existence.
         return Err(ApiError::Domain(crate::error::Error::NotFound(format!(
             "migration batch {batch_id}"
@@ -2107,12 +2206,14 @@ async fn verify_payment_tenant(
     auth: &AuthContext,
     payment_id: Uuid,
 ) -> Result<(), ApiError> {
+    let mut ptx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let account_id: Option<Uuid> =
         sqlx::query_scalar("SELECT account_id FROM payments WHERE id = $1")
             .bind(payment_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *ptx)
             .await
             .map_err(crate::error::Error::from)?;
+    drop(ptx);
     match account_id {
         Some(acct) => verify_account_tenant(pool, auth, acct).await,
         None => Err(ApiError::Domain(crate::error::Error::NotFound(format!(
@@ -2167,12 +2268,15 @@ async fn get_payment_status(
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // H-1: enforce customer account ownership/mandate access on payment reads.
+    let pool = state.pool_for(&auth.tenant_key);
+    let mut ptx = crate::db::begin_tenant_tx(pool, &auth.tenant_key).await?;
     let account_id: Option<Uuid> =
         sqlx::query_scalar("SELECT account_id FROM payments WHERE id = $1")
             .bind(payment_id)
-            .fetch_optional(state.pool_for(&auth.tenant_key))
+            .fetch_optional(&mut *ptx)
             .await
             .map_err(crate::error::Error::from)?;
+    drop(ptx);
     match account_id {
         Some(acct) => verify_account_access(state.pool_for(&auth.tenant_key), &auth, acct).await?,
         None => {

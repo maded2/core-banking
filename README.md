@@ -8,7 +8,7 @@ requirements through to enforced behaviour.**
 > mutation**, and **prove tamper-evidence** — exact decimal money (no floats), append-only
 > triggers blocking `UPDATE`/`DELETE`/`TRUNCATE`, per-account `HMAC-SHA256` hash chains
 > (`chain_seq` / `tip_mac` / `key_id`), fail-closed PostgreSQL Row-Level Security across
-> 28 tables, 3-role DB separation, signed RBAC across API (11 roles) and Back Office
+> 58 tables, 3-role DB separation, signed RBAC across API (11 roles) and Back Office
 > BFF/UI (9 roles), step-up MFA, and immutable audit trails with SHA-256 export manifests.
 
 `core-banking` is the domain core for a core banking platform serving three operating
@@ -87,11 +87,11 @@ hash-chaining, and constant-time `HMAC-SHA256` `row_mac` signatures with `MacKey
 key-versioning (`LEDGER_HMAC_SECRET`, `LEDGER_HMAC_KEY_ID`, `LEDGER_HMAC_RETIRED_KEYS`,
 migrations `0008`/`0010`/`0014`/`0016`) to detect field tampering, middle deletions,
 reordering, and tail deletions. Fail-closed PostgreSQL Row-Level Security (RLS) isolates
-28 tables (18 direct tenant-scoped + 9 core account/ledger + `audit_log`, migrations
-`0010`–`0013`, `0017`) whenever `app.tenant_key` is set via `db::begin_tenant_tx`, and
+58 tables (all tenant- and account-scoped tables; only global scheme-code dictionary `scheme_status_mappings` is non-tenant, migrations
+`0010`–`0013`, `0017`–`0018`) whenever `app.tenant_key` is set via `db::begin_tenant_tx` / `db::with_tenant_scope`, and
 `backend/scripts/setup_db_roles.sql` separates `corebank_migrator` (DDL owner),
 least-privilege `corebank_app` (fail-closed RLS runtime), and `corebank_worker`
-(`BYPASSRLS` cross-tenant background workers), automated & verified (12/12 checks) by
+(`BYPASSRLS` cross-tenant background workers), automated & verified (13/13 checks) by
 `backend/scripts/bootstrap_db_security.sh`. Corrections are new linked movements, never
 updates: deposit/transfer reversals, fee waivers, and interest reversals are guarded by
 partial unique indexes and row locks so they can happen once. Fee charges are uniquely
@@ -140,11 +140,12 @@ outboxing.
 
 | Metric | Value |
 |---|---|
-| Tests | **464** (across **91 suites**: 448 PostgreSQL integration & property/stateful fuzzing + 16 unit, plus `backend/fuzz/` libFuzzer targets) + **11** Back Office BFF & fuzzing tests + **12/12** DB security checks (`make db-security-verify`) |
+| Tests | **467** (across **91 suites**: 451 PostgreSQL integration & property/stateful fuzzing + 16 unit, plus `backend/fuzz/` libFuzzer targets) + **12** Back Office BFF & fuzzing tests + **13/13** DB security checks (`make db-security-verify`) |
 | Code Coverage | **90.57%** Rust workspace line coverage (`16,694 / 18,432` lines; `84.21%` regions; `80.51%` functions via `cargo llvm-cov --workspace --all-targets`, gate `>= 80%`) — **91.07%** across domain `service/` (`11,358 / 12,472` lines), **95.09%** `api/` (`routes.rs` `97.40%`, `auth.rs` `94.55%`, `backoffice.rs` `92.97%`), **91.31%** `workers/` (`outbox_relay.rs` `92.00%`, `command_bus.rs` `91.69%`, `scheduler.rs` `88.83%`); Back Office BFF **95.25%** lines (`rbac.mjs` `100.00%`, `hmac.mjs` `100.00%`, `server.mjs` `92.21%`) |
 | Mocks | **Zero in domain/DB** — all ledger & API tests execute real SQL against real PostgreSQL and triggers |
 | Lints | `cargo fmt --check` + `clippy --all-targets -- -D warnings`: **0 warnings** |
-| Schema & Migrations | 59 tables via `sqlx::migrate!` (`backend/migrations/0001..0017`); migrations are the single source of truth (verified against `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; fail-closed RLS on 28 tables |
+| Schema & Migrations | 59 tables via `sqlx::migrate!` (`backend/migrations/0001..0018`); migrations are the single source of truth (verified against `backend/schema.sql`); append-only & `TRUNCATE` triggers on 16 tables; fail-closed RLS on 58 tables |
+| Formal Verification | **16 Quint models** (all passing `typecheck`, `test`, and 500-sample `inv_all` simulation) covering every customer transaction + **11 Kani harnesses** (`#[cfg(kani)]`) — see [docs/formal-verification.md](docs/formal-verification.md) and [formal/README.md](formal/README.md) |
 
 ---
 
@@ -173,9 +174,11 @@ Prerequisites: Rust toolchain and Docker (postgres:16 + Pulsar via `make up`). `
 
 ```bash
 make up                  # start local PostgreSQL 16 + Pulsar (auto-bootstraps dev/.env)
-make test                # cargo test against PostgreSQL (464 tests)
+make test                # cargo test against PostgreSQL (467 tests)
 make test-backoffice     # Back Office BFF, RBAC & fuzzing tests (11 tests)
 make fuzz-test           # property/stateful Rust fuzzing + Back Office fuzzing suites
+make verify-formal       # typecheck, test, and simulate all 16 Quint formal models
+make verify-kani         # run all 11 Kani Rust bounded model checking harnesses
 make db-security-verify  # bootstrap 3 DB roles and verify immutability + RLS (12/12 checks)
 make check               # cargo fmt --check + cargo clippy --all-targets -- -D warnings
 make build               # cargo build
@@ -234,7 +237,7 @@ auto-migrate at boot; run `RUN_MIGRATIONS_ONLY=true` (dedicated K8s pre-sync job
 | **Core Banking API** (`corebank-backend`) | `http://127.0.0.1:3000` | Versioned `/v1/**` REST API (accounts, deposits, payments, transfers, FX, interest, fees, disputes, governance, migration, back-office queues), signed HMAC auth, 11-role API RBAC, step-up MFA, RFC 9457 errors, and per-job advisory-locked periodic scheduler |
 | **Internal Ops Listener** *(opt-in via `INTERNAL_LISTEN_ADDR`)* | `http://127.0.0.1:9090` | `/healthz`, `/readyz`, and `/metrics` sharing live `ApiMetrics` counters with the public API (separated from public `/v1/**` traffic when configured) |
 | **Back Office BFF & Web SPA** (`backoffice/`) | `http://127.0.0.1:4000` | Fail-closed 9-role operational console for Account Management, Payments & Reconciliation, AML & Fraud, Audit & Governance, Migration, Account & Settings, and Log Out |
-| **PostgreSQL 16** (`cb-postgres`) | `localhost:5432` | Live `corebank` database (migrations `0001..0017`, append-only & `TRUNCATE` triggers, `HMAC-SHA256` hash chains with `key_id` rotation, fail-closed tenant RLS across 28 tables, `HASH (account_id)` outbox partitioning) |
+| **PostgreSQL 16** (`cb-postgres`) | `localhost:5432` | Live `corebank` database (migrations `0001..0018`, append-only & `TRUNCATE` triggers, `HMAC-SHA256` hash chains with `key_id` rotation, fail-closed tenant RLS across 58 tables, `HASH (account_id)` outbox partitioning) |
 | **Apache Pulsar 3.3.6** (`cb-pulsar`) | `localhost:6650` (broker) / `8080` (admin) | Optional per-shard command bus and outbox relay (`ENABLE_COMMAND_BUS` / `ENABLE_OUTBOX_RELAY`) |
 | **Synthetic Replay Harness** | `backend/replay/` · `backend/examples/replay_100.rs` | Deterministic 100-account / 1,556-transaction dataset and runner for Functionality, Audit/Integrity, EOD, Statements, and Performance — see [Replay Test Report](docs/replay-test-report.md) |
 

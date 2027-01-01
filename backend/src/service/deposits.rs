@@ -397,7 +397,7 @@ async fn transition(
     action: &'static str,
     create_hold_expiry_hours: Option<i64>,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     let row = sqlx::query(
         "SELECT status, direction, channel, account_id, currency, amount \
@@ -518,7 +518,7 @@ pub async fn reverse_deposit(pool: &PgPool, req: ReverseRequest) -> Result<Movem
     }
 
     let reversal_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     // Lock the original movement first so concurrent reversals serialize on the row.
     let orig_row = sqlx::query(&format!(

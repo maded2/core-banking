@@ -572,7 +572,7 @@ pub async fn approve_change(pool: &PgPool, req: &ApproveChangeRequest) -> Result
 
     // Lock the change request FOR UPDATE at the start of the transaction so
     // concurrent committee quorum completions and rejections serialize cleanly.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let row = sqlx::query(
         "SELECT tenant_key, change_class, payload, maker, why, status \
          FROM tenant_change_requests WHERE id = $1 FOR UPDATE",
@@ -708,7 +708,7 @@ pub async fn reject_change(
         return Err(Error::validation("a rejection carries its reason (FR-901)"));
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let row = sqlx::query(
         "SELECT tenant_key, maker, why, status FROM tenant_change_requests WHERE id = $1 FOR UPDATE",
     )

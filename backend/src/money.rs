@@ -138,3 +138,51 @@ mod tests {
         assert!(Money::new(Decimal::from_str("1000.5").unwrap(), Currency::Jpy).is_err());
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    fn any_currency() -> Currency {
+        match kani::any::<u8>() % 8 {
+            0 => Currency::Gbp,
+            1 => Currency::Eur,
+            2 => Currency::Usd,
+            3 => Currency::Hkd,
+            4 => Currency::Sgd,
+            5 => Currency::Jpy,
+            6 => Currency::Aud,
+            _ => Currency::Cny,
+        }
+    }
+
+    #[kani::proof]
+    fn verify_currency_code_round_trip_and_exponent() {
+        let ccy = any_currency();
+        let parsed = Currency::parse(ccy.code());
+        assert_eq!(parsed.ok(), Some(ccy));
+        if ccy == Currency::Jpy {
+            assert_eq!(ccy.exponent(), 0);
+        } else {
+            assert_eq!(ccy.exponent(), 2);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_money_new_enforces_non_negative_and_minor_unit_precision() {
+        let ccy = any_currency();
+        let mantissa: i64 = kani::any();
+        let scale: u32 = kani::any();
+        kani::assume(scale <= 6);
+        let amount = Decimal::new(mantissa, scale);
+        let res = Money::new(amount, ccy);
+        if mantissa < 0 || scale > ccy.exponent() {
+            assert!(res.is_err());
+        } else {
+            let money = res.expect("non-negative amount within currency scale must succeed");
+            assert_eq!(money.currency, ccy);
+            assert!(money.amount >= Decimal::ZERO);
+            assert!(money.rounded_for_display() >= Decimal::ZERO);
+        }
+    }
+}

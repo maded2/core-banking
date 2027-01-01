@@ -213,7 +213,7 @@ pub async fn close_account(pool: &PgPool, req: CloseAccountRequest) -> Result<Cl
     // Open the disposition transaction first and lock the closing account
     // (plus any receiving account, sorted by UUID) FOR UPDATE so concurrent
     // closures, freezes, and payouts serialize cleanly.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     if let Some(r) = req.residual_account {
         if r == req.account_id {

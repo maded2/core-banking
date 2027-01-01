@@ -1,5 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
@@ -8,6 +11,8 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use crate::api::error::ApiError;
@@ -40,9 +45,18 @@ const MAX_REPLAY_ENTRIES_PER_TENANT: usize = 10_000;
 pub const MAX_AUTH_HEADER_LEN: usize = 256;
 
 /// P2-2: pluggable nonce replay-protection backend (in-memory for single-pod
-/// deployments; Redis `SET ... NX EX` for multi-pod Kubernetes clusters).
+/// deployments; Redis `SET ... EX ... NX` for multi-pod Kubernetes clusters).
 pub trait ReplayStore: Send + Sync {
     fn check_and_insert(&self, nonce: &str, now: i64, ttl_secs: i64) -> bool;
+
+    fn check_and_insert_async<'a>(
+        &'a self,
+        nonce: &'a str,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { self.check_and_insert(nonce, now, ttl_secs) })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +170,433 @@ impl ReplayCache {
 impl ReplayStore for ReplayCache {
     fn check_and_insert(&self, nonce: &str, now: i64, ttl_secs: i64) -> bool {
         ReplayCache::check_and_insert(self, nonce, now, ttl_secs)
+    }
+}
+
+/// Maximum retired keys accepted in `AUTH_HMAC_RETIRED_KEYS` to bound worst-case
+/// verification work when `x-auth-key-id` is omitted.
+pub const MAX_RETIRED_AUTH_KEYS: usize = 8;
+
+/// Maximum byte length for key identifiers (`AUTH_HMAC_KEY_ID` / `x-auth-key-id`).
+pub const MAX_AUTH_KEY_ID_LEN: usize = 64;
+
+fn validate_key_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("key_id must not be empty".to_string());
+    }
+    if trimmed.len() > MAX_AUTH_KEY_ID_LEN {
+        return Err(format!(
+            "key_id exceeds maximum length of {MAX_AUTH_KEY_ID_LEN} bytes"
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'|')
+    {
+        return Err("key_id must contain printable ASCII characters without spaces or '|'".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Key ring supporting zero-downtime `AUTH_HMAC_SECRET` rotation across API
+/// replicas and Back Office / gateway clients.
+#[derive(Debug, Clone)]
+pub struct AuthKeyRing {
+    active_key_id: String,
+    active_key: Vec<u8>,
+    retired_keys: BTreeMap<String, Vec<u8>>,
+}
+
+impl AuthKeyRing {
+    pub fn single(key_id: impl Into<String>, secret: Vec<u8>) -> Self {
+        Self {
+            active_key_id: key_id.into(),
+            active_key: secret,
+            retired_keys: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_retired(
+        active_key_id: impl Into<String>,
+        active_key: Vec<u8>,
+        retired: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, String> {
+        let active_id = validate_key_id(&active_key_id.into())?;
+        let mut cleaned = BTreeMap::new();
+        for (k, v) in retired {
+            let kid = validate_key_id(&k)?;
+            if kid != active_id {
+                cleaned.insert(kid, v);
+            }
+        }
+        if cleaned.len() > MAX_RETIRED_AUTH_KEYS {
+            return Err(format!(
+                "AUTH_HMAC_RETIRED_KEYS contains {} keys; maximum allowed is {MAX_RETIRED_AUTH_KEYS}",
+                cleaned.len()
+            ));
+        }
+        Ok(Self {
+            active_key_id: active_id,
+            active_key,
+            retired_keys: cleaned,
+        })
+    }
+
+    pub fn active_key_id(&self) -> &str {
+        &self.active_key_id
+    }
+
+    pub fn active_key(&self) -> &[u8] {
+        &self.active_key
+    }
+
+    /// Constant-time HMAC verification against a specific `key_id` (when supplied
+    /// via `x-auth-key-id`) or against the active key followed by retired keys
+    /// for backwards compatibility with unversioned clients.
+    pub fn verify(&self, key_id_hint: Option<&str>, payload: &[u8], sig_bytes: &[u8]) -> bool {
+        let verify_with = |secret: &[u8]| -> bool {
+            let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key size");
+            mac.update(payload);
+            mac.verify_slice(sig_bytes).is_ok()
+        };
+        if let Some(kid) = key_id_hint {
+            if kid == self.active_key_id {
+                return verify_with(&self.active_key);
+            }
+            return self
+                .retired_keys
+                .get(kid)
+                .is_some_and(|secret| verify_with(secret));
+        }
+        if verify_with(&self.active_key) {
+            return true;
+        }
+        self.retired_keys.values().any(|secret| verify_with(secret))
+    }
+}
+
+/// Build an [`AuthKeyRing`] from `AUTH_HMAC_SECRET`, optional `AUTH_HMAC_KEY_ID`
+/// (default `"1"`), and optional `AUTH_HMAC_RETIRED_KEYS` JSON object.
+pub fn auth_keyring_from_env(
+    listen_addr: std::net::SocketAddr,
+) -> Result<Option<AuthKeyRing>, String> {
+    let allow_insecure_dev = crate::db::allow_insecure_dev_auth();
+    let secret = std::env::var("AUTH_HMAC_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
+    let key_id = std::env::var("AUTH_HMAC_KEY_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let retired_json = std::env::var("AUTH_HMAC_RETIRED_KEYS")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    build_auth_keyring(
+        listen_addr,
+        secret,
+        key_id.as_deref(),
+        retired_json.as_deref(),
+        allow_insecure_dev,
+    )
+}
+
+pub fn build_auth_keyring(
+    listen_addr: std::net::SocketAddr,
+    auth_secret: Option<Vec<u8>>,
+    key_id: Option<&str>,
+    retired_json: Option<&str>,
+    allow_insecure_dev: bool,
+) -> Result<Option<AuthKeyRing>, String> {
+    require_secure_listen_or_secret_with_flag(
+        listen_addr,
+        auth_secret.as_deref(),
+        allow_insecure_dev,
+    )?;
+    let Some(active_secret) = auth_secret.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let active_id = validate_key_id(key_id.unwrap_or("1"))?;
+    let mut retired = BTreeMap::new();
+    if let Some(raw) = retired_json {
+        let parsed: BTreeMap<String, String> = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid AUTH_HMAC_RETIRED_KEYS JSON: {e}"))?;
+        for (k, v) in parsed {
+            let kid = validate_key_id(&k)?;
+            if v.is_empty() {
+                return Err(format!(
+                    "retired auth key '{kid}' in AUTH_HMAC_RETIRED_KEYS must not be empty"
+                ));
+            }
+            if !allow_insecure_dev && v.len() < MIN_AUTH_SECRET_LEN {
+                return Err(format!(
+                    "retired auth key '{kid}' is too short ({} bytes); minimum required is {MIN_AUTH_SECRET_LEN} bytes",
+                    v.len()
+                ));
+            }
+            retired.insert(kid, v.into_bytes());
+        }
+    }
+    AuthKeyRing::with_retired(active_id, active_secret, retired).map(Some)
+}
+
+/// Distributed Redis RESP2 [`ReplayStore`] using atomic `SET key 1 EX ttl NX`
+/// across multi-replica pods without external crate dependencies.
+#[derive(Debug, Clone)]
+pub struct RedisReplayStore {
+    addr: String,
+    username: Option<String>,
+    password: Option<String>,
+    db: u32,
+    key_prefix: String,
+    timeout: Duration,
+}
+
+impl RedisReplayStore {
+    pub fn from_url(url: &str) -> Result<Self, String> {
+        let trimmed = url.trim();
+        let rest = trimmed.strip_prefix("redis://").ok_or_else(|| {
+            "REDIS_URL must start with redis:// (use a local TLS tunnel/sidecar for encrypted transport)".to_string()
+        })?;
+        let (authority, path_part) = match rest.split_once('/') {
+            Some((a, p)) => (a, p),
+            None => (rest, ""),
+        };
+        let (userinfo, host_port) = match authority.rsplit_once('@') {
+            Some((u, hp)) => (Some(u), hp),
+            None => (None, authority),
+        };
+        let (username, password) = match userinfo {
+            None => (None, None),
+            Some(u) => match u.split_once(':') {
+                Some(("", pass)) => (None, Some(pass.to_string()).filter(|s| !s.is_empty())),
+                Some((user, pass)) => (
+                    Some(user.to_string()).filter(|s| !s.is_empty()),
+                    Some(pass.to_string()),
+                ),
+                None if !u.is_empty() => (None, Some(u.to_string())),
+                None => (None, None),
+            },
+        };
+        let host_port = host_port.trim();
+        if host_port.is_empty() {
+            return Err("REDIS_URL is missing host".to_string());
+        }
+        let addr = if host_port.starts_with('[') {
+            if host_port.contains("]:") {
+                host_port.to_string()
+            } else {
+                format!("{host_port}:6379")
+            }
+        } else if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:6379")
+        };
+        let db_str = path_part.split(['?', '#']).next().unwrap_or("").trim();
+        let db: u32 = if db_str.is_empty() {
+            0
+        } else {
+            db_str
+                .parse()
+                .map_err(|_| format!("invalid Redis database index '{db_str}' in REDIS_URL"))?
+        };
+        Ok(Self {
+            addr,
+            username,
+            password,
+            db,
+            key_prefix: "cb:nonce:".to_string(),
+            timeout: Duration::from_secs(2),
+        })
+    }
+
+    fn encode_resp_cmd(args: &[&str]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+        for arg in args {
+            buf.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+            buf.extend_from_slice(arg.as_bytes());
+            buf.extend_from_slice(b"\r\n");
+        }
+        buf
+    }
+
+    async fn read_resp_line(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Option<String> {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    }
+
+    async fn set_nx_ex(&self, nonce: &str, ttl_secs: i64) -> bool {
+        let ttl_str = ttl_secs.max(1).to_string();
+        let key = format!("{}{}", self.key_prefix, sha256_hex(nonce.as_bytes()));
+        let fut = async {
+            let stream = TcpStream::connect(&self.addr).await.ok()?;
+            let _ = stream.set_nodelay(true);
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+
+            if let Some(ref pass) = self.password {
+                let auth_cmd = match self.username.as_deref() {
+                    Some(user) => Self::encode_resp_cmd(&["AUTH", user, pass]),
+                    None => Self::encode_resp_cmd(&["AUTH", pass]),
+                };
+                write_half.write_all(&auth_cmd).await.ok()?;
+                let resp = Self::read_resp_line(&mut reader).await?;
+                if !resp.starts_with("+OK") {
+                    return Some(false);
+                }
+            }
+            if self.db > 0 {
+                let db_str = self.db.to_string();
+                let sel_cmd = Self::encode_resp_cmd(&["SELECT", &db_str]);
+                write_half.write_all(&sel_cmd).await.ok()?;
+                let resp = Self::read_resp_line(&mut reader).await?;
+                if !resp.starts_with("+OK") {
+                    return Some(false);
+                }
+            }
+
+            let set_cmd = Self::encode_resp_cmd(&["SET", &key, "1", "EX", &ttl_str, "NX"]);
+            write_half.write_all(&set_cmd).await.ok()?;
+            let resp = Self::read_resp_line(&mut reader).await?;
+            Some(resp.starts_with("+OK"))
+        };
+
+        tokio::time::timeout(self.timeout, fut)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+}
+
+impl ReplayStore for RedisReplayStore {
+    fn check_and_insert(&self, _nonce: &str, _now: i64, _ttl_secs: i64) -> bool {
+        // Fail closed if invoked synchronously; async HTTP middleware calls
+        // `check_and_insert_async`.
+        false
+    }
+
+    fn check_and_insert_async<'a>(
+        &'a self,
+        nonce: &'a str,
+        _now: i64,
+        ttl_secs: i64,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { self.set_nx_ex(nonce, ttl_secs).await })
+    }
+}
+
+/// Resolve the runtime [`ReplayStore`] from `REDIS_URL` and enforce
+/// `REQUIRE_DISTRIBUTED_REPLAY_STORE=true` for multi-replica deployments.
+pub fn replay_store_from_env() -> Result<Arc<dyn ReplayStore>, String> {
+    let require_distributed = std::env::var("REQUIRE_DISTRIBUTED_REPLAY_STORE")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let redis_url = std::env::var("REDIS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    build_replay_store(redis_url.as_deref(), require_distributed)
+}
+
+pub fn build_replay_store(
+    redis_url: Option<&str>,
+    require_distributed: bool,
+) -> Result<Arc<dyn ReplayStore>, String> {
+    if let Some(url) = redis_url {
+        let store = RedisReplayStore::from_url(url)?;
+        return Ok(Arc::new(store));
+    }
+    if require_distributed {
+        return Err(
+            "refusing to start with REQUIRE_DISTRIBUTED_REPLAY_STORE=true when REDIS_URL is unset: \
+             multi-replica deployments require a shared ReplayStore to block cross-pod nonce replay"
+                .to_string(),
+        );
+    }
+    Ok(Arc::new(ReplayCache::new()))
+}
+
+const RATE_LIMIT_SHARDS: usize = 16;
+const MAX_RATE_BUCKETS_PER_SHARD: usize = 4_096;
+
+#[derive(Debug, Clone, Copy)]
+struct RateWindow {
+    window_start: i64,
+    count: u32,
+}
+
+/// Lock-sharded fixed-window per-principal HTTP rate limiter protecting `/v1/**`
+/// against application-layer DoS bursts.
+#[derive(Debug, Clone)]
+pub struct RateLimiter {
+    max_requests: u32,
+    window_secs: i64,
+    shards: Arc<Vec<Mutex<HashMap<String, RateWindow>>>>,
+}
+
+impl RateLimiter {
+    pub fn new(max_requests: u32, window_secs: i64) -> Self {
+        let shards = (0..RATE_LIMIT_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect();
+        Self {
+            max_requests: max_requests.max(1),
+            window_secs: window_secs.max(1),
+            shards: Arc::new(shards),
+        }
+    }
+
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let Some(raw) = std::env::var("API_RATE_LIMIT_PER_MIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let limit: u32 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("API_RATE_LIMIT_PER_MIN must be a non-negative integer, got '{raw}'"))?;
+        if limit == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self::new(limit, 60)))
+    }
+
+    /// Check whether `key` is within its rate budget at `now` (Unix seconds).
+    /// Returns `Ok(())` when allowed or `Err(retry_after_secs)` when throttled.
+    pub fn check(&self, key: &str, now: i64) -> Result<(), u64> {
+        let idx = fnv1a_hash(key.as_bytes()) % self.shards.len();
+        let Ok(mut map) = self.shards[idx].lock() else {
+            return Err(1);
+        };
+        let window_secs = self.window_secs;
+        let current_window = now - now.rem_euclid(window_secs);
+        if map.len() >= (MAX_RATE_BUCKETS_PER_SHARD * 4) / 5 {
+            map.retain(|_, w| w.window_start >= current_window);
+            if map.len() >= MAX_RATE_BUCKETS_PER_SHARD && !map.contains_key(key) {
+                let retry = (current_window + window_secs - now).max(1) as u64;
+                return Err(retry);
+            }
+        }
+        let entry = map.entry(key.to_string()).or_insert(RateWindow {
+            window_start: current_window,
+            count: 0,
+        });
+        if entry.window_start != current_window {
+            entry.window_start = current_window;
+            entry.count = 0;
+        }
+        if entry.count >= self.max_requests {
+            let retry = (current_window + window_secs - now).max(1) as u64;
+            return Err(retry);
+        }
+        entry.count += 1;
+        Ok(())
     }
 }
 
@@ -600,7 +1041,7 @@ pub async fn verify_account_access(
 /// Runs after routing. Reads the body, verifies `x-auth-signature` over the
 /// unambiguous length-prefixed canonical payload (including `Idempotency-Key`,
 /// `path_and_query`, and single-use `x-auth-nonce`), rejects replays via
-/// `state.replay_cache`, and re-injects the body unchanged for the handler.
+/// `state.replay_store`, and re-injects the body unchanged for the handler.
 pub async fn verify_signed_request(
     State(state): State<crate::api::routes::AppState>,
     request: axum::extract::Request,
@@ -611,7 +1052,39 @@ pub async fn verify_signed_request(
     if !request.uri().path().starts_with("/v1") {
         return next.run(request).await;
     }
-    let Some(secret) = state.auth_hmac_secret.clone() else {
+    if let Some(ref limiter) = state.rate_limiter {
+        let tenant_part = request
+            .headers()
+            .get("x-tenant-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_AUTH_HEADER_LEN)
+            .unwrap_or("anon");
+        let principal_part = request
+            .headers()
+            .get("x-principal")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_AUTH_HEADER_LEN)
+            .unwrap_or("anon");
+        let rate_key = format!("{tenant_part}\u{1f}{principal_part}");
+        if let Err(retry_after) = limiter.check(&rate_key, Utc::now().timestamp()) {
+            return ApiError::too_many_requests(
+                "rate limit exceeded; retry after the indicated window",
+                retry_after,
+            )
+            .into_response();
+        }
+    }
+    let Some(keyring) = state.auth_keyring.clone() else {
+        if let Some(t_raw) = request
+            .headers()
+            .get("x-tenant-key")
+            .and_then(|v| v.to_str().ok())
+            && let Ok(tenant_key) = validate_identity_header("x-tenant-key", t_raw)
+        {
+            return crate::db::with_tenant_scope(tenant_key, next.run(request)).await;
+        }
         return next.run(request).await;
     };
     let (parts, body) = request.into_parts();
@@ -702,6 +1175,20 @@ pub async fn verify_signed_request(
         }
         None => String::new(),
     };
+    let key_id_hint = match parts.headers.get("x-auth-key-id") {
+        Some(raw) => {
+            let Ok(s) = raw.to_str() else {
+                return ApiError::unauthorized("malformed x-auth-key-id header").into_response();
+            };
+            match validate_key_id(s) {
+                Ok(kid) => Some(kid),
+                Err(_) => {
+                    return ApiError::unauthorized("invalid x-auth-key-id header").into_response();
+                }
+            }
+        }
+        None => None,
+    };
     let sig_hex = match parts
         .headers
         .get("x-auth-signature")
@@ -738,20 +1225,19 @@ pub async fn verify_signed_request(
         &idempotency_key,
         &body_bytes,
     );
-    let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key size");
-    mac.update(&payload);
-    if mac.verify_slice(&sig_bytes).is_err() {
+    if !keyring.verify(key_id_hint.as_deref(), &payload, &sig_bytes) {
         return ApiError::unauthorized("invalid x-auth-signature").into_response();
     }
     let replay_key = format!("{tenant_key}\u{1f}{principal}\u{1f}{nonce}");
     if !state
-        .replay_cache
-        .check_and_insert(&replay_key, now, MAX_AUTH_CLOCK_SKEW_SECS * 2)
+        .replay_store
+        .check_and_insert_async(&replay_key, now, MAX_AUTH_CLOCK_SKEW_SECS * 2)
+        .await
     {
         return ApiError::unauthorized("replayed x-auth-nonce").into_response();
     }
     let rebuilt = axum::http::Request::from_parts(parts, axum::body::Body::from(body_bytes));
-    next.run(rebuilt).await
+    crate::db::with_tenant_scope(tenant_key, next.run(rebuilt)).await
 }
 
 /// R5 / C-1: fail-closed startup guard.
@@ -840,5 +1326,70 @@ pub fn resolve_idempotency_key(
         None => Err(ApiError::bad_request(
             "an idempotency key is required (Idempotency-Key header or body field)",
         )),
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_length_prefixed_framing_prevents_boundary_collisions() {
+        let a_bytes: [u8; 2] = kani::any();
+        let b_bytes: [u8; 2] = kani::any();
+        let c_bytes: [u8; 2] = kani::any();
+        let d_bytes: [u8; 2] = kani::any();
+        // Keep to printable ASCII so `str::from_utf8` always succeeds.
+        kani::assume(a_bytes.iter().all(|b| b.is_ascii_alphanumeric()));
+        kani::assume(b_bytes.iter().all(|b| b.is_ascii_alphanumeric()));
+        kani::assume(c_bytes.iter().all(|b| b.is_ascii_alphanumeric()));
+        kani::assume(d_bytes.iter().all(|b| b.is_ascii_alphanumeric()));
+
+        let a = std::str::from_utf8(&a_bytes).unwrap();
+        let b = std::str::from_utf8(&b_bytes).unwrap();
+        let c = std::str::from_utf8(&c_bytes).unwrap();
+        let d = std::str::from_utf8(&d_bytes).unwrap();
+
+        let split_a = kani::any::<usize>() % 3;
+        let split_b = kani::any::<usize>() % 3;
+        let (a1, b1) = (&a[..split_a], b);
+        let (c1, d1) = (&c[..split_b], d);
+        kani::assume((a1, b1) != (c1, d1));
+
+        let mut f1 = Vec::new();
+        append_length_prefixed(&mut f1, a1);
+        append_length_prefixed(&mut f1, b1);
+
+        let mut f2 = Vec::new();
+        append_length_prefixed(&mut f2, c1);
+        append_length_prefixed(&mut f2, d1);
+
+        assert_ne!(f1, f2);
+    }
+
+    #[kani::proof]
+    fn verify_rate_limiter_enforces_window_cap_and_positive_retry_after() {
+        let max_req: u32 = kani::any();
+        kani::assume((1..=5).contains(&max_req));
+        let limiter = RateLimiter::new(max_req, 60);
+        let now: i64 = kani::any();
+        kani::assume((1_700_000_000..=1_700_000_059).contains(&now));
+
+        for i in 0..max_req {
+            assert!(
+                limiter.check("t1\u{1f}u1", now).is_ok(),
+                "request {i} within budget must succeed"
+            );
+        }
+        let err = limiter.check("t1\u{1f}u1", now).unwrap_err();
+        assert!(err >= 1 && err <= 60);
+    }
+
+    #[kani::proof]
+    fn verify_role_parse_fails_closed_on_unknown_roles() {
+        assert_eq!(Role::parse("").unwrap(), Role::Customer);
+        assert_eq!(Role::parse("customer").unwrap(), Role::Customer);
+        assert!(Role::parse("superadmin").is_err());
+        assert!(Role::parse("root").is_err());
     }
 }

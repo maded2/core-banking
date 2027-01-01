@@ -359,7 +359,7 @@ async fn charge_fee(pool: &PgPool, fee: &FeeCharge<'_>) -> Result<ChargeOutcome>
     // WS 2.3: the balance, its record and the fee movement commit
     // together — a charged fee never exists without its balance, and the
     // movement is never orphaned by a half-created balance.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     if balance_created {
         sqlx::query(
             "INSERT INTO balances (account_id, currency, origin, created_on, market_marker) \
@@ -704,7 +704,7 @@ pub async fn waive_fee(pool: &PgPool, req: WaiveFeeRequest) -> Result<Uuid> {
         return Err(Error::validation("a waiver needs a reason (FR-1007)"));
     }
     let waiver_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     // Lock the original fee movement and re-check uniqueness inside tx
     // (backed by movements_single_reversal_idx).

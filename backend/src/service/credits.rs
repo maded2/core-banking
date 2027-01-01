@@ -207,7 +207,7 @@ async fn suspend(
     actor: &str,
 ) -> Result<CreditOutcome> {
     let suspense_id = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     sqlx::query(
         "INSERT INTO suspense (id, account_id, currency, amount, value_date, reason, reference) \
@@ -374,7 +374,7 @@ pub async fn resolve_suspense(
     // movement exists — a concurrent resolver sees zero rows and is refused
     // instead of applying the credit twice (FR-312). Gate, movement and
     // record commit together or not at all.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let new_status = if req.apply { "resolved" } else { "returned" };
     let claimed = sqlx::query("UPDATE suspense SET status = $2 WHERE id = $1 AND status = 'held'")
         .bind(req.suspense_id)

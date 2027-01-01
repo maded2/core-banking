@@ -89,6 +89,67 @@ const IDLE_TTL_MS = 15 * 60 * 1000;
 const ABSOLUTE_TTL_MS = 8 * 60 * 60 * 1000;
 const STEP_UP_TTL_MS = 5 * 60 * 1000;
 const MAX_BODY_BYTES = 1024 * 1024;
+const DEFAULT_MAX_SESSIONS = 10_000;
+const MAX_RATE_BUCKETS = 4_096;
+const HOST_HEADER_RE = /^[a-zA-Z0-9.\-[\]:]+$/;
+
+export function verifyCsrfToken(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string" || !expected) {
+    return false;
+  }
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+export class BoundedSessionStore {
+  constructor(maxSessions = DEFAULT_MAX_SESSIONS) {
+    this.maxSessions = Math.max(1, Number(maxSessions) || DEFAULT_MAX_SESSIONS);
+    this.map = new Map();
+  }
+
+  get(sid) {
+    return this.map.get(sid);
+  }
+
+  delete(sid) {
+    return this.map.delete(sid);
+  }
+
+  get size() {
+    return this.map.size;
+  }
+
+  pruneExpired(now = Date.now()) {
+    for (const [k, s] of this.map.entries()) {
+      if (now - s.createdAt > ABSOLUTE_TTL_MS || now - s.lastSeenAt > IDLE_TTL_MS) {
+        this.map.delete(k);
+      }
+    }
+  }
+
+  set(sid, session) {
+    if (!this.map.has(sid) && this.map.size >= this.maxSessions) {
+      this.pruneExpired(Date.now());
+      if (this.map.size >= this.maxSessions) {
+        // Evict the oldest-idle session (LRU by lastSeenAt).
+        let oldestKey = null;
+        let oldestSeen = Infinity;
+        for (const [k, s] of this.map.entries()) {
+          if (s.lastSeenAt < oldestSeen) {
+            oldestSeen = s.lastSeenAt;
+            oldestKey = k;
+          }
+        }
+        if (oldestKey !== null) {
+          this.map.delete(oldestKey);
+        }
+      }
+    }
+    this.map.set(sid, session);
+  }
+}
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -98,7 +159,7 @@ const MIME_TYPES = {
   ".svg": "image/svg+xml",
 };
 
-function setSecurityHeaders(res) {
+function setSecurityHeaders(res, { hsts = false } = {}) {
   res.setHeader(
     "Content-Security-Policy",
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
@@ -108,10 +169,13 @@ function setSecurityHeaders(res) {
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Pragma", "no-cache");
+  if (hsts) {
+    res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
+  }
 }
 
-function sendJson(res, status, payload, extraHeaders = {}) {
-  setSecurityHeaders(res);
+function sendJson(res, status, payload, extraHeaders = {}, secOpts = {}) {
+  setSecurityHeaders(res, secOpts);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     ...extraHeaders,
@@ -119,11 +183,12 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(JSON.stringify(payload));
 }
 
-function sendProblem(res, status, title, detail, requestId) {
-  setSecurityHeaders(res);
+function sendProblem(res, status, title, detail, requestId, extraHeaders = {}, secOpts = {}) {
+  setSecurityHeaders(res, secOpts);
   res.writeHead(status, {
     "Content-Type": "application/problem+json; charset=utf-8",
     ...(requestId ? { "x-request-id": requestId } : {}),
+    ...extraHeaders,
   });
   res.end(
     JSON.stringify({
@@ -185,10 +250,23 @@ async function readBody(req) {
 export function createBffServer(config = {}) {
   const apiUrl = (config.apiUrl ?? process.env.COREBANK_API_URL ?? "http://127.0.0.1:3000").replace(/\/+$/, "");
   const authSecret = config.authSecret ?? process.env.AUTH_HMAC_SECRET ?? "";
+  const authKeyId = config.authKeyId ?? process.env.AUTH_HMAC_KEY_ID ?? "";
   const allowDevLogin =
     config.allowDevLogin ?? (process.env.ALLOW_DEV_LOGIN === "true");
-  const cookieSecure = config.cookieSecure ?? (process.env.COOKIE_SECURE === "true");
+  const cookieSecure =
+    config.cookieSecure ??
+    (process.env.COOKIE_SECURE !== undefined
+      ? process.env.COOKIE_SECURE === "true"
+      : !allowDevLogin);
+  const secOpts = { hsts: cookieSecure };
   const fetchImpl = config.fetchImpl ?? fetch;
+  const authVerifier = typeof config.authVerifier === "function" ? config.authVerifier : null;
+  const stepUpVerifier = typeof config.stepUpVerifier === "function" ? config.stepUpVerifier : null;
+  const maxSessions = Number(config.maxSessions ?? process.env.MAX_SESSIONS ?? DEFAULT_MAX_SESSIONS);
+  const rateLimitPerMin = Math.max(
+    0,
+    Number(config.rateLimitPerMin ?? process.env.BFF_RATE_LIMIT_PER_MIN ?? 0) || 0,
+  );
   // SEC-06: explicit tenant allowlist for tenant switching (comma-separated env or config array).
   const allowedTenantsRaw =
     config.allowedTenants ??
@@ -204,7 +282,32 @@ export function createBffServer(config = {}) {
     );
   }
 
-  const sessions = new Map();
+  const sessions = config.sessionStore ?? new BoundedSessionStore(maxSessions);
+  const rateWindows = new Map();
+
+  function checkRateLimit(key) {
+    if (rateLimitPerMin <= 0) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const windowStart = nowSec - (nowSec % 60);
+    if (rateWindows.size >= MAX_RATE_BUCKETS) {
+      for (const [k, w] of rateWindows.entries()) {
+        if (w.windowStart < windowStart) rateWindows.delete(k);
+      }
+      if (rateWindows.size >= MAX_RATE_BUCKETS && !rateWindows.has(key)) {
+        return Math.max(1, windowStart + 60 - nowSec);
+      }
+    }
+    let entry = rateWindows.get(key);
+    if (!entry || entry.windowStart !== windowStart) {
+      entry = { windowStart, count: 0 };
+      rateWindows.set(key, entry);
+    }
+    if (entry.count >= rateLimitPerMin) {
+      return Math.max(1, windowStart + 60 - nowSec);
+    }
+    entry.count += 1;
+    return null;
+  }
 
   function getActiveSession(req) {
     const cookies = parseCookies(req.headers.cookie);
@@ -255,21 +358,52 @@ export function createBffServer(config = {}) {
         : crypto.randomUUID();
     res.setHeader("x-request-id", requestId);
 
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const rawHost =
+      typeof req.headers.host === "string" && req.headers.host.trim()
+        ? req.headers.host.trim()
+        : "localhost";
+    if (!HOST_HEADER_RE.test(rawHost)) {
+      return sendProblem(res, 400, "Bad request", "Invalid Host header.", requestId, {}, secOpts);
+    }
+    let url;
+    try {
+      url = new URL(req.url ?? "/", `http://${rawHost}`);
+    } catch {
+      return sendProblem(res, 400, "Bad request", "Malformed request URL.", requestId, {}, secOpts);
+    }
     const pathname = url.pathname;
     const method = (req.method ?? "GET").toUpperCase();
 
     try {
       // Health check
       if (method === "GET" && pathname === "/healthz") {
-        return sendJson(res, 200, { status: "ok" });
+        return sendJson(res, 200, { status: "ok" }, {}, secOpts);
+      }
+
+      if (rateLimitPerMin > 0) {
+        const activeForLimit = getActiveSession(req);
+        const rateKey = activeForLimit
+          ? `sid:${activeForLimit.sid}`
+          : `ip:${req.socket?.remoteAddress ?? "anon"}`;
+        const retryAfter = checkRateLimit(rateKey);
+        if (retryAfter !== null) {
+          return sendProblem(
+            res,
+            429,
+            "Too many requests",
+            "Rate limit exceeded; retry after the indicated window.",
+            requestId,
+            { "Retry-After": String(retryAfter) },
+            secOpts,
+          );
+        }
       }
 
       // Optional SSE stream for live command/alert updates (BE-307 bridge hook)
       if (method === "GET" && pathname === "/api/events") {
         const active = getActiveSession(req);
-        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
-        setSecurityHeaders(res);
+        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId, {}, secOpts);
+        setSecurityHeaders(res, secOpts);
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
           Connection: "keep-alive",
@@ -298,29 +432,54 @@ export function createBffServer(config = {}) {
       // Session info
       if (method === "GET" && pathname === "/api/auth/session") {
         const active = getActiveSession(req);
-        if (!active) return sendJson(res, 200, { authenticated: false });
-        return sendJson(res, 200, {
-          authenticated: true,
-          ...publicSession(active.session),
-        });
+        if (!active) return sendJson(res, 200, { authenticated: false }, {}, secOpts);
+        return sendJson(
+          res,
+          200,
+          {
+            authenticated: true,
+            ...publicSession(active.session),
+          },
+          {},
+          secOpts,
+        );
       }
 
-      // Login (dev-mode stub; replace with OIDC callback in production)
+      // Login (production IdP verifier hook or dev-mode stub)
       if (method === "POST" && pathname === "/api/auth/login") {
-        if (!allowDevLogin) {
+        if (!allowDevLogin && !authVerifier) {
           return sendProblem(
             res,
             501,
             "OIDC login required",
             "ALLOW_DEV_LOGIN is disabled; configure enterprise OIDC/SAML SSO.",
             requestId,
+            {},
+            secOpts,
           );
         }
         const raw = await readBody(req);
         const body = parseJsonObject(raw);
-        const principal = String(body.principal ?? "").trim();
-        const tenantKey = String(body.tenant_key ?? "platform").trim();
-        const role = String(body.role ?? "ops_approver").trim().toLowerCase();
+        let principal;
+        let tenantKey;
+        let role;
+        let sessionTenants = null;
+        if (authVerifier) {
+          const verified = await authVerifier(body, req);
+          if (!verified || typeof verified !== "object") {
+            return sendProblem(res, 401, "Unauthorized", "Authentication failed.", requestId, {}, secOpts);
+          }
+          principal = String(verified.principal ?? "").trim();
+          tenantKey = String(verified.tenantKey ?? verified.tenant_key ?? "").trim();
+          role = String(verified.role ?? "").trim().toLowerCase();
+          if (Array.isArray(verified.allowedTenants)) {
+            sessionTenants = new Set(verified.allowedTenants.map((t) => String(t).trim()).filter(Boolean));
+          }
+        } else {
+          principal = String(body.principal ?? "").trim();
+          tenantKey = String(body.tenant_key ?? "platform").trim();
+          role = String(body.role ?? "ops_approver").trim().toLowerCase();
+        }
         if (!principal || !tenantKey || !ALLOWED_ROLES.has(role)) {
           return sendProblem(
             res,
@@ -328,6 +487,8 @@ export function createBffServer(config = {}) {
             "Invalid login payload",
             "Provide non-empty principal, tenant_key, and a valid back office role.",
             requestId,
+            {},
+            secOpts,
           );
         }
         const sid = crypto.randomBytes(32).toString("hex");
@@ -336,6 +497,7 @@ export function createBffServer(config = {}) {
           principal,
           tenantKey,
           role,
+          sessionTenants,
           csrfToken: crypto.randomBytes(24).toString("hex"),
           createdAt: now,
           lastSeenAt: now,
@@ -347,15 +509,16 @@ export function createBffServer(config = {}) {
           200,
           { authenticated: true, ...publicSession(session) },
           { "Set-Cookie": makeCookie(sid, Math.floor(ABSOLUTE_TTL_MS / 1000)) },
+          secOpts,
         );
       }
 
-      // Logout (SEC-07: enforce CSRF when an active session is present)
+      // Logout (SEC-07: enforce constant-time CSRF when an active session is present)
       if (method === "POST" && pathname === "/api/auth/logout") {
         const active = getActiveSession(req);
         if (active) {
-          if (req.headers["x-csrf-token"] !== active.session.csrfToken) {
-            return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId);
+          if (!verifyCsrfToken(req.headers["x-csrf-token"], active.session.csrfToken)) {
+            return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId, {}, secOpts);
           }
           sessions.delete(active.sid);
         }
@@ -364,72 +527,88 @@ export function createBffServer(config = {}) {
           200,
           { authenticated: false },
           { "Set-Cookie": makeCookie("", 0) },
+          secOpts,
         );
       }
 
       // Tenant switch (SEC-06: require explicit tenant allowlist authorization)
       if (method === "POST" && pathname === "/api/auth/tenant") {
         const active = getActiveSession(req);
-        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
-        if (req.headers["x-csrf-token"] !== active.session.csrfToken) {
-          return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId);
+        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId, {}, secOpts);
+        if (!verifyCsrfToken(req.headers["x-csrf-token"], active.session.csrfToken)) {
+          return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId, {}, secOpts);
         }
         const body = parseJsonObject(await readBody(req));
         const tenantKey = String(body.tenant_key ?? "").trim();
         if (!tenantKey) {
-          return sendProblem(res, 400, "Bad request", "tenant_key is required.", requestId);
+          return sendProblem(res, 400, "Bad request", "tenant_key is required.", requestId, {}, secOpts);
         }
-        if (allowedTenants && !allowedTenants.has(tenantKey)) {
+        const effectiveTenants = active.session.sessionTenants ?? allowedTenants;
+        if (effectiveTenants && !effectiveTenants.has(tenantKey)) {
           return sendProblem(
             res,
             403,
             "Forbidden",
             `Tenant '${tenantKey}' is not authorized for this operator session.`,
             requestId,
+            {},
+            secOpts,
           );
         }
-        if (!allowedTenants && !allowDevLogin && tenantKey !== active.session.tenantKey) {
+        if (!effectiveTenants && !allowDevLogin && tenantKey !== active.session.tenantKey) {
           return sendProblem(
             res,
             403,
             "Forbidden",
             "Cross-tenant switching requires explicit ALLOWED_TENANTS / IdP tenant entitlements.",
             requestId,
+            {},
+            secOpts,
           );
         }
         active.session.tenantKey = tenantKey;
         active.session.stepUpUntil = 0;
-        return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) });
+        return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) }, {}, secOpts);
       }
 
-      // Step-up MFA grant (5 minutes) — SEC-05: fail closed when ALLOW_DEV_LOGIN=false
+      // Step-up MFA grant (5 minutes) — SEC-05: fail closed when ALLOW_DEV_LOGIN=false and no verifier
       if (method === "POST" && pathname === "/api/auth/step-up") {
         const active = getActiveSession(req);
-        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
-        if (req.headers["x-csrf-token"] !== active.session.csrfToken) {
-          return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId);
+        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId, {}, secOpts);
+        if (!verifyCsrfToken(req.headers["x-csrf-token"], active.session.csrfToken)) {
+          return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId, {}, secOpts);
         }
-        if (!allowDevLogin) {
+        if (!allowDevLogin && !stepUpVerifier) {
           return sendProblem(
             res,
             501,
             "Step-up MFA provider required",
             "ALLOW_DEV_LOGIN is disabled; configure OIDC/WebAuthn/TOTP step-up verification.",
             requestId,
+            {},
+            secOpts,
           );
         }
         const body = parseJsonObject(await readBody(req));
+        if (stepUpVerifier) {
+          const ok = await stepUpVerifier(active.session, body, req);
+          if (!ok) {
+            return sendProblem(res, 401, "Unauthorized", "Step-up MFA verification failed.", requestId, {}, secOpts);
+          }
+          active.session.stepUpUntil = Date.now() + STEP_UP_TTL_MS;
+          return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) }, {}, secOpts);
+        }
         if (typeof body.code === "string" && body.code.trim().length > 0) {
           active.session.stepUpUntil = Date.now() + STEP_UP_TTL_MS;
-          return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) });
+          return sendJson(res, 200, { authenticated: true, ...publicSession(active.session) }, {}, secOpts);
         }
-        return sendProblem(res, 400, "Bad request", "MFA verification code required.", requestId);
+        return sendProblem(res, 400, "Bad request", "MFA verification code required.", requestId, {}, secOpts);
       }
 
       // Customer PII directory lookup (SEC-04: dev-fixture only; fail closed in prod)
       if (method === "GET" && pathname.startsWith("/api/customers/")) {
         const active = getActiveSession(req);
-        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
+        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId, {}, secOpts);
         if (!allowDevLogin) {
           return sendProblem(
             res,
@@ -437,30 +616,32 @@ export function createBffServer(config = {}) {
             "Customer directory API required",
             "Local replay CSV PII lookup is disabled when ALLOW_DEV_LOGIN=false.",
             requestId,
+            {},
+            secOpts,
           );
         }
         let partyId;
         try {
           partyId = decodeURIComponent(pathname.slice("/api/customers/".length)).trim();
         } catch {
-          return sendProblem(res, 400, "Bad request", "Malformed customer identifier encoding.", requestId);
+          return sendProblem(res, 400, "Bad request", "Malformed customer identifier encoding.", requestId, {}, secOpts);
         }
         const directory = loadCustomerDirectory(process.env.CUSTOMERS_CSV_PATH || DEFAULT_CUSTOMERS_CSV);
         const customer = directory.get(partyId);
         if (!customer) {
-          return sendProblem(res, 404, "Not found", `No customer PII record for party ${partyId}.`, requestId);
+          return sendProblem(res, 404, "Not found", `No customer PII record for party ${partyId}.`, requestId, {}, secOpts);
         }
-        return sendJson(res, 200, customer);
+        return sendJson(res, 200, customer, {}, secOpts);
       }
 
       // Signed proxy to corebank-backend `/v1/**`
       if (pathname.startsWith("/api/v1/")) {
         const active = getActiveSession(req);
-        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId);
+        if (!active) return sendProblem(res, 401, "Unauthorized", "Login required.", requestId, {}, secOpts);
 
         const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method);
-        if (isMutation && req.headers["x-csrf-token"] !== active.session.csrfToken) {
-          return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId);
+        if (isMutation && !verifyCsrfToken(req.headers["x-csrf-token"], active.session.csrfToken)) {
+          return sendProblem(res, 403, "Forbidden", "Invalid CSRF token.", requestId, {}, secOpts);
         }
 
         const backendPath = pathname.replace(/^\/api/, "");
@@ -471,6 +652,8 @@ export function createBffServer(config = {}) {
             "Forbidden",
             `Role '${active.session.role}' is not permitted for ${method} ${backendPath}.`,
             requestId,
+            {},
+            secOpts,
           );
         }
 
@@ -484,6 +667,7 @@ export function createBffServer(config = {}) {
 
         const signedHeaders = buildSignedHeaders({
           secret: authSecret,
+          keyId: authKeyId,
           principal: active.session.principal,
           tenantKey: active.session.tenantKey,
           role: active.session.role,
@@ -506,7 +690,7 @@ export function createBffServer(config = {}) {
         });
 
         const respBuf = Buffer.from(await upstream.arrayBuffer());
-        setSecurityHeaders(res);
+        setSecurityHeaders(res, secOpts);
         const passHeaders = {
           "Content-Type": upstream.headers.get("content-type") ?? "application/json",
         };
@@ -524,25 +708,25 @@ export function createBffServer(config = {}) {
         const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
         const candidate = path.resolve(PUBLIC_DIR, rel);
         if (candidate !== PUBLIC_DIR && !candidate.startsWith(PUBLIC_DIR + path.sep)) {
-          return sendProblem(res, 403, "Forbidden", "Invalid path.", requestId);
+          return sendProblem(res, 403, "Forbidden", "Invalid path.", requestId, {}, secOpts);
         }
         const filePath =
           fs.existsSync(candidate) && fs.statSync(candidate).isFile()
             ? candidate
             : path.join(PUBLIC_DIR, "index.html");
         const ext = path.extname(filePath);
-        setSecurityHeaders(res);
+        setSecurityHeaders(res, secOpts);
         res.writeHead(200, { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" });
         return fs.createReadStream(filePath).pipe(res);
       }
 
-      return sendProblem(res, 404, "Not found", "Route not found.", requestId);
+      return sendProblem(res, 404, "Not found", "Route not found.", requestId, {}, secOpts);
     } catch (err) {
       if (err && err.message === "REQUEST_TOO_LARGE") {
-        return sendProblem(res, 413, "Payload too large", "Body exceeds 1 MiB.", requestId);
+        return sendProblem(res, 413, "Payload too large", "Body exceeds 1 MiB.", requestId, {}, secOpts);
       }
       if (err && err.message === "INVALID_JSON") {
-        return sendProblem(res, 400, "Bad request", "Request body must be a valid JSON object.", requestId);
+        return sendProblem(res, 400, "Bad request", "Request body must be a valid JSON object.", requestId, {}, secOpts);
       }
       return sendProblem(
         res,
@@ -550,6 +734,8 @@ export function createBffServer(config = {}) {
         "Upstream error",
         err instanceof Error ? err.message : "Failed to process request.",
         requestId,
+        {},
+        secOpts,
       );
     }
   });

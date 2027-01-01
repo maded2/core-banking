@@ -32,7 +32,7 @@ pub async fn commit_batch(pool: &PgPool, batch_id: Uuid, actor: &str) -> Result<
     // S2: start the transaction early and lock the batch row to serialise
     // concurrent commits — the loser blocks on the lock, then sees the
     // winner's committed status and refuses cleanly without doing wasted work.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let batch = sqlx::query(
         "SELECT tenant, source_name, cutover_date, mapping_version, status \
          FROM migration_batches WHERE id = $1 FOR UPDATE",
@@ -669,7 +669,7 @@ pub async fn record_shadow_settlement(
             "a settlement outcome is 'completed' or 'failed' (FR-1106)",
         ));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let row = sqlx::query(
         "SELECT state, source_payment_ref, currency, amount \
          FROM migration_shadows WHERE id = $1 FOR UPDATE",

@@ -308,7 +308,7 @@ pub async fn grant_mandate(pool: &PgPool, req: GrantMandateRequest) -> Result<Uu
 
     // M-1: lock the account row inside a transaction so concurrent mandate
     // activation requests (`existing == 0`) serialize cleanly.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1 FOR UPDATE")
             .bind(req.account_id)
@@ -672,7 +672,7 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
 
     // M-1: serialize concurrent decisions on this approval request so
     // approve-vs-approve and approve-vs-reject races cannot interleave.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
     let row = sqlx::query(
         "SELECT account_id, payload, initiated_by, status \
          FROM approval_requests WHERE id = $1 FOR UPDATE",
@@ -883,6 +883,33 @@ pub async fn decide_approval(pool: &PgPool, req: DecideApprovalRequest) -> Resul
                 debit_movement_id: None,
                 credit_movement_id: None,
             })
+        }
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_fr107_lifecycle_matrix_is_fail_closed() {
+        let state = match kani::any::<u8>() % 5 {
+            0 => "open",
+            1 => "frozen",
+            2 => "dormant",
+            3 => "closed",
+            _ => "unknown",
+        };
+        let op = match kani::any::<u8>() % 3 {
+            0 => Operation::Inbound,
+            1 => Operation::Outbound,
+            _ => Operation::Admin,
+        };
+        let res = check_lifecycle(state, op, "test");
+        match (state, op) {
+            ("open", _) => assert!(res.is_ok()),
+            ("dormant", Operation::Inbound) => assert!(res.is_ok()),
+            _ => assert!(res.is_err()),
         }
     }
 }

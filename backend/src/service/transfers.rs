@@ -690,7 +690,7 @@ pub async fn reverse_transfer(
 
     let rev_debit = Uuid::now_v7();
     let rev_credit = Uuid::now_v7();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_scoped_tx(pool).await?;
 
     // Global lock order: lock balances sorted by account_id ASC, then original movement.
     let (first_acct, second_acct) = if dest_account <= source_account {

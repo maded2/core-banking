@@ -180,7 +180,7 @@ pub(crate) async fn set_limit_validated(
 pub async fn set_limit(pool: &PgPool, req: SetLimitRequest) -> Result<Uuid> {
     // R4: validate, write and audit in one transaction — a crash between the
     // limit row and its audit record can no longer leave an un-audited change.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_tenant_tx(pool, &req.tenant_key).await?;
     let id = set_limit_validated(&mut tx, &req).await?;
     tx.commit().await?;
     Ok(id)
